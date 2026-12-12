@@ -55,7 +55,7 @@ struct LibraryHomeView: View {
 
     private var libraryHeader: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 24) {
+            HStack(alignment: .top, spacing: compactLayout ? 12 : 24) {
                 headerCopy
                 Spacer()
                 libraryActions

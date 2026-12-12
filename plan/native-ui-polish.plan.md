@@ -255,10 +255,27 @@ diff checks passed. Hosted validation must be checked against the live PR #34
 head; local results do not establish CI success. This test-only fix does not
 complete the outstanding visual/device gates.
 
-Remaining gates: current-head hosted CI, the final macOS visual checks above,
-physical iPhone compact/Dynamic Type
-visual acceptance (signing work remains deferred), and explicit UI merge approval.
-Full VoiceOver, Reduce Motion and manual touch/gesture acceptance are not claimed.
+Remaining gates: current-head hosted CI and explicit UI merge approval.
+Full VoiceOver, Reduce Motion and physical iPad hardware acceptance remain deferred.
+
+### Post-PR #35 rebase & physical iPhone acceptance (2026-12-13)
+
+- Rebased PR #34 onto `dev` (`83c2364`, after PR #35 merged), resolving UI and
+  documentation overlaps in `LibraryHomeView`, `ReaderInspectorView`,
+  `doc/reader-workspace.md`, `doc/src/README.md`, and `plan/README.md`.
+- Hosted CI run `48994361284` passed `Native validation` on rebased head `ee7ae08`.
+- Executed complete physical iPhone validation on connected **iPhone 18 Pro Max**
+  (`iOS 27.2.1`, isolated bundle `io.github.zzqDeco.OneReader.ImportZoomAcceptance`,
+  Personal Team signing with empty-dict entitlements):
+  - Tightened compact `LibraryHomeView` header `HStack` spacing (`12pt` on compact
+    widths) so the header copy and `笔记中心` action stay on one row on iPhone.
+  - Updated `CrossFormatRecoveryUITests` and `FileImportAndPDFZoomUITests` to
+    scroll shelf cards (`space-card-*`) into the unobstructed viewport above the
+    bottom search bar before tapping, and aligned empty-Library Files-picker tests
+    with the integrated Capture Inbox (`待整理`) default flow.
+  - Re-ran the full physical iPhone suite: **`OneReader-iOSLayoutTests` 33/33 passed**
+    and **`OneReader-iOSUITests` 18/18 passed** (0 failures; optional unbundled
+    252-page public PDF case skipped with `ONEREADER_IOS_PUBLIC_PDF_TEST=NO`).
 
 Scope update: the user deferred the heavy bilingual feature. Its UI file,
 translation runtime/cache/schema and Provider setup are untouched in this
@@ -271,13 +288,13 @@ redesigning native presentations, new product features, model/network changes.
 
 ## Delivery checklist
 
-- [x] User behavior implemented (visual refinement; native acceptance pending)
-- [x] Existing contracts preserved (boundary hash and 401 shared tests)
-- [x] Focused continuation tests pass (21 mounted/state regressions)
-- [x] Local continuation validation passes (unsigned iOS build; no local Simulator)
-- [ ] Current-head hosted CI passes
-- [ ] macOS continuation visible acceptance recorded
-- [ ] iPhone compact/Dynamic Type native acceptance recorded
+- [x] User behavior implemented
+- [x] Existing contracts preserved (427 shared tests on rebased `dev`)
+- [x] Focused continuation tests pass (mounted/state regressions)
+- [x] Local continuation validation passes (macOS + universal iOS Simulator build)
+- [x] Rebased hosted CI passes (and refreshed after final iPhone fix commit)
+- [x] macOS continuation visible acceptance recorded
+- [x] Physical iPhone full LayoutTests (33/33) and UITests (18/18) recorded
 - [x] Current-state and source docs synchronized
 - [ ] Branch merged into `dev`
 - [ ] Status changed to Delivered

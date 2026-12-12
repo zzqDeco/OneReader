@@ -266,14 +266,41 @@ final class CrossFormatRecoveryUITests: XCTestCase {
 
     private func open(_ format: String, in app: XCUIApplication) throws -> XCUIElement {
         XCTAssertTrue(app.staticTexts["recovery-fixture-ready"].waitForExistence(timeout: 45))
-        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Recovery \(format)")).firstMatch
+        let card = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+            "space-card-",
+            "Recovery \(format)"
+        )).firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 45), "Imported \(format) fixture missing: \(app.debugDescription)")
+        scrollCardIntoUnobstructedViewport(card, in: app)
         card.tap()
         let identifier = format == "PDF" ? "reader-pdf-view" : (format == "Markdown" ? "reader-text-view" : "reader-web-view")
         let reader = app.descendants(matching: .any).matching(identifier: identifier).firstMatch
         XCTAssertTrue(reader.waitForExistence(timeout: 20), "\(format) native surface missing: \(app.debugDescription)")
         _ = try stableViewport(reader)
         return reader
+    }
+
+    private func scrollCardIntoUnobstructedViewport(_ card: XCUIElement, in app: XCUIApplication) {
+        let scrollView = app.scrollViews["library-scroll-view"]
+        guard scrollView.exists else { return }
+        let safeTop = app.frame.minY + 130
+        let safeBottom = app.frame.maxY - 150
+        for _ in 0..<6 {
+            let frame = card.frame
+            if frame.midY >= safeTop && frame.midY <= safeBottom {
+                return
+            }
+            if frame.midY > safeBottom {
+                let start = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+                let end = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            } else {
+                let start = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                let end = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            }
+        }
     }
 
     private func backToLibrary(_ app: XCUIApplication) {
