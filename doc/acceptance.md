@@ -21,6 +21,37 @@ including the shared dependency-lock digest before and after both native builds.
 Provider tests use fake models and injected URL protocols; CI receives no real
 model secret.
 
+## v0.4.0 integrated macOS & physical iPhone acceptance
+
+On 2026-12-13, integrated `dev` (`09973ee`, combining PR #33 local OCR / Capture
+Inbox / Global Notes Center, PR #35 Progressive Evidence Desk, and PR #34 Native
+Reader UI Polish) completed native macOS and physical iPhone acceptance prior to
+`v0.4.0 (7)` release promotion:
+
+- **macOS & shared validation**: Hosted Xcode 26.6
+  [CI 48998783984](https://github.com/zzqDeco/OneReader/actions/runs/48998783984)
+  and local `scripts/validate-native.sh` pass all **427 shared tests** (zero
+  failures/skips), including mounted `NSWindow` live acceptance across Wide
+  (`1440x900`) and Narrow (`900x650`) frames in Light/Dark modes, release
+  compilation, Sandboxed app packaging, strict ad-hoc signature and entitlement
+  verification, doc/metadata/project/release gates, and generic iPhone/iPad
+  Simulator SDK compilation.
+- **Physical iPhone (`iPhone 18 Pro Max`, `iOS 27.2.1`)**: Executed the full
+  isolated preview suite (`io.github.zzqDeco.OneReader.ImportZoomAcceptance`,
+  Personal Team signing with empty-dict entitlements; production app and Library
+  untouched):
+  - `OneReader-iOSLayoutTests`: **33 / 33 passed** (local Vision OCR, native PDF
+    selection/zoom, Progressive Evidence Desk compact/regular light/dark live
+    window rendering, and text viewport metrics).
+  - `OneReader-iOSUITests`: **18 / 18 passed** (0 failures; optional unbundled
+    252-page public PDF case skipped with `ONEREADER_IOS_PUBLIC_PDF_TEST=NO`),
+    verifying compact Library/navigation lifecycle dialogs, cross-format position
+    recovery across Space switches and relaunch, system Files-picker Capture
+    Inbox import, live PDF pinch/buttons/fit-width/mixed-width restore, and
+    native touch scrolling.
+- Physical iPad hardware acceptance and signed paid-Team App Group Share Sheet
+  distribution remain explicitly deferred.
+
 ## v0.3.3 exact-dev macOS integration
 
 On 2026-10-12, PR #22 merged into dev as

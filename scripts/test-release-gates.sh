@@ -14,25 +14,25 @@ git -C "$fixture" add Resources/Info.plist
 git -C "$fixture" commit --quiet -m "fixture"
 commit="$(git -C "$fixture" rev-parse HEAD)"
 git -C "$fixture" update-ref refs/remotes/origin/main "$commit"
-git -C "$fixture" tag -a v0.3.3 -m "fixture release"
+git -C "$fixture" tag -a v0.4.0 -m "fixture release"
 
 RELEASE_REPO_ROOT="$fixture" \
-  RELEASE_TAG="v0.3.3" \
+  RELEASE_TAG="v0.4.0" \
   "$repo_root/scripts/validate-release-ref.sh" >/dev/null
 
-git -C "$fixture" tag -d v0.3.3 >/dev/null
-git -C "$fixture" tag v0.3.3
-if RELEASE_REPO_ROOT="$fixture" RELEASE_TAG="v0.3.3" \
+git -C "$fixture" tag -d v0.4.0 >/dev/null
+git -C "$fixture" tag v0.4.0
+if RELEASE_REPO_ROOT="$fixture" RELEASE_TAG="v0.4.0" \
   "$repo_root/scripts/validate-release-ref.sh" >/dev/null 2>&1; then
   echo "Lightweight release tags must be rejected." >&2
   exit 1
 fi
 
-git -C "$fixture" tag -d v0.3.3 >/dev/null
-git -C "$fixture" tag -a v0.3.3 -m "fixture release" "$commit"
+git -C "$fixture" tag -d v0.4.0 >/dev/null
+git -C "$fixture" tag -a v0.4.0 -m "fixture release" "$commit"
 git -C "$fixture" commit --quiet --allow-empty -m "new main tip"
 git -C "$fixture" update-ref refs/remotes/origin/main HEAD
-if RELEASE_REPO_ROOT="$fixture" RELEASE_TAG="v0.3.3" \
+if RELEASE_REPO_ROOT="$fixture" RELEASE_TAG="v0.4.0" \
   "$repo_root/scripts/validate-release-ref.sh" >/dev/null 2>&1; then
   echo "A tag behind origin/main tip must be rejected." >&2
   exit 1

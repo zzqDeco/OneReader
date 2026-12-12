@@ -1,6 +1,6 @@
 # Native reader UI polish
 
-Status: Active
+Status: Delivered
 
 Branch: `feature/native-ui-polish`
 
@@ -296,5 +296,5 @@ redesigning native presentations, new product features, model/network changes.
 - [x] macOS continuation visible acceptance recorded
 - [x] Physical iPhone full LayoutTests (33/33) and UITests (18/18) recorded
 - [x] Current-state and source docs synchronized
-- [ ] Branch merged into `dev`
-- [ ] Status changed to Delivered
+- [x] Branch merged into `dev` (`09973ee`)
+- [x] Status changed to Delivered
