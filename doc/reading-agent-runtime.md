@@ -8,7 +8,7 @@ The Agent may explore managed evidence and propose structure, but Source bytes,
 network ingestion, database writes, and presentation authority remain with the
 host.
 
-One session actor exists per Reading Space. It can run five task shapes:
+One session actor exists per Reading Space. It can run six task shapes:
 
 | Task | Accepted result |
 | --- | --- |
@@ -17,6 +17,11 @@ One session actor exists per Reading Space. It can run five task shapes:
 | `materializeGraph` | evidence-grounded `GraphPatch` |
 | `projectRoute` | frozen `ReadingPlanDraft` for one graph version |
 | `answerWithEvidence` | answer with current, observed quotations |
+| `translateFragments` | ordered, source-digest-validated paragraph translations; host-only cache commit |
+
+Translation requests have no tools or prior model transcript, and include only
+the host-selected fragments. See [bilingual reading](bilingual-reading.md) for
+DB v13 / runtime schema 6, privacy, budgets and cache lifecycle.
 
 ## Turn lifecycle and recovery
 
@@ -55,6 +60,21 @@ resume persistence, prompt projection, and final validation; an adapter result
 for another current Source in the same Space is still rejected.
 
 Host-created structure runs also persist optional pipeline provenance.
+When launched from the Route sidebar's intent selector, the host can skip
+redundant `routeAdapters` runs for Sources whose deterministic `AdapterPlan`
+already has at least 0.85 confidence and pass the selected `ReadingGoal`
+(`quickOverview`, `systematic`, or `review`) directly to `projectRoute`.
+The request persists that goal (including custom text) and the optional
+`skipHighConfidenceRouting` policy. Disclosure confirmation, interrupted-run
+resume, and adapter-candidate confirm/dismiss continue with the saved intent,
+not the current sidebar draft or a new systematic default. The optional policy
+keeps legacy requests decodable without changing the database schema.
+Completed `answerWithEvidence` runs in a Space are reconstructed into a
+browsable Q&A history in the Inspector, and any verified answer can be saved as
+a grounded `Annotation` bound to its citation Locator and quote. Opening an old
+answer's citation pins its original Snapshot. Saving it retains that identity
+and verifies the quote against the latest revision before marking it relocated;
+an absent/unverified quote is orphaned, never silently current.
 Recovery uses the persisted task plus that provenance as a checkpoint:
 `routeAdapters` continues with the next Source, `scoutSpace` continues with
 graph materialization, and `materializeGraph` continues with route projection.

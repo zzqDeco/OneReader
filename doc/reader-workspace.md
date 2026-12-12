@@ -1,5 +1,10 @@
 # Reader Workspace
 
+The bilingual inspector/menu is currently disabled because the user deferred
+this feature on 2026-10-14. Its implementation, cache and migration remain
+intact for later acceptance; no live translation is claimed. See
+[bilingual reading](bilingual-reading.md) for retained contracts and boundaries.
+
 ## Product shape
 
 OneReader opens as a Library, not a format picker or chat screen. A Reading
@@ -10,7 +15,7 @@ the optional Reading Agent may later propose additional structure.
 
 The primary workspace contains:
 
-- All Spaces, Recent, Processing, Favorites, and Space navigation while the
+- All Spaces, Inbox, Reading, Read, Archived, Recent, Processing, Favorites, and Space navigation while the
   Library is active;
 - Outline, Sources, Route, and Search navigation in the same leading column
   after a Space opens;
@@ -21,11 +26,26 @@ The primary workspace contains:
 The Agent never replaces the reading surface and basic reading never waits for
 a Provider.
 
+The Library also provides a native [notes center](notes-center.md) for global
+Annotation search, tags, safe edits/deletions and static Markdown exports. It
+shares the Inspector's original Annotation IDs and resolves the original
+snapshot before opening a read-only-progress preview. Historical evidence is
+never relabeled as the current snapshot merely to navigate successfully.
+Inspector Q&A citations use the same original-Snapshot preview, including
+after their quoted passage disappears from the current edition. Previewing
+them never overwrites the current edition's reading position. Saving an old
+answer as a note retains its original Locator and classifies it against the
+latest Snapshot: only a resolved, still-present quote is marked relocated;
+missing or unverified evidence is marked orphaned.
+
 ## Import and Processing
 
-Drag/drop, Command-O, Finder Open With, SwiftUI `fileImporter`, iOS/iPadOS Open
-In, and URL paste share `AppModel` import coordination. The import first appears
-as Processing, then commits a managed
+Drag/drop, Finder Open With, the system file picker, iOS/iPadOS Open In, system
+sharing and URL paste can enter the durable capture coordinator. Add Materials
+defaults to Inbox; Command-O and the explicit direct-reading option retain
+immediate reading. A received task is durable before the host downloads or
+imports it. See [capture and inbox](capture-inbox.md) for receipt recovery and
+reversible Space organization. The import then commits a managed
 Snapshot and installs a deterministic AdapterPlan. Index work is keyed by
 Source ID, Snapshot ID, AdapterPlan ID, and a generation token. A second request
 for the same plan attaches to the existing job; a new Snapshot or plan cancels
@@ -158,6 +178,9 @@ scheme resolution, so `chapters/page.html` can load a rewritten
 ## Search, annotations, and progress
 
 Search can target the current Source, current Space, or complete Library.
+In the Library shelf, unified search queries matching Spaces, full-text indexed
+Observations across the Library, and private Notes/Highlights in parallel, and
+opening a hit jumps directly to its Space and Snapshot-bound Locator.
 Results include title, source, Snapshot-bound Locator, and jump context. The
 FTS fast path has a bounded exact-substring fallback for unsegmented scripts.
 Indexed hits derive a query-specific quote/range Locator while preserving PDF
@@ -171,14 +194,40 @@ Space and schedules a deterministic projection rebuild.
 Bookmarks bind the current presentation Locator. Highlights require a real
 selection and a presentation that supports structured anchors. Notes can bind
 the selection or current position. Quick Look never advertises structured
-highlight or AI evidence. Annotation rows expose current, relocated, or
-orphaned anchor state.
+highlight or AI evidence. Annotation rows show localized current, relocated, or
+orphaned anchor state and distinguish historical snapshots from the latest
+revision. The annotation editor keeps raw state and exact Snapshot/Adapter/
+Locator metadata in an explicit details disclosure. This is presentation only;
+existing persisted states and Markdown export status fields do not change.
+Active non-orphaned highlights render non-destructively in-place across native
+Markdown/text/code, PDFKit, and controlled WebKit surfaces, and selecting text
+on the reading canvas exposes a contextual action bar for one-tap highlighting,
+note-taking, and evidence Q&A. Space annotation queries include any Source
+currently attached to the Space so notes captured in the Inbox remain visible
+when organized into a target Space. Spaces and Sources can be renamed, shared
+Sources can be detached from a Space without deleting the underlying Source or
+its annotations, Spaces can be deleted cleanly, and Sources can be marked as
+primary or reference so reference attachments do not dilute Space progress.
+Rename and Space-deletion alerts belong to the persistent workspace, not the
+conditional Library sidebar. Compact iPhone navigation sheets present their
+own lifecycle alert while the obscured root presenter is inactive.
+
+PDF highlights with repeated exact text use a unique overlap with their saved
+selection rectangle only within the identical Snapshot, including original
+previews of relocated annotations. Across revisions,
+neither the old page nor rectangle disambiguates a match; ambiguous quotes are
+not painted. Controlled WebKit maps each unique quote across adjacent text
+nodes, preserving inline emphasis/links and whitespace. It wraps each covered
+text segment and merges overlapping ranges without replacing element markup;
+clearing highlights restores the original text structure. Hidden/script text
+cannot bridge a visible match.
 
 Progress stores source position, per-unit completion, current frozen-plan step,
 and reading history independently. Each Source position carries its immutable
 Snapshot Locator, a presentation granularity, optional normalized fraction, and
-a short resume label. Opening a search result, annotation, graph
-unit, or evidence citation resolves its Locator before presentation. Text and
+a short resume label. Search and graph navigation resolve Locators before
+presentation; annotation and Q&A evidence previews pin their original Snapshot.
+Text and
 Markdown surfaces select and scroll to the quote (using prefix/suffix context
 to disambiguate repeats), WebKit scrolls to a validated DOM/quote anchor, and
 PDFKit navigates to the recorded page and prefers its clipped selection rectangle
@@ -262,7 +311,18 @@ sent without storing body text, paths, or notes.
 ## Native editorial hierarchy
 
 The Library uses a quiet grouped background, one bounded continuation card,
-and a scannable shelf of stable solid-color covers. It does not use decorative
+and a scannable shelf of light semantic covers with a stable-color book spine.
+The continuation percentage uses an explicitly linear, minimum-width progress
+track, including at zero after returning from the reader; it does not change
+which reading position or progress fraction is persisted.
+The continuation card measures useful copy width; at narrow/accessibility
+widths its full wrapping title, resume and progress move below a small cover/
+action header. Shelf covers keep a minimum ratio but can grow with enlarged
+titles instead of imposing a clipping fixed height.
+Generated covers are placeholders, not extracted book artwork. The title lives
+once on the cover, with source count/progress and organization below it. Larger
+Dynamic Type switches to wider cards rather than squeezing two tall text blocks
+into a compact shelf. It does not use decorative
 gradients or dashboard-style metric cards. System sans-serif type belongs to
 application chrome; Markdown/text prose uses the platform serif design; code
 remains monospaced. Prose measure is capped at 720 points across native and
@@ -273,6 +333,42 @@ than nesting another column. Reading Assistance is collapsed by default and is
 opened deliberately. User-facing chrome says 阅读空间、阅读辅助、引用 and 版本;
 adapter names, digests, and identifiers live only in explicit run or citation
 detail disclosures.
+
+Library actions live beside its heading instead of preceding it as a floating
+button. Reading navigation uses a 240-point ideal width and named tabs; the
+Inspector uses the same named tab hierarchy. At accessibility Dynamic Type
+sizes, these pickers use a native menu rather than clipped segments. Neither
+view changes which tabs the host permits.
+
+The notes center keeps Space/type filters immediately visible. Source, tags,
+time and order live under More Filters, whose label reports active extra
+filters even while collapsed. Results are quiet separate cards, with independent
+selection, Return to Original, Edit and More controls. The persistent macOS
+`notes-export` AppKit button stays in the content footer, with its existing
+keyboard equivalent; it is not moved back into a toolbar. Pending debounce and
+first loads show loading, not a false empty list. Settled read failures offer
+retry; export/deletion are disabled while the current results are unsettled or
+loading. Ordinary status is localized while exact anchor metadata remains in
+the editor's details and existing export values remain unchanged.
+Export scope, privacy options and captured preview remain separate native Form
+sections. No export/persistence semantics change.
+
+OCR keeps on-device processing and accuracy limitations in its main section.
+Advanced native-text replacement, unfinished-page reasons and per-page
+provenance are named disclosures; the underlying evidence and revisions are
+unchanged. The OCR panel uses a fixed preferred size only on macOS, so iPhone
+content follows the native sheet and safe area. Import's iPhone keyboard opens
+only when the user chooses URL entry; macOS retains immediate keyboard focus.
+
+Shared action labels carry their minimum hit area inside the actual button
+label (44 points on iPhone, 28 on Mac). Multi-action groups use an adaptive
+horizontal/vertical layout and separate accessibility children. They never
+merge open, edit or destructive controls into one combined accessibility action.
+This refinement leaves source rendering, reader gestures, PDF scale, source
+Locators, cache, model disclosure and progress capture untouched.
+Reader header/footer reflow retains one action tree. Flexible titles and saved
+position text do not dictate the entire action group's width; Mac footer groups
+gain rows at constrained widths instead of clipping controls.
 
 Directory outlines filter actual image and font media rather than directory
 names. A readable `assets/README.md` therefore stays visible, while cover bytes
@@ -292,12 +388,15 @@ dismissible drawer below a 760-point detail width, preserving the reader at the
 900 x 650 minimum. Regular-width iPad uses the same adaptive split workspace.
 Compact-width iPhone keeps the reader full width and presents
 Outline/Sources/Route/Search and Reading Assistance in separate medium/large
-sheets. It has one system inline navigation title and one stable bottom bar
+sheets. It has one system inline navigation title and one stable safe-area footer
 with four minimum-44-point actions: directory, previous item, next item, and
-notes. There is no second custom title bar or horizontally scrolling toolbar.
-PDF adds a dedicated zoom row immediately above that four-action bar; text and
-other presentations do not show PDF-only controls. Interactive PDF controls
-have at least 44-point targets and explicit accessibility labels.
+notes, plus OCR when available. The action grid gains rows at constrained widths
+or enlarged Dynamic Type. There is no second custom title bar or horizontally
+scrolling toolbar. PDF adds dedicated zoom controls immediately above that bar;
+adjustment/percentage and fit width can stack. Other presentations do not show
+PDF-only controls. Interactive PDF controls have at least 44-point targets and
+explicit accessibility labels. Shared Mac-mounted layout tests do not prove
+physical-iPhone Dynamic Type scaling or touch/gesture acceptance.
 
 macOS commands expose import, Space import, search, previous/next content,
 bookmark, highlight, and the 900 x 650 / 1440 x 900 window presets. iPhone and

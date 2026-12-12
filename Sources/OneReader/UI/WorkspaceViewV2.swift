@@ -26,9 +26,13 @@ struct WorkspaceView: View {
     @State private var isDropTargeted = false
     @State private var isMobileNavigationPresented = false
     @State private var isSettingsPresented = false
+    @State private var spaceRenameDraft = ""
+    @State private var sourceRenameDraft = ""
     @State private var readingPositionCaptureTargetID = UUID()
 
-    var body: some View {
+    // Keep the composed view expressions bounded for the Xcode 26.6 compiler.
+    // These boundaries preserve modifier order and all state on WorkspaceView.
+    private var lifecycleWorkspace: some View {
         rootWorkspace
 #if DEBUG && os(iOS)
         .overlay(alignment: .bottomLeading) {
@@ -44,6 +48,17 @@ struct WorkspaceView: View {
             \.readingPositionCaptureTargetID,
             readingPositionCaptureTargetID
         )
+        .onChange(of: model.spacePendingRename) { _, space in
+            spaceRenameDraft = space?.title ?? ""
+        }
+        .onChange(of: model.sourcePendingRename) { _, source in
+            sourceRenameDraft = source?.displayName ?? ""
+        }
+        .modifier(WorkspaceLifecycleDialogs(
+            spaceRenameDraft: $spaceRenameDraft,
+            sourceRenameDraft: $sourceRenameDraft,
+            isActive: !isMobileNavigationPresented
+        ))
         .background {
             ReadingPositionCaptureWindowObserver {
                 model.activateReadingPositionCaptureTarget(
@@ -52,9 +67,20 @@ struct WorkspaceView: View {
             }
             .frame(width: 0, height: 0)
         }
+    }
+
+    private var commonPresentationWorkspace: some View {
+        lifecycleWorkspace
         .sheet(isPresented: $model.isImportSheetPresented, onDismiss: model.importSheetDidDismiss) {
             ImportSourceSheet()
                 .environmentObject(model)
+        }
+        .sheet(isPresented: $model.isNotesCenterPresented) {
+            if let notes = model.notesCenter {
+                NotesCenterView(model: notes).environmentObject(model)
+            } else {
+                ContentUnavailableView("笔记中心暂不可用", systemImage: "exclamationmark.triangle")
+            }
         }
         .alert(item: $model.notice) { notice in
             Alert(
@@ -91,10 +117,16 @@ struct WorkspaceView: View {
         } message: { source in
             Text(removalMessage(for: source))
         }
+    }
+
+    private var interactiveWorkspace: some View {
+        commonPresentationWorkspace
         .onOpenURL { model.handleOpenURL($0) }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 model.flushReadingPosition()
+            } else {
+                model.resumeCaptures()
             }
         }
         .onChange(of: model.readerNavigationRequestID) { _, _ in
@@ -113,7 +145,7 @@ struct WorkspaceView: View {
         // the vertical pan recognizers owned by Library and reader scroll views.
         // iOS keeps the document picker / Open In entry points instead.
         .dropDestination(for: URL.self) { urls, _ in
-            model.importLocalURLs(urls)
+            model.captureURLs(urls)
             return !urls.isEmpty
         } isTargeted: { isTargeted in
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
@@ -132,6 +164,10 @@ struct WorkspaceView: View {
             }
         }
         .tint(ReaderTheme.teal)
+    }
+
+    var body: some View {
+        interactiveWorkspace
 #if os(iOS)
         .fileImporter(
             isPresented: $model.isPlatformFileImporterPresented,
@@ -154,6 +190,11 @@ struct WorkspaceView: View {
                         }
                     }
             }
+            .modifier(WorkspaceLifecycleDialogs(
+                spaceRenameDraft: $spaceRenameDraft,
+                sourceRenameDraft: $sourceRenameDraft,
+                isActive: true
+            ))
             .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $isSettingsPresented) {
@@ -216,7 +257,7 @@ struct WorkspaceView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             if model.isReadingWorkspaceOpen {
                 ReaderNavigationSidebar()
-                    .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
+                    .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 300)
             } else {
                 LibrarySidebarView()
                     .navigationSplitViewColumnWidth(min: 210, ideal: 250, max: 310)
@@ -258,7 +299,7 @@ struct WorkspaceView: View {
                                 .accessibilityHidden(true)
                             ReaderInspectorView()
                                 .frame(width: min(338, geometry.size.width * 0.62))
-                                .shadow(color: .black.opacity(0.18), radius: 18, x: -5)
+                                .shadow(color: .black.opacity(0.12), radius: 12, x: -3)
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
@@ -399,6 +440,50 @@ struct WorkspaceView: View {
 #else
         "从此设备移除"
 #endif
+    }
+}
+
+/// Present from the persistent workspace, or from its currently visible
+/// navigation sheet. The conditional Library sidebar cannot own these dialogs.
+private struct WorkspaceLifecycleDialogs: ViewModifier {
+    @EnvironmentObject private var model: AppModel
+    @Binding var spaceRenameDraft: String
+    @Binding var sourceRenameDraft: String
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .alert("重命名空间", isPresented: Binding(
+                get: { isActive && model.spacePendingRename != nil },
+                set: { if !$0 && isActive { model.spacePendingRename = nil } }
+            ), presenting: model.spacePendingRename) { space in
+                TextField("空间名称", text: $spaceRenameDraft)
+                    .accessibilityIdentifier("space-rename-field")
+                Button("保存") { model.renameSpace(space.id, title: spaceRenameDraft) }
+                Button("取消", role: .cancel) { model.spacePendingRename = nil }
+            } message: { space in
+                Text("为“\(space.title)”输入新的空间名称。")
+            }
+            .alert("重命名来源", isPresented: Binding(
+                get: { isActive && model.sourcePendingRename != nil },
+                set: { if !$0 && isActive { model.sourcePendingRename = nil } }
+            ), presenting: model.sourcePendingRename) { source in
+                TextField("来源名称", text: $sourceRenameDraft)
+                    .accessibilityIdentifier("source-rename-field")
+                Button("保存") { model.renameSource(source.id, displayName: sourceRenameDraft) }
+                Button("取消", role: .cancel) { model.sourcePendingRename = nil }
+            } message: { source in
+                Text("为“\(source.displayName)”输入新的显示名称。")
+            }
+            .alert("删除阅读空间？", isPresented: Binding(
+                get: { isActive && model.spacePendingDeletion != nil },
+                set: { if !$0 && isActive { model.spacePendingDeletion = nil } }
+            ), presenting: model.spacePendingDeletion) { _ in
+                Button("删除空间", role: .destructive) { model.confirmSpaceDeletion() }
+                Button("取消", role: .cancel) { model.spacePendingDeletion = nil }
+            } message: { space in
+                Text("将删除“\(space.title)”及其仅属于该空间的来源；与其他空间共享的来源会继续保留。")
+            }
     }
 }
 

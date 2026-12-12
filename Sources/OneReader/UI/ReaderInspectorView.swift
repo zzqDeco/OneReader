@@ -2,8 +2,11 @@ import SwiftUI
 
 struct ReaderInspectorView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var noteDraft = ""
     @State private var question = ""
+    @State private var notesEditing: NotesEntry?
+    @State private var pendingNoteDeletion: Annotation?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -12,10 +15,27 @@ struct ReaderInspectorView: View {
             inspectorContent
         }
         .background(ReaderTheme.window)
+        .sheet(item: $notesEditing) { entry in
+            if let notes = model.notesCenter { NotesAnnotationEditor(entry: entry, model: notes) }
+        }
+        .alert(item: $pendingNoteDeletion) { annotation in
+            Alert(title: Text("删除这条\(annotation.kind.notesTitle)？"),
+                  message: Text("将删除原始标注及其标签关系。来源文件不会删除。"),
+                  primaryButton: .destructive(Text("确认删除")) {
+                    Task {
+                        do {
+                            if var entry = try await model.notesEntry(for: annotation) {
+                                entry.annotation = annotation
+                                try await model.notesCenter?.delete([entry])
+                            }
+                        } catch { model.notice = AppNotice(title: "无法删除标注", message: error.localizedDescription) }
+                    }
+                  }, secondaryButton: .cancel(Text("取消")))
+        }
     }
 
     private var inspectorHeader: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("阅读辅助")
                     .font(.headline)
@@ -24,22 +44,30 @@ struct ReaderInspectorView: View {
                     model.isInspectorPresented = false
                 } label: {
                     Image(systemName: "xmark")
+                        .frame(minWidth: ReaderChromeMetrics.actionHeight, minHeight: ReaderChromeMetrics.actionHeight)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭阅读辅助")
             }
-            Picker("阅读辅助视图", selection: $model.inspectorTab) {
-                ForEach(model.availableInspectorTabs) { tab in
-                    Image(systemName: tab.systemImage)
-                        .tag(tab)
-                        .help(tab.title)
-                        .accessibilityLabel(tab.title)
-                }
+            if dynamicTypeSize.isAccessibilitySize {
+                inspectorPicker.pickerStyle(.menu)
+            } else {
+                inspectorPicker.pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
         }
-        .padding(14)
+        .padding(16)
+    }
+
+    private var inspectorPicker: some View {
+        Picker("阅读辅助视图", selection: $model.inspectorTab) {
+            ForEach(model.availableInspectorTabs) { tab in
+                Text(tab.title)
+                    .tag(tab)
+                    .help(tab.title)
+                    .accessibilityLabel(tab.title)
+            }
+        }
+        .labelsHidden()
     }
 
     @ViewBuilder
@@ -49,6 +77,12 @@ struct ReaderInspectorView: View {
         case .evidence: evidenceView
         case .activity: activityView
         case .ask: askView
+        case .translation:
+            if model.isBilingualReadingAvailable {
+                BilingualReadingView(controller: model.bilingualReading)
+            } else {
+                ContentUnavailableView("双语阅读暂未开放", systemImage: "character.bubble")
+            }
         }
     }
 
@@ -65,21 +99,32 @@ struct ReaderInspectorView: View {
                 }
                 TextEditor(text: $noteDraft)
                     .font(.body)
+                    .scrollContentBackground(.hidden)
                     .frame(minHeight: 72, maxHeight: 110)
+                    .padding(4)
+                    .background(ReaderTheme.raised, in: RoundedRectangle(cornerRadius: 8))
                     .overlay {
                         RoundedRectangle(cornerRadius: 8)
                             .strokeBorder(.separator)
                     }
                     .accessibilityLabel("新笔记正文")
-                HStack {
-                    Button("添加书签") { model.addBookmark() }
+                ReaderAdaptiveActions {
+                    Button { model.addBookmark() } label: {
+                        ReaderActionLabel(title: "书签", systemImage: "bookmark")
+                    }
+                        .buttonStyle(.bordered)
                         .disabled(model.presentationDocument == nil)
-                    Button("高亮") { model.addHighlight() }
+                        .accessibilityLabel("添加书签")
+                    Button { model.addHighlight() } label: {
+                        ReaderActionLabel(title: "高亮", systemImage: "highlighter")
+                    }
+                        .buttonStyle(.bordered)
                         .disabled(!model.canCreateHighlight)
-                    Spacer()
-                    Button("保存笔记") {
+                    Button {
                         model.addNote(noteDraft)
                         noteDraft = ""
+                    } label: {
+                        ReaderActionLabel(title: "保存笔记", systemImage: "checkmark")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(noteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -87,6 +132,14 @@ struct ReaderInspectorView: View {
             }
             .padding(12)
             Divider()
+
+            Button(action: model.openNotesCenter) {
+                ReaderActionLabel(title: "打开笔记中心", systemImage: "note.text")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("打开全局笔记中心")
+            .padding(.horizontal, 12)
 
             if model.annotations.isEmpty {
                 ContentUnavailableView(
@@ -97,20 +150,40 @@ struct ReaderInspectorView: View {
             } else {
                 List(model.annotations) { annotation in
                     Button {
-                        model.openLocator(annotation.locator)
+                        Task {
+                            do {
+                                if let entry = try await model.notesEntry(for: annotation) {
+                                    await model.notesCenter?.open(entry)
+                                }
+                            } catch { model.notice = AppNotice(title: "无法打开标注", message: error.localizedDescription) }
+                        }
                     } label: {
-                        AnnotationRow(annotation: annotation)
+                        AnnotationRow(annotation: annotation, status: annotationStatus(annotation))
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
+                        Button("编辑笔记与标签", systemImage: "pencil") {
+                            Task {
+                                do { notesEditing = try await model.notesEntry(for: annotation) }
+                                catch { model.notice = AppNotice(title: "无法读取标注", message: error.localizedDescription) }
+                            }
+                        }
                         Button("删除", role: .destructive) {
-                            model.deleteAnnotation(annotation)
+                            pendingNoteDeletion = annotation
                         }
                     }
                 }
                 .listStyle(.inset)
+                .scrollContentBackground(.hidden)
             }
         }
+    }
+
+    private func annotationStatus(_ annotation: Annotation) -> ReaderAnnotationStatus {
+        let source = model.source(id: annotation.sourceID)
+        return ReaderAnnotationStatus(anchorState: annotation.anchorState,
+            sourceAvailable: source != nil,
+            isLatestSnapshot: source?.latestSnapshotID == annotation.snapshotID)
     }
 
     private var evidenceView: some View {
@@ -183,14 +256,13 @@ struct ReaderInspectorView: View {
                     Text(attentionDescription)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    HStack {
+                    ReaderAdaptiveActions {
                         if model.waitingAgentAttentionKind == .adapterCandidate {
                             Button("保留基础方案") { model.dismissWaitingAgentRun() }
                         }
                         if model.waitingAgentAttentionKind == .interrupted {
                             Button("放弃任务") { model.abandonInterruptedAgentRun() }
                         }
-                        Spacer()
                         Button(
                             model.waitingAgentAttentionKind == .interrupted
                                 ? "恢复任务"
@@ -267,36 +339,27 @@ struct ReaderInspectorView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if let answer = model.evidenceAnswer {
-                        Text(answer.answer)
-                            .textSelection(.enabled)
-                        if !answer.citations.isEmpty {
+                    if let currentQA = model.currentEvidenceQA {
+                        EvidenceQACard(
+                            qa: currentQA,
+                            onOpenCitation: { model.openEvidenceCitation($0) },
+                            onSaveAsNote: { model.saveEvidenceQAAsNote(currentQA, citationIndex: $0) }
+                        )
+
+                        let previousItems = model.evidenceQAHistory.filter { $0.id != currentQA.id }
+                        if !previousItems.isEmpty {
                             Divider()
-                            Text("证据")
-                                .font(.headline)
-                            ForEach(answer.citations) { citation in
-                                Button {
-                                    model.openLocator(citation.locator)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("“\(citation.quote)”")
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(4)
-                                        Text(citation.locator.conciseDescription)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(9)
-                                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+                            VStack(alignment: .leading, spacing: 10) {
+                                Label("历史问答记录", systemImage: "clock.arrow.circlepath")
+                                    .font(.headline)
+                                ForEach(previousItems) { item in
+                                    EvidenceQACard(
+                                        qa: item,
+                                        onOpenCitation: { model.openEvidenceCitation($0) },
+                                        onSaveAsNote: { model.saveEvidenceQAAsNote(item, citationIndex: $0) }
+                                    )
                                 }
-                                .buttonStyle(.plain)
                             }
-                        }
-                        ForEach(answer.limitations, id: \.self) { limitation in
-                            Label(limitation, systemImage: "info.circle")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
                     } else {
                         ContentUnavailableView(
@@ -312,7 +375,11 @@ struct ReaderInspectorView: View {
             Divider()
             VStack(spacing: 9) {
                 TextEditor(text: $question)
+                    .font(.body)
+                    .scrollContentBackground(.hidden)
                     .frame(minHeight: 58, maxHeight: 100)
+                    .padding(4)
+                    .background(ReaderTheme.raised, in: RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
                     .accessibilityLabel("向阅读助手提问")
                 HStack {
@@ -320,9 +387,11 @@ struct ReaderInspectorView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("提问") {
+                    Button {
                         model.askAgent(question)
                         question = ""
+                    } label: {
+                        ReaderActionLabel(title: "提问", systemImage: "arrow.up")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -333,8 +402,87 @@ struct ReaderInspectorView: View {
     }
 }
 
+private struct EvidenceQACard: View {
+    let qa: CompletedEvidenceQA
+    let onOpenCitation: (Locator) -> Void
+    let onSaveAsNote: (Int) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(qa.question)
+                        .font(.subheadline.weight(.semibold))
+                    Text(qa.createdAt, style: .time)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 4)
+                Button("存为笔记") {
+                    onSaveAsNote(0)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(qa.answer.citations.isEmpty)
+            }
+
+            Text(qa.answer.answer)
+                .font(.callout)
+                .textSelection(.enabled)
+
+            if !qa.answer.citations.isEmpty {
+                Divider()
+                Text("证据")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(qa.answer.citations.enumerated()), id: \.element.id) { index, citation in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            onOpenCitation(citation.locator)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("“\(citation.quote)”")
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(4)
+                                Text(citation.locator.conciseDescription)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+
+                        if qa.answer.citations.count > 1 {
+                            HStack {
+                                Spacer()
+                                Button("按此引证存为笔记") {
+                                    onSaveAsNote(index)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption2)
+                                .foregroundStyle(ReaderTheme.teal)
+                            }
+                        }
+                    }
+                    .padding(9)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+                }
+            }
+
+            ForEach(qa.answer.limitations, id: \.self) { limitation in
+                Label(limitation, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(11)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 11))
+    }
+}
+
 private struct AnnotationRow: View {
     let annotation: Annotation
+    let status: ReaderAnnotationStatus
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
@@ -345,7 +493,7 @@ private struct AnnotationRow: View {
                 Text(title)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(3)
-                if let note = annotation.note {
+                if annotation.selectedText != nil, let note = annotation.note {
                     Text(note)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -354,14 +502,14 @@ private struct AnnotationRow: View {
                 HStack {
                     Text(annotation.locator.conciseDescription)
                     Spacer()
-                    Text(annotation.anchorState.rawValue)
+                    ReaderAnnotationStatusLabel(status: status)
                 }
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
             }
         }
         .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     private var title: String {
@@ -418,7 +566,7 @@ private struct ActivityRow: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     private var auditSummary: String {
@@ -467,8 +615,9 @@ private struct InspectorSection<Content: View>: View {
                 .font(.headline)
             content
         }
-        .padding(12)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 11))
+        .background(ReaderTheme.raised, in: RoundedRectangle(cornerRadius: ReaderTheme.panelRadius))
+        .overlay { RoundedRectangle(cornerRadius: ReaderTheme.panelRadius).stroke(.separator.opacity(0.4), lineWidth: 0.5) }
     }
 }

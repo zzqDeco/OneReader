@@ -14,8 +14,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         let (app, runID) = launchEmptyLibrary()
         app.buttons["选择文件或目录"].tap()
         try selectFile("Release Public Book", in: app, runID: runID, folders: ["OneReader Fix Preview"])
-        let reader = app.otherElements["reader-pdf-view"]
-        XCTAssertTrue(reader.waitForExistence(timeout: 60))
+        let reader = try openImportedPDF("Release Public Book", in: app, timeout: 60)
         let initial = try settledMetrics(reader)
         XCTAssertEqual(try number("pageCount", in: initial), 252, "Observe the actual mounted public PDF")
         XCTAssertEqual(try number("page", in: initial), 0, "A fresh import must begin on its first page")
@@ -55,9 +54,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         app.terminate()
         app.launch()
-        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Release Public Book")).firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 20))
-        card.tap()
+        tapSpaceCard(matching: "Release Public Book", in: app, timeout: 20)
         XCTAssertTrue(reader.waitForExistence(timeout: 20))
         let restored = try settledMetrics(reader)
         XCTAssertEqual(try number("pageCount", in: restored), 252)
@@ -84,8 +81,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         XCTAssertTrue(local.waitForExistence(timeout: 10))
         local.tap()
         try selectFile("Picker PDF", in: app, runID: runID)
-        let reader = app.otherElements["reader-pdf-view"]
-        XCTAssertTrue(reader.waitForExistence(timeout: 30), "The selected PDF never reached the reader: \(app.debugDescription)")
+        let reader = try openImportedPDF("Picker PDF", in: app, timeout: 30)
         let initial = try settledMetrics(reader)
         try assertPageFitsViewport(initial)
         attach(app, "picked-PDF-fits-width")
@@ -105,9 +101,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         attach(app, "pinch-out-preserved")
         app.terminate()
         app.launch()
-        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Picker PDF")).firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 20), "Picked source did not survive relaunch")
-        card.tap()
+        tapSpaceCard(matching: "Picker PDF", in: app, timeout: 20, message: "Picked source did not survive relaunch")
         XCTAssertTrue(reader.waitForExistence(timeout: 20))
         attach(app, "picked-PDF-readable-after-relaunch")
     }
@@ -117,7 +111,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         app.launchEnvironment["ONEREADER_UI_TEST_RECOVERY_ID"] = UUID().uuidString
         app.launch()
         XCTAssertTrue(app.staticTexts["recovery-fixture-ready"].waitForExistence(timeout: 45))
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Recovery PDF")).firstMatch.tap()
+        tapSpaceCard(matching: "Recovery PDF", in: app, timeout: 20)
         let reader = app.otherElements["reader-pdf-view"]
         XCTAssertTrue(reader.waitForExistence(timeout: 20))
         let fit = try number("scale", in: settledMetrics(reader))
@@ -149,7 +143,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         app.launchEnvironment["ONEREADER_UI_TEST_RECOVERY_ID"] = UUID().uuidString
         app.launch()
         XCTAssertTrue(app.staticTexts["recovery-fixture-ready"].waitForExistence(timeout: 45))
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Recovery PDF")).firstMatch.tap()
+        tapSpaceCard(matching: "Recovery PDF", in: app, timeout: 20)
         let reader = app.otherElements["reader-pdf-view"]
         XCTAssertTrue(reader.waitForExistence(timeout: 20))
         _ = try settledMetrics(reader)
@@ -169,7 +163,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         app.launchEnvironment["ONEREADER_UI_TEST_RECOVERY_ID"] = UUID().uuidString
         app.launch()
         XCTAssertTrue(app.staticTexts["recovery-fixture-ready"].waitForExistence(timeout: 45))
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Recovery PDF")).firstMatch.tap()
+        tapSpaceCard(matching: "Recovery PDF", in: app, timeout: 20)
         let reader = app.otherElements["reader-pdf-view"]
         XCTAssertTrue(reader.waitForExistence(timeout: 20))
         let fit = try number("scale", in: settledMetrics(reader))
@@ -233,7 +227,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         XCTAssertTrue(local.waitForExistence(timeout: 10), "The import sheet did not open after cancellation: \(app.debugDescription)")
         local.tap()
         try selectFile("Picker PDF", in: app, runID: runID)
-        XCTAssertTrue(app.otherElements["reader-pdf-view"].waitForExistence(timeout: 30))
+        _ = try openImportedPDF("Picker PDF", in: app, timeout: 30)
         app.buttons["更多"].tap()
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "加入当前阅读空间")).firstMatch.tap()
         try selectFile("Picker Note", in: app, runID: runID)
@@ -250,8 +244,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         let (app, runID) = launchEmptyLibrary()
         app.buttons["选择文件或目录"].tap()
         try selectFile("Picker Mixed PDF", in: app, runID: runID)
-        let reader = app.otherElements["reader-pdf-view"]
-        XCTAssertTrue(reader.waitForExistence(timeout: 30))
+        let reader = try openImportedPDF("Picker Mixed PDF", in: app, timeout: 30)
         try assertPageFitsViewport(try settledMetrics(reader))
         app.buttons["下一项"].tap()
         let wider = try settledMetrics(reader)
@@ -261,9 +254,7 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         app.terminate()
         app.launch()
-        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Picker Mixed PDF")).firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 20))
-        card.tap()
+        tapSpaceCard(matching: "Picker Mixed PDF", in: app, timeout: 20)
         XCTAssertTrue(reader.waitForExistence(timeout: 20))
         let restored = try settledMetrics(reader)
         XCTAssertEqual(try number("page", in: restored), 1)
@@ -282,6 +273,71 @@ final class FileImportAndPDFZoomUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["recovery-fixture-ready"].waitForExistence(timeout: 30))
         XCTAssertTrue(app.buttons["选择文件或目录"].exists, "The test must start with an empty Library")
         return (app, runID)
+    }
+
+    private func openImportedPDF(_ title: String, in app: XCUIApplication, timeout: TimeInterval) throws -> XCUIElement {
+        let reader = app.otherElements["reader-pdf-view"]
+        let card = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+            "space-card-",
+            title
+        )).firstMatch
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if reader.exists {
+                return reader
+            }
+            if card.exists {
+                scrollCardIntoUnobstructedViewport(card, in: app)
+                card.tap()
+                XCTAssertTrue(reader.waitForExistence(timeout: 20), "The imported PDF card failed to open the reader: \(app.debugDescription)")
+                return reader
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        XCTAssertTrue(reader.exists, "The selected PDF never reached the reader or inbox shelf: \(app.debugDescription)")
+        return reader
+    }
+
+    private func tapSpaceCard(
+        matching title: String,
+        in app: XCUIApplication,
+        timeout: TimeInterval,
+        message: String? = nil
+    ) {
+        let card = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+            "space-card-",
+            title
+        )).firstMatch
+        XCTAssertTrue(
+            card.waitForExistence(timeout: timeout),
+            message ?? "Space card '\(title)' missing: \(app.debugDescription)"
+        )
+        scrollCardIntoUnobstructedViewport(card, in: app)
+        card.tap()
+    }
+
+    private func scrollCardIntoUnobstructedViewport(_ card: XCUIElement, in app: XCUIApplication) {
+        let scrollView = app.scrollViews["library-scroll-view"]
+        guard scrollView.exists else { return }
+        let safeTop = app.frame.minY + 130
+        let safeBottom = app.frame.maxY - 150
+        for _ in 0..<6 {
+            let frame = card.frame
+            if frame.midY >= safeTop && frame.midY <= safeBottom {
+                return
+            }
+            if frame.midY > safeBottom {
+                let start = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+                let end = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            } else {
+                let start = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                let end = scrollView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            }
+        }
     }
 
     private func selectFile(_ name: String, in app: XCUIApplication, runID: String, folders: [String]? = nil) throws {

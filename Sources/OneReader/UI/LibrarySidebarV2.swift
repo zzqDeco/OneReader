@@ -9,6 +9,11 @@ struct LibrarySidebarView: View {
             Divider()
             List {
                 Section("资料库") {
+                    Button(action: model.openNotesCenter) {
+                        Label("笔记", systemImage: "note.text")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("library-notes")
                     ForEach(LibraryCollection.allCases) { collection in
                         Button {
                             model.selectCollection(collection)
@@ -31,14 +36,14 @@ struct LibrarySidebarView: View {
                                 : Color.clear
                         )
                         .accessibilityAddTraits(
-                            model.selectedCollection == collection ? .isSelected : []
+                            model.selectedCollection == collection && !model.isReadingWorkspaceOpen ? .isSelected : []
                         )
                     }
                 }
 
                 if !model.spaces.isEmpty {
                     Section("阅读空间") {
-                        ForEach(model.spaces) { space in
+                        ForEach(model.spaces.filter { $0.organizationState != .archived }) { space in
                             Button {
                                 model.openSpace(space.id)
                             } label: {
@@ -49,6 +54,7 @@ struct LibrarySidebarView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(model.selectedSpaceID == space.id && model.isReadingWorkspaceOpen ? .isSelected : [])
                             .listRowBackground(
                                 model.selectedSpaceID == space.id && model.isReadingWorkspaceOpen
                                     ? ReaderTheme.teal.opacity(0.12)
@@ -57,6 +63,15 @@ struct LibrarySidebarView: View {
                             .contextMenu {
                                 Button(space.isFavorite ? "取消收藏" : "收藏") {
                                     model.toggleSpaceFavorite(space.id)
+                                }
+                                Button("重命名空间…") {
+                                    model.requestSpaceRename(space)
+                                }
+                                Divider()
+                                SpaceOrganizationMenu(spaceIDs: [space.id])
+                                Divider()
+                                Button("删除空间…", role: .destructive) {
+                                    model.requestSpaceDeletion(space)
                                 }
                             }
                         }
@@ -69,12 +84,11 @@ struct LibrarySidebarView: View {
             Button {
                 model.isImportSheetPresented = true
             } label: {
-                Label("添加材料", systemImage: "plus.circle.fill")
+                ReaderActionLabel(title: "添加材料", systemImage: "plus")
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .padding(12)
             .keyboardShortcut("o", modifiers: [.command])
             .accessibilityHint("打开统一来源导入器")
         }
@@ -85,35 +99,40 @@ struct LibrarySidebarView: View {
     private var brandHeader: some View {
         HStack(spacing: 11) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(ReaderTheme.accent)
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(ReaderTheme.accentMuted)
                 Image(systemName: "books.vertical.fill")
-                    .foregroundStyle(.white)
-                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(ReaderTheme.accent)
+                    .font(.body.weight(.semibold))
             }
-            .frame(width: 40, height: 40)
+            .frame(width: 32, height: 32)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("OneReader")
                     .font(.headline)
-                Text("你的统一阅读资料库")
-                    .font(.caption2)
+                Text("本机阅读资料库")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
-        .padding(14)
+        .padding(16)
         .accessibilityElement(children: .combine)
     }
 
     private func count(for collection: LibraryCollection) -> Int {
         switch collection {
-        case .allSpaces: model.spaces.count
-        case .recent: model.spaces.filter { $0.lastOpenedAt != nil }.count
+        case .allSpaces: model.spaces.filter { $0.organizationState != .archived }.count
+        case .recent: model.spaces.filter { $0.lastOpenedAt != nil && $0.organizationState != .archived }.count
         case .processing: model.activePendingImportCount + model.agentRuns.filter {
             $0.state == .queued || $0.state == .running
         }.count
-        case .favorites: model.spaces.filter(\.isFavorite).count
+        case .favorites: model.spaces.filter { $0.isFavorite && $0.organizationState != .archived }.count
+        case .inbox: model.spaces.filter { $0.organizationState == .inbox }.count
+            + model.captureJobs.filter { $0.phase != .ready && $0.sourceID == nil }.count
+        case .reading: model.spaces.filter { $0.organizationState == .reading }.count
+        case .read: model.spaces.filter { $0.organizationState == .read }.count
+        case .archived: model.spaces.filter { $0.organizationState == .archived }.count
         }
     }
 }
@@ -138,7 +157,7 @@ private struct SpaceSidebarRow: View {
                         Text("\(Int(progress * 100))%")
                     }
                 }
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
             }
             Spacer(minLength: 2)

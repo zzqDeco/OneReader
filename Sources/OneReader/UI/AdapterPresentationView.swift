@@ -19,6 +19,8 @@ struct PresentationSurfaceDescriptor: Identifiable, Hashable, Sendable {
 
 struct PresentationRegistry: Sendable {
     static let standard = PresentationRegistry(descriptors: [
+        PresentationSurfaceDescriptor(id: .nativeImage, supportsTextSelection: true,
+            supportsStructuredHighlight: true, supportsFind: true, limitation: "文字选择和搜索需先在本机识别"),
         PresentationSurfaceDescriptor(
             id: .pdfKit,
             supportsTextSelection: true,
@@ -84,6 +86,9 @@ struct AdapterPresentationView: View {
     let onPositionChange: (ReadingPositionUpdate) -> Void
     var pdfZoomRequest: PDFZoomRequest? = nil
     var onPDFZoomChange: ((Double) -> Void)? = nil
+    var ocrRevision: OCRRevision? = nil
+    var ocrTextSelectionEnabled = false
+    var highlights: [Annotation] = []
 
     var body: some View {
         Group {
@@ -100,7 +105,10 @@ struct AdapterPresentationView: View {
                         onSelectionChange: onSelectionChange,
                         onPositionChange: onPositionChange,
                         zoomRequest: pdfZoomRequest,
-                        onZoomChange: onPDFZoomChange
+                        onZoomChange: onPDFZoomChange,
+                        ocrRevision: ocrRevision,
+                        ocrTextSelectionEnabled: ocrTextSelectionEnabled,
+                        highlights: highlights
                     )
 #else
                     ManagedPDFPresentation(
@@ -110,7 +118,10 @@ struct AdapterPresentationView: View {
                         pageIndex: document.locator.pdfPageIndex ?? 0,
                         scale: preferences.pdfScale,
                         onSelectionChange: onSelectionChange,
-                        onPositionChange: onPositionChange
+                        onPositionChange: onPositionChange,
+                        ocrRevision: ocrRevision,
+                        ocrTextSelectionEnabled: ocrTextSelectionEnabled,
+                        highlights: highlights
                     )
 #endif
                 } else {
@@ -118,6 +129,9 @@ struct AdapterPresentationView: View {
                 }
             case .nativeMarkdown:
                 nativePresentation(kind: .markdown)
+            case .nativeImage:
+                OCRImagePresentation(document: document, revision: ocrRevision, selectable: ocrTextSelectionEnabled,
+                    onSelection: onSelectionChange, onPosition: onPositionChange, captureTargetID: captureTargetID)
             case .nativeText:
                 nativePresentation(kind: .text)
             case .nativeCode:
@@ -129,7 +143,8 @@ struct AdapterPresentationView: View {
                     preferences: preferences,
                     colorScheme: resolvedColorScheme,
                     onSelectionChange: onSelectionChange,
-                    onPositionChange: onPositionChange
+                    onPositionChange: onPositionChange,
+                    highlights: highlights
                 )
             case .quickLook:
                 if let url = document.contentURL {
@@ -196,7 +211,8 @@ struct AdapterPresentationView: View {
             captureTargetID: captureTargetID,
             preferences: preferences,
             onSelectionChange: onSelectionChange,
-            onPositionChange: onPositionChange
+            onPositionChange: onPositionChange,
+            highlights: highlights
         )
 #if os(iOS)
         GeometryReader { geometry in
@@ -305,6 +321,7 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
     let preferences: ReaderPreferences
     let onSelectionChange: (ReaderSelection?) -> Void
     let onPositionChange: (ReadingPositionUpdate) -> Void
+    var highlights: [Annotation] = []
 
     private var isCode: Bool { kind == .code }
 
@@ -402,6 +419,9 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
                     ]
                 )
             }
+            textView.baseRenderedString = NSAttributedString(attributedString: rendered)
+            textView.highlightsSignature = nil
+            textView.appliedHighlightRanges = []
             textView.textStorage?.setAttributedString(rendered)
             if kind != .markdown {
                 textView.font = font
@@ -412,7 +432,28 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
             textView.anchorSignature = nil
         }
         resizeMarkdownImages(in: textView)
+        applyHighlights(to: textView)
         applyAnchor(to: textView)
+    }
+
+    private func applyHighlights(to textView: ReaderTextView) {
+        let signature = InlineHighlightSupport.highlightsSignature(
+            for: highlights,
+            documentLocator: locator
+        )
+        guard textView.highlightsSignature != signature,
+              let storage = textView.textStorage else { return }
+        let base = textView.baseRenderedString ?? NSAttributedString(attributedString: storage)
+        textView.baseRenderedString = base
+        textView.highlightsSignature = signature
+        textView.appliedHighlightRanges = InlineHighlightSupport.applyNativeHighlights(
+            for: highlights,
+            documentLocator: locator,
+            isMarkdown: kind == .markdown,
+            baseAttributedString: base,
+            to: storage,
+            previousRanges: textView.appliedHighlightRanges
+        )
     }
 
     private func resizeMarkdownImages(
@@ -879,6 +920,9 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
 private final class ReaderTextView: NSTextView {
     var renderSignature: String?
     var anchorSignature: String?
+    var baseRenderedString: NSAttributedString?
+    var highlightsSignature: String?
+    var appliedHighlightRanges: [NSRange] = []
     var isApplyingAnchor = false
     var pendingAnchor: ((ReaderTextView) -> Void)?
     private var anchorScheduled = false
@@ -940,6 +984,9 @@ private struct ManagedPDFPresentation: NSViewRepresentable {
     let scale: Double
     let onSelectionChange: (ReaderSelection?) -> Void
     let onPositionChange: (ReadingPositionUpdate) -> Void
+    var ocrRevision: OCRRevision? = nil
+    var ocrTextSelectionEnabled = false
+    var highlights: [Annotation] = []
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -957,10 +1004,26 @@ private struct ManagedPDFPresentation: NSViewRepresentable {
 
     func updateNSView(_ view: ReadingPDFView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.ocrOverlay.install(in: view, revision: ocrRevision,
+            selectable: ocrTextSelectionEnabled, locator: documentLocator, onSelection: onSelectionChange)
         if context.coordinator.loadedURL != url {
             view.document = PDFDocument(url: url)
             context.coordinator.loadedURL = url
             context.coordinator.appliedAnchorSignature = nil
+            context.coordinator.appliedHighlightsSignature = nil
+        }
+        let highlightsSignature = InlineHighlightSupport.highlightsSignature(
+            for: highlights,
+            documentLocator: documentLocator
+        )
+        if context.coordinator.appliedHighlightsSignature != highlightsSignature,
+           let document = view.document {
+            context.coordinator.appliedHighlightsSignature = highlightsSignature
+            InlineHighlightSupport.applyPDFHighlights(
+                highlights,
+                to: document,
+                documentLocator: documentLocator
+            )
         }
         let requestedScale = min(max(scale, 0.5), 3)
         if abs(view.scaleFactor - requestedScale) > 0.001 { view.scaleFactor = requestedScale }
@@ -1021,8 +1084,10 @@ private struct ManagedPDFPresentation: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         var parent: ManagedPDFPresentation
+        let ocrOverlay = OCRPDFOverlayProvider()
         var loadedURL: URL?
         var appliedAnchorSignature: String?
+        var appliedHighlightsSignature: String?
         var isApplyingAnchor = false
         lazy var positionObserver = PDFReadingPositionObserver(
             base: { [weak self] in self?.parent.documentLocator },
@@ -1065,22 +1130,8 @@ private struct ManagedPDFPresentation: NSViewRepresentable {
             }
             let pageIndex = document.index(for: page)
             let rect = selection.bounds(for: page)
-            var payload = parent.documentLocator.payload
-            PDFViewportAnchor.payloadKeys.forEach { payload[$0] = nil }
-            payload["pageIndex"] = String(pageIndex)
-            payload["rect"] = [rect.minX, rect.minY, rect.width, rect.height]
-                .map { String(format: "%.3f", $0) }
-                .joined(separator: ",")
-            let locator = Locator(
-                sourceID: parent.documentLocator.sourceID,
-                snapshotID: parent.documentLocator.snapshotID,
-                adapterID: parent.documentLocator.adapterID,
-                payload: payload,
-                structuralPath: "page/\(pageIndex)",
-                textQuote: TextQuote(prefix: nil, exact: selected, suffix: nil),
-                fingerprint: AdapterUtilities.sha256(selected)
-            )
-            parent.onSelectionChange(ReaderSelection(text: selected, locator: locator))
+            parent.onSelectionChange(NativePDFSelectionAnchor.selection(base: parent.documentLocator,
+                pageIndex: pageIndex, rectangle: rect, text: selected))
         }
     }
 }
@@ -1106,6 +1157,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
     let colorScheme: ColorScheme
     let onSelectionChange: (ReaderSelection?) -> Void
     let onPositionChange: (ReadingPositionUpdate) -> Void
+    var highlights: [Annotation] = []
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1160,12 +1212,14 @@ struct ControlledWebPresentation: NSViewRepresentable {
         ].joined(separator: ":")
         let anchorID = Self.anchorSignature(document.locator)
         guard context.coordinator.loadedDocumentID != renderID else {
+            context.coordinator.applyHighlights(in: view)
             context.coordinator.applyAnchor(anchorID, in: view)
             return
         }
         context.coordinator.loadedDocumentID = renderID
         context.coordinator.pendingAnchorID = anchorID
         context.coordinator.appliedAnchorID = nil
+        context.coordinator.appliedHighlightsSignature = nil
         context.coordinator.resetCapturedPosition()
         let baseURL = URL(string: "onereader-content://\(document.locator.snapshotID)/")
         view.loadHTMLString(styledHTML, baseURL: baseURL)
@@ -1392,6 +1446,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
         var loadedDocumentID: String?
         var pendingAnchorID: String?
         var appliedAnchorID: String?
+        var appliedHighlightsSignature: String?
         private weak var observedWebView: WKWebView?
         private var lastPath: String?
         private var lastOutlinePath: String?
@@ -1524,6 +1579,23 @@ struct ControlledWebPresentation: NSViewRepresentable {
         }
 
         @MainActor
+        func applyHighlights(in webView: WKWebView) {
+            guard !webView.isLoading else { return }
+            let signature = InlineHighlightSupport.highlightsSignature(
+                for: parent.highlights,
+                documentLocator: parent.document.locator
+            )
+            guard appliedHighlightsSignature != signature else { return }
+            appliedHighlightsSignature = signature
+            webView.evaluateJavaScript(
+                InlineHighlightSupport.webHighlightJavaScript(
+                    for: parent.highlights,
+                    documentLocator: parent.document.locator
+                )
+            )
+        }
+
+        @MainActor
         func applyAnchor(_ anchorID: String, in webView: WKWebView) {
             guard appliedAnchorID != anchorID else { return }
             pendingAnchorID = anchorID
@@ -1537,6 +1609,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
 
         @MainActor
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            applyHighlights(in: webView)
             let anchorID = pendingAnchorID
                 ?? ControlledWebPresentation.anchorSignature(parent.document.locator)
             applyAnchor(anchorID, in: webView)

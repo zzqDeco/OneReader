@@ -17,7 +17,15 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 
 | Document | Purpose | Status |
 | --- | --- | --- |
-| [v0.3.3 reader maintenance release](release-v0.3.3.plan.md) | Candidate physical-iPhone regression, protected promotion, preview publication and downloaded-artifact verification | Active |
+| [v0.4.0 release](release-v0.4.0.plan.md) | Version 0.4.0 (7) release preparation, physical iPhone & macOS acceptance, protected promotion, and asset verification | Delivered |
+| [Native reader UI polish](native-ui-polish.plan.md) | Consistent macOS/iPhone Library, notes and reading-assistance visual refinement | Delivered |
+| [Progressive Evidence Desk](progressive-evidence-desk.plan.md) | Desk lifecycle, search, inline evidence, intent recovery, and PR #35 review repairs | Delivered |
+| [Reader features integration](reader-features-integration.plan.md) | Capture, notes and OCR delivery; retained bilingual implementation is deferred | Delivered |
+| [Bilingual reading](bilingual-reading.plan.md) | Retained paragraph translation/cache implementation; product entrypoints deferred | Active |
+| [全局笔记中心与 Markdown 导出](notes-center-export.plan.md) | Native cross-Library annotations, private search, tags, safe source links and static export | Delivered |
+| [Quick capture and reading inbox](capture-inbox.plan.md) | Durable capture receipts, native inbox organization and iPhone Share Extension | Delivered |
+| [Local OCR](local-ocr.plan.md) | Immutable local recognition, original-region reading and revision-safe evidence | Delivered |
+| [v0.3.3 reader maintenance release](release-v0.3.3.plan.md) | Candidate physical-iPhone regression, protected promotion, preview publication and downloaded-artifact verification | Delivered |
 | [PDF native order and viewport recovery](pdf-native-order-viewport.plan.md) | First-page/spine ordering and complete zoomed mixed-width PDF viewport recovery; accepted into dev | Delivered |
 | [iPhone file import and PDF zoom](ios-import-pdf-zoom.plan.md) | Retained picker requests, native pinch, mixed-width canvas alignment and real-device regressions | Active |
 | [Markdown full-text search recovery](markdown-fulltext-index.plan.md) | Complete text indexing, existing-index rebuild, and anchored search acceptance for v0.3.3; accepted into dev | Delivered |

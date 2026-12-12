@@ -90,32 +90,39 @@ struct AgentRunRequest: Codable, Hashable, Sendable {
     let task: AgentTaskKind
     let pipeline: AgentPipelineKind?
     let goal: String?
+    /// nil preserves the legacy pipeline; an explicit value belongs to an intent run.
+    let skipHighConfidenceRouting: Bool?
     let question: String?
     let targetSourceID: String?
     let targetSnapshotID: String?
     let expectedSnapshotIDs: Set<String>
     let snapshotManifest: [String: String]
+    let translation: TranslationRequest?
 
     init(
         spaceID: String,
         task: AgentTaskKind,
         pipeline: AgentPipelineKind? = nil,
         goal: String? = nil,
+        skipHighConfidenceRouting: Bool? = nil,
         question: String? = nil,
         targetSourceID: String? = nil,
         targetSnapshotID: String? = nil,
         expectedSnapshotIDs: Set<String> = [],
-        snapshotManifest: [String: String] = [:]
+        snapshotManifest: [String: String] = [:],
+        translation: TranslationRequest? = nil
     ) {
         self.spaceID = spaceID
         self.task = task
         self.pipeline = pipeline
         self.goal = goal
+        self.skipHighConfidenceRouting = skipHighConfidenceRouting
         self.question = question
         self.targetSourceID = targetSourceID
         self.targetSnapshotID = targetSnapshotID
         self.expectedSnapshotIDs = expectedSnapshotIDs
         self.snapshotManifest = snapshotManifest
+        self.translation = translation
     }
 }
 
@@ -156,6 +163,7 @@ enum AgentStructuredOutput: Codable, Hashable, Sendable {
     case readingPlan(ReadingPlanDraft)
     case evidenceAnswer(EvidenceAnswer)
     case scoutingSummary(String)
+    case translation(TranslationDraft)
 }
 
 struct AgentModelRequest: Codable, Hashable, Sendable {

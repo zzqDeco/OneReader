@@ -58,6 +58,7 @@ struct ReadingSpace: Identifiable, Codable, Hashable, Sendable {
     let createdAt: Date
     var updatedAt: Date
     var lastOpenedAt: Date?
+    var organizationState: SpaceOrganizationState
 
     init(
         id: String = UUID().uuidString.lowercased(),
@@ -65,7 +66,8 @@ struct ReadingSpace: Identifiable, Codable, Hashable, Sendable {
         isFavorite: Bool = false,
         createdAt: Date = .now,
         updatedAt: Date = .now,
-        lastOpenedAt: Date? = nil
+        lastOpenedAt: Date? = nil,
+        organizationState: SpaceOrganizationState = .reading
     ) {
         self.id = id
         self.title = title
@@ -73,6 +75,22 @@ struct ReadingSpace: Identifiable, Codable, Hashable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.lastOpenedAt = lastOpenedAt
+        self.organizationState = organizationState
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, isFavorite, createdAt, updatedAt, lastOpenedAt, organizationState
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        title = try values.decode(String.self, forKey: .title)
+        isFavorite = try values.decode(Bool.self, forKey: .isFavorite)
+        createdAt = try values.decode(Date.self, forKey: .createdAt)
+        updatedAt = try values.decode(Date.self, forKey: .updatedAt)
+        lastOpenedAt = try values.decodeIfPresent(Date.self, forKey: .lastOpenedAt)
+        organizationState = try values.decodeIfPresent(SpaceOrganizationState.self, forKey: .organizationState) ?? .reading
     }
 }
 
@@ -412,7 +430,70 @@ struct ReadingProgress: Codable, Hashable, Sendable {
     var currentPlanStepID: String?
     var units: [String: UnitProgress]
     var sourcePositions: [String: SourcePosition]
+    var sourceRoles: [String: SpaceSourceRole]
     var lastActiveAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case graphVersion
+        case activeGoal
+        case currentUnitID
+        case currentPlanStepID
+        case units
+        case sourcePositions
+        case sourceRoles
+        case lastActiveAt
+    }
+
+    init(
+        schemaVersion: Int = Self.currentSchemaVersion,
+        graphVersion: String? = nil,
+        activeGoal: ReadingGoal = .systematic,
+        currentUnitID: String? = nil,
+        currentPlanStepID: String? = nil,
+        units: [String: UnitProgress] = [:],
+        sourcePositions: [String: SourcePosition] = [:],
+        sourceRoles: [String: SpaceSourceRole] = [:],
+        lastActiveAt: Date = .now
+    ) {
+        self.schemaVersion = schemaVersion
+        self.graphVersion = graphVersion
+        self.activeGoal = activeGoal
+        self.currentUnitID = currentUnitID
+        self.currentPlanStepID = currentPlanStepID
+        self.units = units
+        self.sourcePositions = sourcePositions
+        self.sourceRoles = sourceRoles
+        self.lastActiveAt = lastActiveAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        graphVersion = try container.decodeIfPresent(String.self, forKey: .graphVersion)
+        activeGoal = try container.decode(ReadingGoal.self, forKey: .activeGoal)
+        currentUnitID = try container.decodeIfPresent(String.self, forKey: .currentUnitID)
+        currentPlanStepID = try container.decodeIfPresent(String.self, forKey: .currentPlanStepID)
+        units = try container.decode([String: UnitProgress].self, forKey: .units)
+        sourcePositions = try container.decode([String: SourcePosition].self, forKey: .sourcePositions)
+        sourceRoles = try container.decodeIfPresent([String: SpaceSourceRole].self, forKey: .sourceRoles) ?? [:]
+        lastActiveAt = try container.decode(Date.self, forKey: .lastActiveAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encodeIfPresent(graphVersion, forKey: .graphVersion)
+        try container.encode(activeGoal, forKey: .activeGoal)
+        try container.encodeIfPresent(currentUnitID, forKey: .currentUnitID)
+        try container.encodeIfPresent(currentPlanStepID, forKey: .currentPlanStepID)
+        try container.encode(units, forKey: .units)
+        try container.encode(sourcePositions, forKey: .sourcePositions)
+        if !sourceRoles.isEmpty {
+            try container.encode(sourceRoles, forKey: .sourceRoles)
+        }
+        try container.encode(lastActiveAt, forKey: .lastActiveAt)
+    }
 
     static var empty: ReadingProgress {
         ReadingProgress(
@@ -423,12 +504,17 @@ struct ReadingProgress: Codable, Hashable, Sendable {
             currentPlanStepID: nil,
             units: [:],
             sourcePositions: [:],
+            sourceRoles: [:],
             lastActiveAt: .now
         )
     }
 
     func state(for unitID: String) -> UnitProgressState {
         units[unitID]?.state ?? .unseen
+    }
+
+    func role(for sourceID: String) -> SpaceSourceRole {
+        sourceRoles[sourceID] ?? .primary
     }
 
     var completedUnitIDs: Set<String> {
@@ -587,6 +673,7 @@ enum AgentTaskKind: String, Codable, CaseIterable, Sendable {
     case materializeGraph
     case projectRoute
     case answerWithEvidence
+    case translateFragments
 }
 
 struct AgentRun: Identifiable, Codable, Hashable, Sendable {

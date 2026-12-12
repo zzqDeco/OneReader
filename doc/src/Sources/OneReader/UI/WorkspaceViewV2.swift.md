@@ -2,6 +2,13 @@
 
 Owns the Library-first Apple-platform composition, generic import surfaces,
 toolbar actions, removal/large-import confirmations, and drag/drop.
+Space/source rename and Space-deletion alerts are hosted here rather than on
+the conditional Library sidebar. Their drafts live at workspace scope. A
+presented compact navigation sheet owns the active alert presenter while the
+root presenter is inactive, avoiding presentation from an obscured controller.
+Lifecycle, common presentation, interaction, and platform presentation use bounded
+computed-view expressions for Xcode 26.6 type checking; modifier order and all
+state ownership remain on the same workspace.
 
 One outer `NavigationSplitView` owns the leading context. Its sidebar shows
 Library navigation while browsing, then replaces that content with reading
@@ -29,3 +36,10 @@ Each mounted workspace owns a stable reading-capture target. A narrow native
 window observer activates that target only when its `NSWindow` or `UIWindow`
 becomes key, keeping shared-model capture requests tied to the window the user
 is actually reading.
+
+The visual-refinement branch uses a 240-point ideal reading-navigation column
+and quieter drawer elevation. Named navigation/Inspector tabs and adaptive
+notes/import/OCR action groups use [shared chrome](ReaderChrome.swift.md), but
+the root still accepts only the host's available tabs. No visual policy may
+re-enable a deferred feature, change a modal handoff, or replace native reader
+gesture/position capture.
