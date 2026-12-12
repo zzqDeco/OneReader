@@ -12,8 +12,8 @@ Library 的“笔记中心”可跨空间查找书签、高亮和笔记，管理
 界面采用统一的原生阅读层级：资料库的继续阅读与书架、带文字的阅读导航、
 可折叠的筛选与识别设置，以及窄屏下自动堆叠的操作。继续阅读、阅读工具栏
 和笔记状态按可用宽度适配；笔记尚未载入时不冒充空结果。阅读画布和原生
-滚动、缩放行为不变。iPhone 大字号的真机视觉验收仍待完成，详见
-[UI 优化与验收边界](plan/native-ui-polish.plan.md)。
+滚动、缩放行为不变；完整 macOS 与物理 iPhone 真机回归记录见
+[v0.4.0 发布说明](doc/release-v0.4.0.md) 与 [UI 优化记录](plan/native-ui-polish.plan.md)。
 
 The Library core, source adapters, optional Reading Agent, and reading facts are
 shared by all three platforms. SwiftUI adapts the shell to an iPhone drill-down
@@ -41,7 +41,7 @@ scheme, or build the unsigned universal Simulator app with:
 scripts/build-ios-simulator.sh
 ```
 
-The shared target remains iPad-capable, but v0.3.3 release acceptance is scoped
+The shared target remains iPad-capable, but v0.4.0 release acceptance is scoped
 to macOS and a connected physical iPhone; physical iPad acceptance is deferred.
 
 ### Quick capture and inbox
@@ -130,20 +130,14 @@ not publish, tag, or push anything.
 
 ## Current architecture
 
-The published v0.3.2 Developer Preview focuses on cross-format reading-position recovery:
-PDF within-page viewports and layout-aware native text/Markdown restoration.
-See the [release notes](doc/release-v0.3.2.md) for evidence and distribution
-boundaries. It remains ad-hoc signed and unnotarized.
-The v0.3.3 candidate repairs Markdown paragraph indexing and rebuilds
-old derived search data without rewriting notes or reading positions. This fix
-is not included in the published v0.3.2 binaries.
-
-The PDF maintenance slice also restores native first-page/EPUB-spine order and
-retains macOS zoomed-PDF horizontal viewport placement, including mixed-width
-documents. Existing saved positions are preserved; these repairs are not in
-the published v0.3.2 binaries. See [reader behavior](doc/reader-workspace.md) and
-the [v0.3.3 candidate notes](doc/release-v0.3.3.md). Publication is gated separately
-from candidate validation; prior releases remain immutable.
+The v0.4.0 Developer Preview unites the Progressive Evidence Desk workflow
+(Space/Source lifecycle, unified Library search, non-destructive inline canvas
+highlights, contextual selection bar, and intent-driven Reading Agent Q&A-to-note
+loop), local on-device OCR, Quick Capture & Reading Inbox, Global Notes Center
+with static Markdown export, and native UI polish. See the
+[v0.4.0 release notes](doc/release-v0.4.0.md) for evidence, schema versions
+(14/1/6), and distribution boundaries. Prior release notes remain available in
+[v0.3.3](doc/release-v0.3.3.md) and [v0.3.2](doc/release-v0.3.2.md).
 
 - Shared SwiftUI domain/application module with native AppKit and UIKit shells
 - Checked-in Xcode project generated from `project.yml`; no Catalyst target
