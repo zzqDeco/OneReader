@@ -15,6 +15,7 @@ architecture document.
 | Atomic capture handoff | [Capture staging](Sources/OneReader/Persistence/CaptureStagingStore.swift.md) |
 | Inbox migration and attempt fencing | [Capture persistence](Sources/OneReader/Persistence/CapturePersistence.swift.md) |
 | Unified host capture/import orchestration | [Capture coordinator](Sources/OneReader/App/CaptureCoordinator.swift.md) |
+| Native CloudKit sync engine, Schema v15, and blob archiver | [Sync subsystem](Sources/OneReader/Sync/SyncCoordinator.swift.md) |
 | Native bounded iPhone/iPad sharing | [Share Extension](Apps/OneReaderShareExtension/ShareViewController.swift.md) |
 | Shared executable entry | [OneReader app main](Apps/OneReaderApp/OneReaderAppMain.swift.md) |
 | Generated Apple application targets | [XcodeGen project](project.yml.md) |

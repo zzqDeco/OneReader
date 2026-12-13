@@ -52,7 +52,14 @@ screen, and all four orientations through native SwiftUI behavior.
 ## Import, storage, and removal
 
 Each installation owns its own Application Support root and `Library.sqlite`.
-This release does not synchronize Libraries across devices. A selected URL is
+Opt-in cross-device synchronization uses Apple's native CloudKit (`CKSyncEngine`)
+against the user's private iCloud database (`OneReaderLibraryZone`) when signed
+with a paid Apple Developer Team carrying `Resources/OneReader-CloudKit.entitlements`
+(macOS) or `Resources/OneReader-iOS-CloudKit.entitlements` (iOS/iPadOS) and
+`ONEREADER_CLOUDKIT_ENABLED=YES`. Default ad-hoc macOS Developer Preview and
+Personal Team iOS builds omit CloudKit entitlements and degrade safely to
+offline-only local storage without instantiating `CKContainer`; see
+[CloudKit cross-device sync](cloud-sync.md). A selected URL is
 accessed only while the Managed Library inspects and copies it into an immutable
 content-addressed snapshot. Reading that managed snapshot never depends on the
 original URL remaining authorized.
