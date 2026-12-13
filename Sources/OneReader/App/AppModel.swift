@@ -88,6 +88,12 @@ final class ReadingPositionDisplayState: ObservableObject {
     }
 }
 
+enum ReaderSettingsTab: String, Hashable, Sendable {
+    case appearance
+    case provider
+    case sync
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     let ocrController = OCRReaderController()
@@ -190,12 +196,17 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var providerTestInFlightID: String?
     @Published private(set) var providerTestResult: ProviderConnectionTest?
+    @Published var syncStatus: SyncStatusSnapshot = .initial
+    @Published var selectedSettingsTab: ReaderSettingsTab = .appearance
 
-    private let libraryRootURL: URL?
+    let libraryRootURL: URL?
     private let defaults: UserDefaults
     private let presentationRegistry = PresentationRegistry.standard
     private let secretStore: any ProviderSecretStore
     private let agentDriverFactory: any ReadingAgentDriverFactory
+    let syncTransportFactory: (@Sendable (LibraryDatabase) -> any CloudSyncTransport)?
+    var syncCoordinator: SyncCoordinator?
+    var syncLifecycleTask: Task<Void, Never>?
     var database: LibraryDatabase?
     var managedLibrary: ManagedLibrary?
     var registry: AdapterRegistry?
@@ -227,12 +238,14 @@ final class AppModel: ObservableObject {
         defaults: UserDefaults = .standard,
         secretStore: any ProviderSecretStore = KeychainProviderSecretStore(),
         agentDriverFactory: any ReadingAgentDriverFactory = DefaultReadingAgentDriverFactory(),
+        syncTransportFactory: (@Sendable (LibraryDatabase) -> any CloudSyncTransport)? = nil,
         automaticBootstrap: Bool = true
     ) {
         self.libraryRootURL = libraryRootURL
         self.defaults = defaults
         self.secretStore = secretStore
         self.agentDriverFactory = agentDriverFactory
+        self.syncTransportFactory = syncTransportFactory
         preferences = Self.loadPreferences(defaults: defaults)
         if automaticBootstrap {
             Task { [weak self] in
@@ -246,6 +259,7 @@ final class AppModel: ObservableObject {
         searchTask?.cancel()
         unifiedSearchTask?.cancel()
         positionSaveTask?.cancel()
+        syncLifecycleTask?.cancel()
         importTasks.values.forEach { $0.cancel() }
         refreshTasks.values.forEach { $0.cancel() }
         agentTask?.cancel()
@@ -541,6 +555,7 @@ final class AppModel: ObservableObject {
             reloadCaptureJobs()
             try reloadLibraryState()
             try schedulePendingSearchIndexRebuilds()
+            configureSync(database: database)
         } catch {
             notice = AppNotice(title: "资料库无法打开", message: error.localizedDescription)
         }
@@ -1977,7 +1992,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func startIndexing(
+    func startIndexing(
         plan: AdapterPlan,
         spaceID: String,
         pendingID: String? = nil

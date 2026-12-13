@@ -128,20 +128,31 @@ extension LibraryDatabase {
     /// Organization is intentionally independent of progress, annotations and history.
     func setSpaceOrganization(_ state: SpaceOrganizationState, spaceIDs: Set<String>) throws {
         try pool.write { db in
+            let now = Date.now
             for id in spaceIDs {
                 guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM reading_spaces WHERE id = ?)", arguments: [id]) == true else {
                     throw LibraryStorageError.missingSpace(id)
                 }
                 try db.execute(sql: "UPDATE reading_spaces SET organization_state = ?, updated_at = ? WHERE id = ?",
-                               arguments: [state.rawValue, Date.now, id])
+                               arguments: [state.rawValue, now, id])
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingSpace, recordID: id),
+                    at: now
+                )
             }
+        }
+        if !spaceIDs.isEmpty {
+            notifyLocalSyncMutation()
         }
     }
 
     /// Add the captured source to an existing Space without rewriting any locator.
     /// Original Space membership and its annotations remain available.
     func organizeCaptures(_ ids: Set<String>, intoSpaceID: String) throws {
+        var mutated = false
         try pool.write { db in
+            let now = Date.now
             guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM reading_spaces WHERE id = ?)", arguments: [intoSpaceID]) == true else {
                 throw LibraryStorageError.missingSpace(intoSpaceID)
             }
@@ -153,18 +164,40 @@ extension LibraryDatabase {
                 let position = try Int.fetchOne(db, sql: "SELECT COALESCE(MAX(position), -1) + 1 FROM space_sources WHERE space_id = ?", arguments: [intoSpaceID]) ?? 0
                 try db.execute(sql: """
                     INSERT OR IGNORE INTO space_sources (space_id, source_id, position, added_at) VALUES (?, ?, ?, ?)
-                    """, arguments: [intoSpaceID, sourceID, position, Date.now])
+                    """, arguments: [intoSpaceID, sourceID, position, now])
+                if db.changesCount > 0 {
+                    mutated = true
+                    try Self.recordLocalSyncUpsert(
+                        in: db,
+                        key: SyncRecordKey(
+                            type: .spaceSource,
+                            recordID: SyncRecordKey.spaceSourceID(spaceID: intoSpaceID, sourceID: sourceID)
+                        ),
+                        at: now
+                    )
+                }
                 if let originalSpace = job.spaceID, originalSpace != intoSpaceID,
                    job.receipt.targetSpaceID == nil,
                    try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM space_sources WHERE space_id = ?", arguments: [originalSpace]) == 1 {
                     try db.execute(sql: """
                         UPDATE reading_spaces SET organization_state = 'archived', updated_at = ?
                         WHERE id = ? AND organization_state = 'inbox'
-                        """, arguments: [Date.now, originalSpace])
+                        """, arguments: [now, originalSpace])
+                    if db.changesCount > 0 {
+                        mutated = true
+                        try Self.recordLocalSyncUpsert(
+                            in: db,
+                            key: SyncRecordKey(type: .readingSpace, recordID: originalSpace),
+                            at: now
+                        )
+                    }
                 }
                 try db.execute(sql: "UPDATE capture_jobs SET space_id = ?, updated_at = ? WHERE id = ?",
-                               arguments: [intoSpaceID, Date.now, id])
+                               arguments: [intoSpaceID, now, id])
             }
+        }
+        if mutated {
+            notifyLocalSyncMutation()
         }
     }
 

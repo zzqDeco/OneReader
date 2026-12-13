@@ -89,36 +89,109 @@ extension LibraryDatabase {
     @discardableResult
     func createNotesTag(name: String) async throws -> String {
         let normalized = try AnnotationTag.normalized(name)
-        return try await pool.write { db in
+        let (tagID, created) = try await pool.write { db -> (String, Bool) in
             if let existing = try String.fetchOne(db, sql: "SELECT id FROM annotation_tags WHERE normalized_name = ?", arguments: [normalized.key]) {
-                return existing
+                return (existing, false)
             }
             let id = UUID().uuidString.lowercased()
-            try db.execute(sql: "INSERT INTO annotation_tags (id, name, normalized_name, created_at) VALUES (?, ?, ?, ?)", arguments: [id, normalized.name, normalized.key, Date.now])
-            return id
+            let now = Date.now
+            try db.execute(sql: "INSERT INTO annotation_tags (id, name, normalized_name, created_at) VALUES (?, ?, ?, ?)", arguments: [id, normalized.name, normalized.key, now])
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .annotationTag, recordID: id),
+                at: now
+            )
+            return (id, true)
         }
+        if created {
+            notifyLocalSyncMutation()
+        }
+        return tagID
     }
 
     func renameNotesTag(id: String, name: String, confirmedMergeTargetID: String? = nil) async throws {
         let normalized = try AnnotationTag.normalized(name)
         try await pool.write { db in
+            let now = Date.now
             guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM annotation_tags WHERE id = ?)", arguments: [id]) == true else { throw NotesError.invalidTag }
             if let target = try Row.fetchOne(db, sql: "SELECT id, name FROM annotation_tags WHERE normalized_name = ? AND id != ?", arguments: [normalized.key, id]) {
                 let targetID: String = target["id"]
                 guard confirmedMergeTargetID == targetID else { throw NotesError.duplicateTag(target["name"]) }
+                let linkedAnnotationIDs = try String.fetchAll(
+                    db,
+                    sql: "SELECT annotation_id FROM annotation_tag_links WHERE tag_id = ?",
+                    arguments: [id]
+                )
                 try db.execute(sql: "INSERT OR IGNORE INTO annotation_tag_links(annotation_id, tag_id) SELECT annotation_id, ? FROM annotation_tag_links WHERE tag_id = ?", arguments: [targetID, id])
                 try db.execute(sql: "DELETE FROM annotation_tags WHERE id = ?", arguments: [id])
+                for annotationID in linkedAnnotationIDs {
+                    try Self.recordLocalSyncUpsert(
+                        in: db,
+                        key: SyncRecordKey(
+                            type: .annotationTagLink,
+                            recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: targetID)
+                        ),
+                        at: now
+                    )
+                    try Self.recordLocalSyncDelete(
+                        in: db,
+                        key: SyncRecordKey(
+                            type: .annotationTagLink,
+                            recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: id)
+                        ),
+                        at: now
+                    )
+                }
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .annotationTag, recordID: id),
+                    at: now
+                )
             } else {
                 // A stale merge confirmation must not silently rename a different target.
                 guard confirmedMergeTargetID == nil else { throw NotesError.invalidTag }
                 try db.execute(sql: "UPDATE annotation_tags SET name = ?, normalized_name = ? WHERE id = ?", arguments: [normalized.name, normalized.key, id])
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .annotationTag, recordID: id),
+                    at: now
+                )
             }
         }
+        notifyLocalSyncMutation()
     }
 
     func deleteNotesTag(id: String) async throws {
-        try await pool.write { db in
+        let didDelete = try await pool.write { db -> Bool in
+            let now = Date.now
+            let linkedAnnotationIDs = try String.fetchAll(
+                db,
+                sql: "SELECT annotation_id FROM annotation_tag_links WHERE tag_id = ?",
+                arguments: [id]
+            )
             try db.execute(sql: "DELETE FROM annotation_tags WHERE id = ?", arguments: [id])
+            if db.changesCount > 0 {
+                for annotationID in linkedAnnotationIDs {
+                    try Self.recordLocalSyncDelete(
+                        in: db,
+                        key: SyncRecordKey(
+                            type: .annotationTagLink,
+                            recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: id)
+                        ),
+                        at: now
+                    )
+                }
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .annotationTag, recordID: id),
+                    at: now
+                )
+                return true
+            }
+            return false
+        }
+        if didDelete {
+            notifyLocalSyncMutation()
         }
     }
 
@@ -132,24 +205,79 @@ extension LibraryDatabase {
             for tagID in tagIDs {
                 guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM annotation_tags WHERE id = ?)", arguments: [tagID]) == true else { throw NotesError.invalidTag }
             }
+            let existingTagIDs = Set(try String.fetchAll(
+                db,
+                sql: "SELECT tag_id FROM annotation_tag_links WHERE annotation_id = ?",
+                arguments: [id]
+            ))
             let updatedAt = max(Date.now, annotation.updatedAt.addingTimeInterval(0.002))
             try db.execute(sql: "UPDATE annotations SET note = ?, updated_at = ? WHERE id = ?", arguments: [normalized.isEmpty ? nil : normalized, updatedAt, id])
             try db.execute(sql: "DELETE FROM annotation_tag_links WHERE annotation_id = ?", arguments: [id])
             for tagID in tagIDs.sorted() {
                 try db.execute(sql: "INSERT INTO annotation_tag_links(annotation_id, tag_id) VALUES (?, ?)", arguments: [id, tagID])
             }
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .annotation, recordID: id),
+                at: updatedAt
+            )
+            for removedTagID in existingTagIDs.subtracting(tagIDs).sorted() {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: SyncRecordKey.tagLinkID(annotationID: id, tagID: removedTagID)
+                    ),
+                    at: updatedAt
+                )
+            }
+            for addedTagID in tagIDs.subtracting(existingTagIDs).sorted() {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: SyncRecordKey.tagLinkID(annotationID: id, tagID: addedTagID)
+                    ),
+                    at: updatedAt
+                )
+            }
         }
+        notifyLocalSyncMutation()
     }
 
     func deleteNotes(_ expectedVersions: [String: Date]) async throws {
         try await pool.write { db in
+            let now = Date.now
             try Task.checkCancellation()
             for (id, version) in expectedVersions {
                 _ = try Self.checkedNotesAnnotation(db, id: id, expected: version)
             }
             for id in expectedVersions.keys.sorted() {
+                let tagIDs = try String.fetchAll(
+                    db,
+                    sql: "SELECT tag_id FROM annotation_tag_links WHERE annotation_id = ?",
+                    arguments: [id]
+                )
                 try db.execute(sql: "DELETE FROM annotations WHERE id = ?", arguments: [id])
+                for tagID in tagIDs {
+                    try Self.recordLocalSyncDelete(
+                        in: db,
+                        key: SyncRecordKey(
+                            type: .annotationTagLink,
+                            recordID: SyncRecordKey.tagLinkID(annotationID: id, tagID: tagID)
+                        ),
+                        at: now
+                    )
+                }
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .annotation, recordID: id),
+                    at: now
+                )
             }
+        }
+        if !expectedVersions.isEmpty {
+            notifyLocalSyncMutation()
         }
     }
 

@@ -1,0 +1,891 @@
+import CloudKit
+import Foundation
+@testable import OneReader
+import XCTest
+import ZIPFoundation
+
+final class CloudKitSyncTests: XCTestCase {
+    private var tempRoots: [URL] = []
+
+    override func tearDown() {
+        for root in tempRoots {
+            try? FileManager.default.removeItem(at: root)
+        }
+        tempRoots.removeAll()
+        super.tearDown()
+    }
+
+    private func makeTempDir(prefix: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OneReader-SyncTest-\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        tempRoots.append(url)
+        return url
+    }
+
+    private func makeTestLibrary(name: String) throws -> (LibraryDatabase, ManagedLibrary) {
+        let root = try makeTempDir(prefix: name)
+        let db = try LibraryDatabase(rootURL: root)
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let library = try ManagedLibrary(database: db, storagePolicy: policy)
+        return (db, library)
+    }
+
+    private func makeFile(in directory: URL, name: String, contents: String) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(contents.utf8).write(to: url)
+        return url
+    }
+
+    // MARK: - 1. Schema v15 Migration
+
+    func testSchemaV15MigrationInitializesSyncMetadataAndDefaultsDisabled() throws {
+        let (db, _) = try makeTestLibrary(name: "schema-v15")
+        let metadata = try db.schemaMetadata()
+        XCTAssertEqual(metadata["database_schema"], "15")
+        XCTAssertEqual(LibraryDatabase.schemaVersion, 15)
+        XCTAssertFalse(try db.isCloudSyncEnabled())
+        let deviceID = try db.syncDeviceID()
+        XCTAssertNotNil(UUID(uuidString: deviceID))
+        XCTAssertEqual(try db.syncDeviceID(), deviceID)
+        XCTAssertEqual(try db.pendingSyncChangeCount(), 0)
+    }
+
+    // MARK: - 2. CloudKitRecordCodec Round-Trip & Untrusted Rejection
+
+    func testCloudKitRecordCodecRoundTripAllRecordTypesAndRejectsUntrustedRecords() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let digest = String(repeating: "a", count: 64)
+        let tempDir = try makeTempDir(prefix: "codec")
+        let assetFile = try makeFile(in: tempDir, name: "payload.bin", contents: "hello-cloudkit")
+
+        let locator = Locator(
+            sourceID: "src-1",
+            snapshotID: "snap-1",
+            adapterID: "markdown",
+            payload: ["path": "doc.md", "startLine": "1", "endLine": "3"],
+            structuralPath: "doc.md",
+            textQuote: TextQuote(prefix: nil, exact: "hello", suffix: nil),
+            fingerprint: "fp-1"
+        )
+
+        let envelopes: [SyncEnvelope] = [
+            SyncEnvelope(
+                key: SyncRecordKey(type: .readingSpace, recordID: "space-1"),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .readingSpace(
+                    ReadingSpace(
+                        id: "space-1",
+                        title: "研究空间",
+                        isFavorite: true,
+                        createdAt: now,
+                        updatedAt: now,
+                        lastOpenedAt: now,
+                        organizationState: .inbox
+                    )
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .source, recordID: "src-1"),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .source(
+                    Source(
+                        id: "src-1",
+                        displayName: "Paper.pdf",
+                        originKind: .localFile,
+                        originURL: nil,
+                        managedState: .ready,
+                        latestSnapshotID: "snap-1",
+                        isFavorite: false,
+                        createdAt: now,
+                        updatedAt: now
+                    )
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .snapshot, recordID: "snap-1"),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .snapshot(
+                    SourceSnapshot(
+                        id: "snap-1",
+                        sourceID: "src-1",
+                        revision: digest,
+                        revisionKind: .contentDigest,
+                        digest: digest,
+                        observedAt: now,
+                        origin: nil,
+                        managedRelativePath: "Sources/aa/\(digest)/payload",
+                        byteCount: 14
+                    )
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .snapshotBlob, recordID: digest),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .snapshotBlob(
+                    SyncSnapshotBlobPayload(
+                        digest: digest,
+                        revisionKind: .contentDigest,
+                        archiveFormat: .singleFile,
+                        entryRelativePath: "payload",
+                        uncompressedByteCount: 14,
+                        archiveSHA256: digest,
+                        assetFileURL: assetFile
+                    )
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .spaceSource, recordID: SyncRecordKey.spaceSourceID(spaceID: "space-1", sourceID: "src-1")),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .spaceSource(
+                    SyncSpaceSourcePayload(spaceID: "space-1", sourceID: "src-1", position: 0, addedAt: now)
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .readingProgress, recordID: "space-1"),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .readingProgress(
+                    SyncReadingProgressPayload(
+                        spaceID: "space-1",
+                        progress: ReadingProgress(
+                            activeGoal: .quickOverview,
+                            sourcePositions: [
+                                "src-1": SourcePosition(
+                                    sourceID: "src-1",
+                                    locator: locator,
+                                    updatedAt: now,
+                                    progressFraction: 0.42,
+                                    granularity: .text,
+                                    displayLabel: "第 1-3 行"
+                                )
+                            ],
+                            sourceRoles: ["src-1": .reference],
+                            lastActiveAt: now
+                        )
+                    )
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .readingHistory, recordID: "hist-1"),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .readingHistory(
+                    ReadingHistoryEntry(
+                        id: "hist-1",
+                        spaceID: "space-1",
+                        sourceID: "src-1",
+                        snapshotID: "snap-1",
+                        locator: locator,
+                        openedAt: now,
+                        durationSeconds: 30
+                    )
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotation, recordID: "ann-1"),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .annotation(
+                    Annotation(
+                        id: "ann-1",
+                        spaceID: "space-1",
+                        sourceID: "src-1",
+                        snapshotID: "snap-1",
+                        kind: .highlight,
+                        locator: locator,
+                        anchorState: .current,
+                        selectedText: "hello",
+                        note: "关键结论",
+                        color: "amber",
+                        createdAt: now,
+                        updatedAt: now
+                    )
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTag, recordID: "tag-1"),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .annotationTag(
+                    SyncAnnotationTagPayload(id: "tag-1", name: "重点", normalizedName: "重点", createdAt: now)
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTagLink, recordID: SyncRecordKey.tagLinkID(annotationID: "ann-1", tagID: "tag-1")),
+                updatedAt: now,
+                modifiedByDeviceID: "dev-a",
+                payload: .annotationTagLink(
+                    SyncAnnotationTagLinkPayload(annotationID: "ann-1", tagID: "tag-1")
+                )
+            ),
+        ]
+
+        for envelope in envelopes {
+            let ckRecord = try CloudKitRecordCodec.encode(envelope: envelope)
+            let decoded = try CloudKitRecordCodec.decode(record: ckRecord)
+            XCTAssertEqual(decoded.key, envelope.key)
+            XCTAssertEqual(decoded.payload, envelope.payload)
+            XCTAssertEqual(decoded.modifiedByDeviceID, envelope.modifiedByDeviceID)
+            XCTAssertNotNil(decoded.systemFields)
+            // Re-encoding using preserved systemFields succeeds.
+            let reencoded = try CloudKitRecordCodec.encode(envelope: decoded)
+            XCTAssertEqual(reencoded.recordID, ckRecord.recordID)
+        }
+
+        // Reject unsupported schema version
+        let badSchemaRecord = try CloudKitRecordCodec.encode(envelope: envelopes[0])
+        badSchemaRecord["schemaVersion"] = Int64(99) as CKRecordValue
+        XCTAssertThrowsError(try CloudKitRecordCodec.decode(record: badSchemaRecord)) { error in
+            XCTAssertEqual(error as? SyncError, .unsupportedSchema(99))
+        }
+
+        // Reject mismatched recordType vs prefix
+        let mismatched = CKRecord(
+            recordType: SyncRecordType.source.rawValue,
+            recordID: CKRecord.ID(recordName: "space:abc", zoneID: CloudKitRecordCodec.zoneID())
+        )
+        XCTAssertThrowsError(try CloudKitRecordCodec.decode(record: mismatched))
+
+        // Reject ORSnapshotBlob missing CKAsset
+        let missingAsset = try CloudKitRecordCodec.encode(envelope: envelopes[3])
+        missingAsset["payloadAsset"] = nil
+        XCTAssertThrowsError(try CloudKitRecordCodec.decode(record: missingAsset))
+    }
+
+    // MARK: - 3. SnapshotBlobArchiver Integrity & Security Defenses
+
+    func testSnapshotBlobArchiverSingleFileDirectoryBundleAndSecurityRejections() async throws {
+        let (dbA, libA) = try makeTestLibrary(name: "blob-a")
+        let (dbB, _) = try makeTestLibrary(name: "blob-b")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let archiverA = SnapshotBlobArchiver(layout: dbA.layout, storagePolicy: policy)
+        let archiverB = SnapshotBlobArchiver(layout: dbB.layout, storagePolicy: policy)
+
+        let fixtureDir = try makeTempDir(prefix: "blob-fixtures")
+
+        // A. Single file (standalone Markdown)
+        let singleFile = try makeFile(in: fixtureDir, name: "single.md", contents: "# Standalone\nBody text.")
+        let singleImport = try await libA.importLocalSource(at: singleFile)
+        let packedSingle = try archiverA.pack(snapshot: singleImport.snapshot)
+        XCTAssertEqual(packedSingle.archiveFormat, .singleFile)
+        let singleAsset = try XCTUnwrap(packedSingle.assetFileURL)
+        let installedSinglePath = try archiverB.install(blob: packedSingle, from: singleAsset)
+        XCTAssertEqual(installedSinglePath, "Sources/\(singleImport.snapshot.digest.prefix(2))/\(singleImport.snapshot.digest)/payload")
+        XCTAssertTrue(archiverB.hasVerifiedLocalBlob(digest: singleImport.snapshot.digest))
+
+        // B. Local directory snapshot (sorted tree digest ZIP)
+        let folder = fixtureDir.appendingPathComponent("project-dir", isDirectory: true)
+        _ = try makeFile(in: folder, name: "README.md", contents: "# Project")
+        _ = try makeFile(in: folder, name: "src/main.swift", contents: "print(42)")
+        let dirImport = try await libA.importLocalSource(at: folder)
+        let packedDir = try archiverA.pack(snapshot: dirImport.snapshot)
+        XCTAssertEqual(packedDir.archiveFormat, .zipDirectory)
+        let dirAsset = try XCTUnwrap(packedDir.assetFileURL)
+        _ = try archiverB.install(blob: packedDir, from: dirAsset)
+        XCTAssertTrue(archiverB.hasVerifiedLocalBlob(digest: dirImport.snapshot.digest))
+
+        // C. Markdown with sibling referenced image resource (bundle digest ZIP)
+        let bundleDir = fixtureDir.appendingPathComponent("md-bundle", isDirectory: true)
+        _ = try makeFile(in: bundleDir, name: "fig.png", contents: "FAKEPNGDATA")
+        let mdWithImage = try makeFile(in: bundleDir, name: "article.md", contents: "# Article\n![fig](fig.png)\n")
+        let bundleImport = try await libA.importLocalSource(at: mdWithImage)
+        let packedBundle = try archiverA.pack(snapshot: bundleImport.snapshot)
+        XCTAssertEqual(packedBundle.archiveFormat, .zipDirectory)
+        let bundleAsset = try XCTUnwrap(packedBundle.assetFileURL)
+        _ = try archiverB.install(blob: packedBundle, from: bundleAsset)
+        XCTAssertTrue(archiverB.hasVerifiedLocalBlob(digest: bundleImport.snapshot.digest))
+
+        // D. Tampered payload rejected by archive SHA-256 check
+        let (dbC, _) = try makeTestLibrary(name: "blob-c")
+        let archiverC = SnapshotBlobArchiver(layout: dbC.layout, storagePolicy: policy)
+        let tamperedFile = try makeFile(in: fixtureDir, name: "tampered.bin", contents: "TAMPERED BYTES")
+        XCTAssertThrowsError(try archiverC.install(blob: packedSingle, from: tamperedFile)) { error in
+            guard case SyncError.blobDigestMismatch = error else {
+                return XCTFail("Expected blobDigestMismatch, got \(error)")
+            }
+        }
+        XCTAssertFalse(archiverC.hasVerifiedLocalBlob(digest: singleImport.snapshot.digest))
+
+        // E. Malicious zip-slip path (`../escape.txt`) rejected
+        let evilZipURL = fixtureDir.appendingPathComponent("evil.zip")
+        let evilArchive = try Archive(url: evilZipURL, accessMode: .create)
+        let evilData = Data("escape".utf8)
+        try evilArchive.addEntry(
+            with: "../escape.txt",
+            type: .file,
+            uncompressedSize: Int64(evilData.count),
+            provider: { position, size in
+                evilData.subdata(in: Int(position)..<Int(position) + size)
+            }
+        )
+        let evilZipSHA = try LocalSourceInspector.digestFile(evilZipURL).digest
+        let evilPayload = SyncSnapshotBlobPayload(
+            digest: String(repeating: "f", count: 64),
+            revisionKind: .directoryTreeDigest,
+            archiveFormat: .zipDirectory,
+            entryRelativePath: "payload",
+            uncompressedByteCount: Int64(evilData.count),
+            archiveSHA256: evilZipSHA
+        )
+        XCTAssertThrowsError(try archiverC.install(blob: evilPayload, from: evilZipURL)) { error in
+            guard case SyncError.unsafeBlobPath = error else {
+                return XCTFail("Expected unsafeBlobPath, got \(error)")
+            }
+        }
+
+        // F. Unsafe non-hex digest rejected
+        let badDigestPayload = SyncSnapshotBlobPayload(
+            digest: "../../etc/passwd",
+            revisionKind: .contentDigest,
+            archiveFormat: .singleFile,
+            entryRelativePath: "payload",
+            uncompressedByteCount: 10,
+            archiveSHA256: String(repeating: "a", count: 64)
+        )
+        XCTAssertThrowsError(try archiverC.install(blob: badDigestPayload, from: singleAsset)) { error in
+            guard case SyncError.unsafeBlobPath = error else {
+                return XCTFail("Expected unsafeBlobPath, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - 4. Two-Device Bidirectional End-to-End Sync (Mac <-> iPhone)
+
+    func testTwoDeviceBidirectionalSyncTransfersSpacesSnapshotsBlobsNotesTagsAndProgress() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "iphone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let transportMac = InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy)
+        let transportPhone = InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy)
+        let coordMac = SyncCoordinator(database: dbMac, transport: transportMac, storagePolicy: policy)
+        let coordPhone = SyncCoordinator(database: dbPhone, transport: transportPhone, storagePolicy: policy)
+
+        await coordMac.start()
+        await coordPhone.start()
+
+        // Mac imports a document and creates Space metadata, progress, highlight, note, and tag BEFORE enabling sync.
+        let fixtureDir = try makeTempDir(prefix: "e2e-files")
+        let mdFile = try makeFile(
+            in: fixtureDir,
+            name: "DistributedSystems.md",
+            contents: "# Distributed Systems\n\nConsensus requires deterministic conflict resolution.\n"
+        )
+        let imported = try await libMac.importLocalSource(at: mdFile)
+        try dbMac.renameSpace(id: imported.space.id, title: "分布式系统精读")
+        try dbMac.setSpaceOrganization(.reading, spaceIDs: [imported.space.id])
+
+        let locator = Locator(
+            sourceID: imported.source.id,
+            snapshotID: imported.snapshot.id,
+            adapterID: "markdown",
+            payload: ["path": "DistributedSystems.md", "startLine": "3", "endLine": "3"],
+            structuralPath: "DistributedSystems.md",
+            textQuote: TextQuote(prefix: nil, exact: "Consensus requires deterministic conflict resolution.", suffix: nil),
+            fingerprint: "fp-ds-3"
+        )
+        let highlight = Annotation(
+            id: "ann-mac-1",
+            spaceID: imported.space.id,
+            sourceID: imported.source.id,
+            snapshotID: imported.snapshot.id,
+            kind: .highlight,
+            locator: locator,
+            anchorState: .current,
+            selectedText: "Consensus requires deterministic conflict resolution.",
+            note: "核心不变量",
+            color: "amber",
+            createdAt: .now,
+            updatedAt: .now
+        )
+        try dbMac.saveAnnotation(highlight)
+        let tagID = try await dbMac.createNotesTag(name: "分布式")
+        try await dbMac.editNote(id: highlight.id, expectedUpdatedAt: highlight.updatedAt, note: "核心不变量（已审）", tagIDs: [tagID])
+
+        let progress = ReadingProgress(
+            activeGoal: .systematic,
+            sourcePositions: [
+                imported.source.id: SourcePosition(
+                    sourceID: imported.source.id,
+                    locator: locator,
+                    updatedAt: .now,
+                    progressFraction: 0.65,
+                    granularity: .text,
+                    displayLabel: "第 3 行"
+                )
+            ],
+            sourceRoles: [imported.source.id: .primary],
+            lastActiveAt: .now
+        )
+        try dbMac.saveReadingProgress(progress, spaceID: imported.space.id)
+
+        // Mac enables sync -> full backfill uploads everything.
+        await coordMac.setEnabled(true)
+        let macStatus = await coordMac.currentStatus()
+        XCTAssertEqual(macStatus.pendingUploadCount, 0)
+        XCTAssertEqual(macStatus.syncedBlobCount, 1)
+
+        // iPhone enables sync -> pulls everything from server.
+        await coordPhone.setEnabled(true)
+
+        let phoneSpaces = try dbPhone.fetchSpaces()
+        XCTAssertEqual(phoneSpaces.count, 1)
+        XCTAssertEqual(phoneSpaces[0].title, "分布式系统精读")
+        XCTAssertEqual(phoneSpaces[0].organizationState, .reading)
+
+        let phoneSources = try dbPhone.fetchSources()
+        XCTAssertEqual(phoneSources.count, 1)
+        XCTAssertEqual(phoneSources[0].managedState, .ready)
+
+        let phoneSnapshots = try dbPhone.fetchSnapshots(sourceID: imported.source.id)
+        XCTAssertEqual(phoneSnapshots.count, 1)
+        let syncedRelativePath = try XCTUnwrap(phoneSnapshots[0].managedRelativePath)
+        let phonePayloadURL = try dbPhone.layout.url(forRelativePath: syncedRelativePath)
+        XCTAssertEqual(try String(contentsOf: phonePayloadURL, encoding: .utf8), "# Distributed Systems\n\nConsensus requires deterministic conflict resolution.\n")
+
+        let phoneProgress = try dbPhone.fetchReadingProgress(spaceID: imported.space.id)
+        XCTAssertEqual(phoneProgress.sourcePositions[imported.source.id]?.progressFraction, 0.65)
+
+        let phoneAnnotations = try dbPhone.fetchAnnotations(spaceID: imported.space.id)
+        XCTAssertEqual(phoneAnnotations.count, 1)
+        XCTAssertEqual(phoneAnnotations[0].note, "核心不变量（已审）")
+        let phoneTags = try await dbPhone.notesTags()
+        XCTAssertEqual(phoneTags.map(\.name), ["分布式"])
+
+        // Now iPhone creates a new note and pushes back to Mac!
+        let phoneNote = Annotation(
+            id: "ann-iphone-2",
+            spaceID: imported.space.id,
+            sourceID: imported.source.id,
+            snapshotID: imported.snapshot.id,
+            kind: .note,
+            locator: locator,
+            anchorState: .current,
+            selectedText: nil,
+            note: "在 iPhone 通勤时补充的想法",
+            color: nil,
+            createdAt: .now.addingTimeInterval(5),
+            updatedAt: .now.addingTimeInterval(5)
+        )
+        try dbPhone.saveAnnotation(phoneNote)
+        await coordPhone.syncNow()
+        await coordMac.syncNow()
+
+        let macAnnotations = try dbMac.fetchAnnotations(spaceID: imported.space.id)
+        XCTAssertEqual(Set(macAnnotations.map(\.id)), Set(["ann-mac-1", "ann-iphone-2"]))
+        XCTAssertEqual(macAnnotations.first(where: { $0.id == "ann-iphone-2" })?.note, "在 iPhone 通勤时补充的想法")
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    // MARK: - 5. Concurrent Offline Progress Merge & Tag Collision Convergence
+
+    func testOfflineConcurrentProgressMergeAndDuplicateTagCollisionConvergeCleanly() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "merge-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "merge-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        await coordMac.start()
+        await coordPhone.start()
+
+        let fixtureDir = try makeTempDir(prefix: "merge-files")
+        let doc1 = try makeFile(in: fixtureDir, name: "Chapter1.md", contents: "# Chapter 1\nContent one.")
+        let doc2 = try makeFile(in: fixtureDir, name: "Chapter2.md", contents: "# Chapter 2\nContent two.")
+        let imp1 = try await libMac.importLocalSource(at: doc1)
+        let imp2 = try await libMac.importLocalSource(at: doc2, intoSpaceID: imp1.space.id)
+
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+
+        // Both devices edit OFFLINE before syncing again:
+        // Mac advances Source 1 progress and creates tag "重点" + annotation on Source 1.
+        let t1 = Date.now.addingTimeInterval(10)
+        let loc1 = Locator(sourceID: imp1.source.id, snapshotID: imp1.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"])
+        try dbMac.saveReadingProgress(
+            ReadingProgress(
+                sourcePositions: [imp1.source.id: SourcePosition(sourceID: imp1.source.id, locator: loc1, updatedAt: t1, progressFraction: 0.4)],
+                lastActiveAt: t1
+            ),
+            spaceID: imp1.space.id
+        )
+        let macTagID = try await dbMac.createNotesTag(name: "重点")
+        let macAnn = Annotation(
+            id: "ann-mac-offline",
+            spaceID: imp1.space.id,
+            sourceID: imp1.source.id,
+            snapshotID: imp1.snapshot.id,
+            kind: .note,
+            locator: loc1,
+            anchorState: .current,
+            selectedText: nil,
+            note: "Mac 离线笔记",
+            color: nil,
+            createdAt: t1,
+            updatedAt: t1
+        )
+        try dbMac.saveAnnotation(macAnn)
+        try await dbMac.editNote(id: macAnn.id, expectedUpdatedAt: macAnn.updatedAt, note: "Mac 离线笔记", tagIDs: [macTagID])
+
+        // iPhone advances Source 2 progress and independently creates tag "重点" (different UUID!) + annotation on Source 2.
+        let t2 = Date.now.addingTimeInterval(20)
+        let loc2 = Locator(sourceID: imp2.source.id, snapshotID: imp2.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"])
+        try dbPhone.saveReadingProgress(
+            ReadingProgress(
+                sourcePositions: [imp2.source.id: SourcePosition(sourceID: imp2.source.id, locator: loc2, updatedAt: t2, progressFraction: 0.85)],
+                lastActiveAt: t2
+            ),
+            spaceID: imp1.space.id
+        )
+        let phoneTagID = try await dbPhone.createNotesTag(name: "重点")
+        XCTAssertNotEqual(macTagID, phoneTagID)
+        let phoneAnn = Annotation(
+            id: "ann-phone-offline",
+            spaceID: imp1.space.id,
+            sourceID: imp2.source.id,
+            snapshotID: imp2.snapshot.id,
+            kind: .note,
+            locator: loc2,
+            anchorState: .current,
+            selectedText: nil,
+            note: "iPhone 离线笔记",
+            color: nil,
+            createdAt: t2,
+            updatedAt: t2
+        )
+        try dbPhone.saveAnnotation(phoneAnn)
+        try await dbPhone.editNote(id: phoneAnn.id, expectedUpdatedAt: phoneAnn.updatedAt, note: "iPhone 离线笔记", tagIDs: [phoneTagID])
+
+        // Both sync (2 rounds to converge merged progress back to Mac).
+        await coordMac.syncNow()
+        await coordPhone.syncNow()
+        await coordMac.syncNow()
+
+        // Verify BOTH Source 1 (0.4) AND Source 2 (0.85) progress survive on BOTH devices!
+        let macProgress = try dbMac.fetchReadingProgress(spaceID: imp1.space.id)
+        let phoneProgress = try dbPhone.fetchReadingProgress(spaceID: imp1.space.id)
+        XCTAssertEqual(macProgress.sourcePositions[imp1.source.id]?.progressFraction, 0.4)
+        XCTAssertEqual(macProgress.sourcePositions[imp2.source.id]?.progressFraction, 0.85)
+        XCTAssertEqual(phoneProgress.sourcePositions[imp1.source.id]?.progressFraction, 0.4)
+        XCTAssertEqual(phoneProgress.sourcePositions[imp2.source.id]?.progressFraction, 0.85)
+
+        // Verify BOTH annotations survive and tag collision converged to 1 canonical tag cleanly!
+        XCTAssertEqual(Set(try dbMac.fetchAnnotations(spaceID: imp1.space.id).map(\.id)), Set(["ann-mac-offline", "ann-phone-offline"]))
+        XCTAssertEqual(Set(try dbPhone.fetchAnnotations(spaceID: imp1.space.id).map(\.id)), Set(["ann-mac-offline", "ann-phone-offline"]))
+        let convergedPhoneTags = try await dbPhone.notesTags()
+        XCTAssertEqual(convergedPhoneTags.count, 1)
+        XCTAssertEqual(convergedPhoneTags[0].name, "重点")
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    // MARK: - 6. Tombstones, Detach-Source Space Migration & Out-Of-Order Delivery
+
+    func testTombstonesOutOfOrderDeliveryAndLocalOnlyExclusion() async throws {
+        let server = InMemoryCloudSyncServer()
+        await server.setDeliverOutOfOrder(true)
+
+        let (dbMac, libMac) = try makeTestLibrary(name: "tomb-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "tomb-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        await coordMac.start()
+        await coordPhone.start()
+
+        // Seed strictly local-only data on Mac (Provider profile + access bookmark + capture receipt).
+        try dbMac.saveProviderProfile(
+            ProviderProfile(
+                id: "secret-provider",
+                displayName: "Private OpenAI",
+                kind: .openAIResponses,
+                endpoint: URL(string: "https://api.openai.com/v1"),
+                modelID: "gpt-5",
+                keychainReference: "keychain-secret-ref",
+                isDefault: true,
+                contextWindow: 128_000,
+                timeoutSeconds: 60,
+                capabilities: [],
+                lastTestedAt: nil,
+                lastTestSucceeded: nil,
+                createdAt: .now,
+                updatedAt: .now
+            )
+        )
+
+        let fixtureDir = try makeTempDir(prefix: "tomb-files")
+        let doc = try makeFile(in: fixtureDir, name: "Notes.md", contents: "# Notes\nLine two.")
+        let imported = try await libMac.importLocalSource(at: doc)
+        try dbMac.saveSourceAccessBookmark(Data("local-os-bookmark".utf8), sourceID: imported.source.id)
+
+        let locator = Locator(sourceID: imported.source.id, snapshotID: imported.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"])
+        let ann = Annotation(
+            id: "ann-delete-me",
+            spaceID: imported.space.id,
+            sourceID: imported.source.id,
+            snapshotID: imported.snapshot.id,
+            kind: .bookmark,
+            locator: locator,
+            anchorState: .current,
+            selectedText: nil,
+            note: "待删书签",
+            color: nil,
+            createdAt: .now,
+            updatedAt: .now
+        )
+        try dbMac.saveAnnotation(ann)
+
+        // Sync under OUT-OF-ORDER server delivery.
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+
+        // Verify local-only ProviderProfile & access bookmark NEVER reached iPhone or CloudKit server!
+        XCTAssertTrue(try dbPhone.fetchProviderProfiles().isEmpty)
+        XCTAssertNil(try dbPhone.sourceAccessBookmark(sourceID: imported.source.id))
+        let storedKeys = await server.allStoredKeys()
+        XCTAssertTrue(storedKeys.allSatisfy { SyncRecordType.allCases.contains($0.type) })
+
+        // Verify out-of-order delivery still converged the annotation cleanly!
+        XCTAssertEqual(try dbPhone.fetchAnnotations(spaceID: imported.space.id).map(\.id), ["ann-delete-me"])
+
+        // Delete annotation on Mac -> propagates tombstone to iPhone.
+        try dbMac.deleteAnnotation(id: ann.id, spaceID: imported.space.id)
+        await coordMac.syncNow()
+        await coordPhone.syncNow()
+        XCTAssertTrue(try dbPhone.fetchAnnotations(spaceID: imported.space.id).isEmpty)
+
+        // Stale older upsert cannot resurrect the deleted annotation!
+        let mergeEnginePhone = SyncMergeEngine(database: dbPhone, storagePolicy: policy)
+        let staleUpsert = SyncEnvelope(
+            key: SyncRecordKey(type: .annotation, recordID: ann.id),
+            updatedAt: ann.updatedAt.addingTimeInterval(-60),
+            modifiedByDeviceID: "stale-device",
+            payload: .annotation(ann)
+        )
+        let applyResult = try mergeEnginePhone.apply(batch: SyncRemoteBatch(upserts: [staleUpsert]))
+        XCTAssertEqual(applyResult.appliedCount, 0)
+        XCTAssertTrue(try dbPhone.fetchAnnotations(spaceID: imported.space.id).isEmpty)
+
+        // Reset sync state preserves all local Library records.
+        await coordPhone.resetSyncState()
+        XCTAssertEqual(try dbPhone.fetchSpaces().count, 1)
+        XCTAssertEqual(try dbPhone.fetchSources().count, 1)
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    // MARK: - 7. AppModel End-to-End Sync + Auto FTS Rebuild + Entitlement Degradation
+
+    @MainActor
+    func testAppModelSyncRebuildsLocalFTSAndDegradesSafelyWithoutEntitlement() async throws {
+        let server = InMemoryCloudSyncServer()
+        let rootA = try makeTempDir(prefix: "appmodel-a")
+        let rootB = try makeTempDir(prefix: "appmodel-b")
+        let rootNoEnt = try makeTempDir(prefix: "appmodel-no-ent")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let modelA = AppModel(
+            libraryRootURL: rootA,
+            syncTransportFactory: { db in
+                InMemoryCloudSyncTransport(server: server, database: db, storagePolicy: policy)
+            },
+            automaticBootstrap: false
+        )
+        let modelB = AppModel(
+            libraryRootURL: rootB,
+            syncTransportFactory: { db in
+                InMemoryCloudSyncTransport(server: server, database: db, storagePolicy: policy)
+            },
+            automaticBootstrap: false
+        )
+        let modelNoEnt = AppModel(
+            libraryRootURL: rootNoEnt,
+            automaticBootstrap: false
+        )
+
+        await modelA.bootstrap()
+        await modelB.bootstrap()
+        await modelNoEnt.bootstrap()
+
+        // Model without CloudKit entitlement degrades safely to `.unavailable` on toggle.
+        modelNoEnt.setCloudSyncEnabled(true)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(modelNoEnt.syncStatus.availability.isUsable)
+        if case .unavailable = modelNoEnt.syncStatus.phase {
+            // Expected graceful degradation.
+        } else {
+            XCTFail("Expected .unavailable phase without entitlement, got \(modelNoEnt.syncStatus.phase)")
+        }
+
+        // Model A imports a Markdown file with a unique search token and syncs.
+        let fixtureDir = try makeTempDir(prefix: "appmodel-fixture")
+        let mdFile = try makeFile(
+            in: fixtureDir,
+            name: "SyncSearch.md",
+            contents: "# Synced Document\n\nQuantumPhoenixSyncToken lives inside this paragraph.\n"
+        )
+        let libA = try XCTUnwrap(modelA.managedLibrary)
+        let imported = try await libA.importLocalSource(at: mdFile)
+        try modelA.reloadLibraryState()
+
+        await modelA.syncCoordinator?.setEnabled(true)
+        await modelB.syncCoordinator?.setEnabled(true)
+
+        // Wait briefly for Model B's handleSyncRemoteApplied to reload state and rebuild local FTS5!
+        var foundFTS = false
+        for _ in 0..<40 {
+            if let dbB = modelB.database {
+                let hits = (try? dbB.searchObservations(query: "QuantumPhoenixSyncToken")) ?? []
+                if !hits.isEmpty {
+                    foundFTS = true
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(modelB.spaces.count, 1)
+        XCTAssertEqual(modelB.sources.first?.id, imported.source.id)
+        XCTAssertTrue(foundFTS, "Receiving device should automatically rebuild local FTS5 index for synced snapshot")
+
+        await modelA.syncCoordinator?.stop()
+        await modelB.syncCoordinator?.stop()
+        await modelNoEnt.syncCoordinator?.stop()
+    }
+
+    // MARK: - 8. Detach-Source Standalone Space Sync & Debounced Auto-Push
+
+    func testDetachUnsharedSourceSyncsStandaloneSpaceAndDebouncedEditAutoPushes() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "detach-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "detach-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let fastConfig = SyncConfiguration(debounceSeconds: 0.08)
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy),
+            configuration: fastConfig,
+            storagePolicy: policy
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy),
+            configuration: fastConfig,
+            storagePolicy: policy
+        )
+        await coordMac.start()
+        await coordPhone.start()
+
+        let fixtureDir = try makeTempDir(prefix: "detach-files")
+        let doc1 = try makeFile(in: fixtureDir, name: "Alpha.md", contents: "# Alpha\nImportant note target.")
+        let doc2 = try makeFile(in: fixtureDir, name: "Beta.md", contents: "# Beta\nSecondary file.")
+        let imp1 = try await libMac.importLocalSource(at: doc1)
+        _ = try await libMac.importLocalSource(at: doc2, intoSpaceID: imp1.space.id)
+
+        let loc1 = Locator(sourceID: imp1.source.id, snapshotID: imp1.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"])
+        let ann = Annotation(
+            id: "ann-survives-detach",
+            spaceID: imp1.space.id,
+            sourceID: imp1.source.id,
+            snapshotID: imp1.snapshot.id,
+            kind: .note,
+            locator: loc1,
+            anchorState: .current,
+            selectedText: nil,
+            note: "移出空间后必须保留并同步到手机",
+            color: nil,
+            createdAt: .now,
+            updatedAt: .now
+        )
+        try dbMac.saveAnnotation(ann)
+
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+
+        // Detach unshared doc1 from original space on Mac, then delete original space.
+        // Do NOT manually call coordMac.syncNow() — verify the debounced local-mutation hook pushes automatically!
+        _ = try dbMac.detachSourceFromSpace(sourceID: imp1.source.id, spaceID: imp1.space.id)
+        try dbMac.deleteSpaceRecord(id: imp1.space.id)
+
+        // Wait for debounced auto-push on Mac to drain pending uploads to 0.
+        var macDrained = false
+        for _ in 0..<30 {
+            if await coordMac.currentStatus().pendingUploadCount == 0 {
+                macDrained = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(macDrained, "Debounced local mutation observer should auto-push without manual syncNow()")
+
+        // Phone pulls and verifies: original space deleted, standalone space exists, and annotation survived intact!
+        await coordPhone.syncNow()
+        let phoneSpaces = try dbPhone.fetchSpaces()
+        XCTAssertEqual(phoneSpaces.count, 1)
+        XCTAssertNotEqual(phoneSpaces[0].id, imp1.space.id)
+        let survivingAnnotations = try dbPhone.fetchAnnotations(spaceID: phoneSpaces[0].id)
+        XCTAssertEqual(survivingAnnotations.map(\.id), ["ann-survives-detach"])
+        XCTAssertEqual(survivingAnnotations.first?.note, "移出空间后必须保留并同步到手机")
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+}

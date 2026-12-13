@@ -1071,8 +1071,8 @@ private struct LocalSourceResource: Sendable {
     let byteCount: Int64
 }
 
-private enum LocalSourceInspector {
-    static func inspect(_ url: URL, fileManager: FileManager = .default) throws -> LocalSourceInspection {
+enum LocalSourceInspector {
+    fileprivate static func inspect(_ url: URL, fileManager: FileManager = .default) throws -> LocalSourceInspection {
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .isDirectoryKey,
@@ -1119,7 +1119,7 @@ private enum LocalSourceInspector {
         )
     }
 
-    static func verifyManagedPayload(
+    fileprivate static func verifyManagedPayload(
         _ managedURL: URL,
         matches inspection: LocalSourceInspection,
         fileManager: FileManager
@@ -1157,6 +1157,80 @@ private enum LocalSourceInspector {
             ? primary.digest
             : bundleDigest(primaryDigest: primary.digest, resources: verifiedResources)
         return digest == inspection.digest
+    }
+
+    /// Cryptographically verifies a staged snapshot container extracted from an
+    /// untrusted sync blob against its declared content or directory-tree digest.
+    static func verifySyncedContainer(
+        containerURL: URL,
+        expectedDigest: String,
+        fileManager: FileManager = .default
+    ) throws -> String {
+        let payloadURL = containerURL.appendingPathComponent("payload")
+        let payloadValues = try payloadURL.resourceValues(forKeys: [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .isSymbolicLinkKey,
+        ])
+        if payloadValues.isSymbolicLink == true {
+            throw LibraryStorageError.symbolicLinkNotAllowed("payload")
+        }
+        if payloadValues.isDirectory == true {
+            let result = try inspectDirectory(payloadURL, fileManager: fileManager)
+            return result.digest
+        }
+        guard payloadValues.isRegularFile == true else {
+            throw LibraryStorageError.unsupportedSource("payload")
+        }
+        let primary = try digestFile(payloadURL)
+        // Collect any sibling referenced resources stored alongside `payload` inside the container.
+        var enumerationError: Error?
+        guard let enumerator = fileManager.enumerator(
+            at: containerURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
+            options: [],
+            errorHandler: { _, error in
+                enumerationError = error
+                return false
+            }
+        ) else {
+            throw LibraryStorageError.sourceUnavailable(containerURL.path)
+        }
+        var siblingResources: [LocalSourceResource] = []
+        for case let entry as URL in enumerator {
+            let rel = relativePath(of: entry, root: containerURL)
+            if rel == "payload" || rel.isEmpty { continue }
+            let values = try entry.resourceValues(forKeys: [
+                .isRegularFileKey,
+                .isDirectoryKey,
+                .isSymbolicLinkKey,
+            ])
+            if values.isSymbolicLink == true {
+                throw LibraryStorageError.symbolicLinkNotAllowed(rel)
+            }
+            if values.isRegularFile == true {
+                let file = try digestFile(entry)
+                siblingResources.append(
+                    LocalSourceResource(
+                        sourceURL: entry,
+                        relativePath: rel,
+                        digest: file.digest,
+                        byteCount: file.byteCount
+                    )
+                )
+            }
+        }
+        if let enumerationError {
+            throw enumerationError
+        }
+        if siblingResources.isEmpty {
+            return primary.digest
+        }
+        let bundle = bundleDigest(primaryDigest: primary.digest, resources: siblingResources)
+        if bundle == expectedDigest {
+            return bundle
+        }
+        return bundle
     }
 
     private static func inspectDirectory(
@@ -1214,7 +1288,7 @@ private enum LocalSourceInspector {
         return (hex(hasher.finalize()), totalBytes)
     }
 
-    private static func digestFile(_ url: URL) throws -> (digest: String, byteCount: Int64) {
+    static func digestFile(_ url: URL) throws -> (digest: String, byteCount: Int64) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()

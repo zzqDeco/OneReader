@@ -1,0 +1,339 @@
+import CloudKit
+import Foundation
+#if os(macOS)
+import Security
+#endif
+
+protocol CloudSyncTransport: Sendable {
+    func checkAvailability() async -> SyncAvailability
+    func start(
+        onRemoteBatch: @escaping @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+        onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
+    ) async throws
+    func stop() async
+    func notifyPendingLocalChanges() async
+    func syncNow() async throws
+    func resetState() async throws
+}
+
+enum CloudKitEntitlementChecker {
+    /// Safely verifies whether the running signed binary carries CloudKit entitlements
+    /// for `containerID` BEFORE ever instantiating `CKContainer` (which throws an
+    /// uncatchable ObjC exception when entitlements are missing).
+    static func checkEntitlement(containerID: String) -> SyncAvailability {
+#if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else {
+            return .missingEntitlement(
+                reason: "当前 macOS 构建未包含 iCloud CloudKit 签名能力；需使用付费 Apple 开发者账号启用 CloudKit 签名后开启同步。"
+            )
+        }
+        let services = SecTaskCopyValueForEntitlement(
+            task,
+            "com.apple.developer.icloud-services" as CFString,
+            nil
+        ) as? [String] ?? []
+        let containers = SecTaskCopyValueForEntitlement(
+            task,
+            "com.apple.developer.icloud-container-identifiers" as CFString,
+            nil
+        ) as? [String] ?? []
+        let hasCloudKit = services.contains("CloudKit") || services.contains("CloudKit-Anonymous")
+        let hasContainer = containers.contains(containerID)
+        if hasCloudKit && hasContainer {
+            return .available(containerID: containerID)
+        }
+        return .missingEntitlement(
+            reason: "当前为 ad-hoc / 未配置 CloudKit 容器的 macOS 构建；需使用付费 Apple 开发者账号并开启容器 \(containerID) 后启用原生 iCloud 同步。"
+        )
+#else
+        let infoEnabled = (Bundle.main.object(forInfoDictionaryKey: "OneReaderCloudKitEnabled") as? Bool) ?? false
+        guard infoEnabled, hasEmbeddedCloudKitProvisioning(containerID: containerID) else {
+            return .missingEntitlement(
+                reason: "当前 iOS 构建未包含付费 Apple 开发者团队的 iCloud CloudKit 授权；使用付费团队签名并启用容器 \(containerID) 后即可开启同步。"
+            )
+        }
+        return .available(containerID: containerID)
+#endif
+    }
+
+#if os(iOS)
+    private static func hasEmbeddedCloudKitProvisioning(containerID: String) -> Bool {
+        guard let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let rawData = try? Data(contentsOf: profileURL),
+              let content = String(data: rawData, encoding: .isoLatin1) else {
+            return false
+        }
+        return content.contains("com.apple.developer.icloud-services")
+            && content.contains("CloudKit")
+            && (content.contains(containerID) || content.contains("iCloud.*"))
+    }
+#endif
+}
+
+// MARK: - Deterministic Multi-Device In-Memory Transport (for Automated Testing)
+
+actor InMemoryCloudSyncServer {
+    struct StoredEntry: Sendable {
+        let key: SyncRecordKey
+        let record: CKRecord
+        let changeTag: String
+        let copiedAssetURL: URL?
+        let sequence: Int64
+    }
+
+    private var entries: [SyncRecordKey: StoredEntry] = [:]
+    private var tombstones: [SyncRecordKey: (SyncTombstone, Int64)] = [:]
+    private var nextSequence: Int64 = 1
+    private var zoneResetVersion: Int = 0
+    private let assetDirectory: URL
+    var injectedError: SyncError?
+    var deliverOutOfOrder = false
+
+    init() {
+        assetDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OneReader-InMemoryCloudKit-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: assetDirectory, withIntermediateDirectories: true)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: assetDirectory)
+    }
+
+    func setInjectedError(_ error: SyncError?) {
+        injectedError = error
+    }
+
+    func setDeliverOutOfOrder(_ enabled: Bool) {
+        deliverOutOfOrder = enabled
+    }
+
+    func simulateZoneReset() {
+        entries.removeAll()
+        tombstones.removeAll()
+        zoneResetVersion += 1
+        nextSequence += 1
+    }
+
+    func allStoredKeys() -> Set<SyncRecordKey> {
+        Set(entries.keys)
+    }
+
+    func upsert(record: CKRecord, key: SyncRecordKey) throws -> CKRecord {
+        if let injectedError { throw injectedError }
+        var copiedAssetURL: URL?
+        if let asset = record["payloadAsset"] as? CKAsset, let sourceURL = asset.fileURL {
+            let dest = assetDirectory.appendingPathComponent("\(UUID().uuidString).asset")
+            try FileManager.default.copyItem(at: sourceURL, to: dest)
+            record["payloadAsset"] = CKAsset(fileURL: dest)
+            copiedAssetURL = dest
+        }
+        let seq = nextSequence
+        nextSequence += 1
+        let tag = "tag-\(seq)"
+        entries[key] = StoredEntry(
+            key: key,
+            record: record,
+            changeTag: tag,
+            copiedAssetURL: copiedAssetURL,
+            sequence: seq
+        )
+        tombstones.removeValue(forKey: key)
+        return record
+    }
+
+    func delete(key: SyncRecordKey, deviceID: String, at date: Date) throws {
+        if let injectedError { throw injectedError }
+        let seq = nextSequence
+        nextSequence += 1
+        entries.removeValue(forKey: key)
+        tombstones[key] = (SyncTombstone(key: key, deletedAt: date, deviceID: deviceID), seq)
+    }
+
+    func fetchChanges(
+        sinceSequence: Int64,
+        lastZoneResetVersion: Int
+    ) throws -> (batch: SyncRemoteBatch, newSequence: Int64, zoneResetVersion: Int) {
+        if let injectedError { throw injectedError }
+        if lastZoneResetVersion != zoneResetVersion {
+            return (SyncRemoteBatch(zoneWasReset: true), nextSequence - 1, zoneResetVersion)
+        }
+
+        var upserts: [SyncEnvelope] = []
+        for entry in entries.values where entry.sequence > sinceSequence {
+            if let envelope = try? CloudKitRecordCodec.decode(record: entry.record) {
+                upserts.append(envelope)
+            }
+        }
+        if deliverOutOfOrder {
+            upserts.sort { $0.key.type.applyOrder > $1.key.type.applyOrder }
+        }
+        let deletes = tombstones.values
+            .filter { $0.1 > sinceSequence }
+            .map(\.0)
+        return (
+            SyncRemoteBatch(upserts: upserts, deletes: deletes, zoneWasReset: false),
+            nextSequence - 1,
+            zoneResetVersion
+        )
+    }
+}
+
+actor InMemoryCloudSyncTransport: CloudSyncTransport {
+    private let server: InMemoryCloudSyncServer
+    private let database: LibraryDatabase
+    private let blobArchiver: SnapshotBlobArchiver
+    private let availabilityOverride: SyncAvailability
+    private var onRemoteBatch: (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)?
+    private var onStatusEvent: (@Sendable (SyncPhase, Date?, String?) async -> Void)?
+    private var lastFetchedSequence: Int64 = 0
+    private var lastZoneResetVersion: Int = 0
+    private var isStarted = false
+
+    init(
+        server: InMemoryCloudSyncServer,
+        database: LibraryDatabase,
+        storagePolicy: LibraryStoragePolicy = .production,
+        availability: SyncAvailability = .available(containerID: SyncConfiguration.defaultContainerID)
+    ) {
+        self.server = server
+        self.database = database
+        self.blobArchiver = SnapshotBlobArchiver(layout: database.layout, storagePolicy: storagePolicy)
+        self.availabilityOverride = availability
+    }
+
+    func checkAvailability() async -> SyncAvailability {
+        availabilityOverride
+    }
+
+    func start(
+        onRemoteBatch: @escaping @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+        onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
+    ) async throws {
+        guard availabilityOverride.isUsable else {
+            throw SyncError.missingEntitlement(availabilityOverride.summary)
+        }
+        self.onRemoteBatch = onRemoteBatch
+        self.onStatusEvent = onStatusEvent
+        self.isStarted = true
+    }
+
+    func stop() async {
+        isStarted = false
+    }
+
+    func notifyPendingLocalChanges() async {
+        // Explicit syncNow() or SyncCoordinator debounce drives push/pull deterministically.
+    }
+
+    func resetState() async throws {
+        lastFetchedSequence = 0
+        lastZoneResetVersion = 0
+    }
+
+    func syncNow() async throws {
+        guard availabilityOverride.isUsable else {
+            throw SyncError.missingEntitlement(availabilityOverride.summary)
+        }
+        guard isStarted, let onRemoteBatch else { return }
+
+        await onStatusEvent?(.syncing(detail: "正在拉取远端变更…"), nil, nil)
+        let fetched = try await server.fetchChanges(
+            sinceSequence: lastFetchedSequence,
+            lastZoneResetVersion: lastZoneResetVersion
+        )
+        lastFetchedSequence = fetched.newSequence
+        lastZoneResetVersion = fetched.zoneResetVersion
+        if fetched.batch.zoneWasReset || !fetched.batch.upserts.isEmpty || !fetched.batch.deletes.isEmpty {
+            _ = try await onRemoteBatch(fetched.batch)
+        }
+
+        await onStatusEvent?(.syncing(detail: "正在上传本地变更…"), nil, nil)
+        let pending = try database.pendingSyncChanges(limit: 1_000)
+        let deviceID = try database.syncDeviceID()
+        let orderedPending = pending.sorted { lhs, rhs in
+            lhs.key.type.applyOrder < rhs.key.type.applyOrder
+        }
+
+        var tempFiles: [URL] = []
+        defer {
+            for url in tempFiles { try? FileManager.default.removeItem(at: url) }
+        }
+
+        for change in orderedPending {
+            switch change.changeKind {
+            case .delete:
+                let tombstone = try database.syncTombstone(for: change.key)
+                try await server.delete(
+                    key: change.key,
+                    deviceID: tombstone?.deviceID ?? deviceID,
+                    at: tombstone?.deletedAt ?? change.enqueuedAt
+                )
+                try database.clearPendingSyncChanges([change.key])
+
+            case .upsert:
+                let archiver = self.blobArchiver
+                guard let envelope = try database.buildOutgoingSyncEnvelope(
+                    for: change.key,
+                    blobProvider: { snapshot in
+                        try archiver.pack(snapshot: snapshot)
+                    }
+                ) else {
+                    try database.clearPendingSyncChanges([change.key])
+                    continue
+                }
+                if case .snapshotBlob(let blob)? = envelope.payload, let assetURL = blob.assetFileURL {
+                    tempFiles.append(assetURL)
+                }
+                let record = try CloudKitRecordCodec.encode(envelope: envelope)
+                let savedRecord = try await server.upsert(record: record, key: change.key)
+                let hash = try envelope.contentHash()
+                try database.saveSyncRecordVersion(
+                    SyncRecordVersion(
+                        key: change.key,
+                        updatedAt: envelope.updatedAt,
+                        deviceID: envelope.modifiedByDeviceID,
+                        contentHash: hash,
+                        systemFields: CloudKitRecordCodec.encodeSystemFields(of: savedRecord)
+                    )
+                )
+                if case .snapshotBlob(let blob)? = envelope.payload {
+                    try database.upsertSyncBlobState(
+                        SyncBlobStateRecord(
+                            digest: blob.digest,
+                            snapshotID: nil,
+                            state: .uploaded,
+                            byteCount: blob.uncompressedByteCount,
+                            updatedAt: .now,
+                            lastError: nil
+                        )
+                    )
+                }
+                try database.clearPendingSyncChanges([change.key])
+            }
+        }
+
+        // Pull again in case any server sequence advanced while we pushed.
+        let postPush = try await server.fetchChanges(
+            sinceSequence: lastFetchedSequence,
+            lastZoneResetVersion: lastZoneResetVersion
+        )
+        lastFetchedSequence = postPush.newSequence
+        lastZoneResetVersion = postPush.zoneResetVersion
+        let foreignUpserts = postPush.batch.upserts.filter { $0.modifiedByDeviceID != deviceID }
+        let foreignDeletes = postPush.batch.deletes.filter { $0.deviceID != deviceID }
+        if postPush.batch.zoneWasReset || !foreignUpserts.isEmpty || !foreignDeletes.isEmpty {
+            _ = try await onRemoteBatch(
+                SyncRemoteBatch(
+                    upserts: foreignUpserts,
+                    deletes: foreignDeletes,
+                    zoneWasReset: postPush.batch.zoneWasReset
+                )
+            )
+        }
+
+        let now = Date.now
+        try database.saveLastSyncDate(now)
+        try database.saveLastSyncError(nil)
+        await onStatusEvent?(.idle, now, nil)
+    }
+}
