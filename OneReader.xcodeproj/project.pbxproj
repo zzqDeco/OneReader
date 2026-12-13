@@ -11,6 +11,7 @@
 		041E29A37AFD2BA452CEDB45 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2E4A19D0EC5A6B3300BE687 /* ShareViewController.swift */; };
 		19AFA7E83969F614F27145CE /* CaptureModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56D9E5885B42B9D977CE4E00 /* CaptureModels.swift */; };
 		2A877D9E069B279BBF3146BE /* ReaderTouchScrollUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22478D0908D096D22B11B2C6 /* ReaderTouchScrollUITests.swift */; };
+		3F49794A8B172C0847377018 /* CloudSyncDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09075E9EFCBD623AA8870117 /* CloudSyncDeviceTests.swift */; };
 		401CDDF144091281C1FD2C94 /* PDFZoomControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B16F9C52EC2B36DD8B3E562 /* PDFZoomControllerTests.swift */; };
 		537CAA4299F6780F6092D470 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = AC35A80D4A1FB8234BB3609C /* AppIcon.icns */; };
 		63AFE40C2D27FCD03F76719D /* OneReaderAppMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBBD99416CA13C7BA877D649 /* OneReaderAppMain.swift */; };
@@ -68,6 +69,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		09075E9EFCBD623AA8870117 /* CloudSyncDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncDeviceTests.swift; sourceTree = "<group>"; };
 		2173F378D95BCDB8863E1DDE /* CaptureStagingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureStagingStore.swift; sourceTree = "<group>"; };
 		22478D0908D096D22B11B2C6 /* ReaderTouchScrollUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderTouchScrollUITests.swift; sourceTree = "<group>"; };
 		237FA1F6F88C016F0E3AB71D /* CrossFormatRecoveryUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrossFormatRecoveryUITests.swift; sourceTree = "<group>"; };
@@ -187,6 +189,7 @@
 		98A210E8751BFFDCEB10E00C /* OneReaderiOSTests */ = {
 			isa = PBXGroup;
 			children = (
+				09075E9EFCBD623AA8870117 /* CloudSyncDeviceTests.swift */,
 				CA2DF273C7AE79DEBD1A3720 /* LocalOCRDeviceTests.swift */,
 				33CBE90F497F70EAD1A856F4 /* NativePDFSelectionDeviceTests.swift */,
 				E2B15D4487BA748939CB0249 /* OCRPresentationTests.swift */,
@@ -441,6 +444,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				3F49794A8B172C0847377018 /* CloudSyncDeviceTests.swift in Sources */,
 				9D271553BC31B366C10E3197 /* LocalOCRDeviceTests.swift in Sources */,
 				D3B7CBF0C4D9B51B112712B6 /* NativePDFSelectionDeviceTests.swift in Sources */,
 				ADCD1BF8ADB1509C520755B4 /* OCRPresentationTests.swift in Sources */,
@@ -691,6 +695,8 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONEREADER_CAPTURE_APP_GROUP = group.io.github.zzqDeco.OneReader.capture;
+				ONEREADER_CLOUDKIT_CONTAINER_ID = iCloud.io.github.zzqDeco.OneReader;
+				ONEREADER_CLOUDKIT_ENABLED = NO;
 				ONEREADER_IOS_BUNDLE_IDENTIFIER = io.github.zzqDeco.OneReader;
 				ONEREADER_IOS_DISPLAY_NAME = OneReader;
 				ONEREADER_IOS_PUBLIC_PDF_TEST = NO;
@@ -774,6 +780,8 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				ONEREADER_CAPTURE_APP_GROUP = group.io.github.zzqDeco.OneReader.capture;
+				ONEREADER_CLOUDKIT_CONTAINER_ID = iCloud.io.github.zzqDeco.OneReader;
+				ONEREADER_CLOUDKIT_ENABLED = NO;
 				ONEREADER_IOS_BUNDLE_IDENTIFIER = io.github.zzqDeco.OneReader;
 				ONEREADER_IOS_DISPLAY_NAME = OneReader;
 				ONEREADER_IOS_PUBLIC_PDF_TEST = NO;

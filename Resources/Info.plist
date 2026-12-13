@@ -62,5 +62,9 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>OneReaderCloudKitContainerID</key>
+	<string>$(ONEREADER_CLOUDKIT_CONTAINER_ID)</string>
+	<key>OneReaderCloudKitEnabled</key>
+	<string>$(ONEREADER_CLOUDKIT_ENABLED)</string>
 </dict>
 </plist>

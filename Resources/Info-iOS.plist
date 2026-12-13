@@ -67,8 +67,16 @@
 	<string>OneReader 仅在你配置 Ollama 等本地模型服务时访问局域网端点。</string>
 	<key>OneReaderCaptureAppGroup</key>
 	<string>$(ONEREADER_CAPTURE_APP_GROUP)</string>
+	<key>OneReaderCloudKitContainerID</key>
+	<string>$(ONEREADER_CLOUDKIT_CONTAINER_ID)</string>
+	<key>OneReaderCloudKitEnabled</key>
+	<string>$(ONEREADER_CLOUDKIT_ENABLED)</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchScreen</key>
