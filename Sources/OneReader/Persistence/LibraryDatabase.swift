@@ -2171,18 +2171,13 @@ struct SourceRevisionMigrationBatch: Sendable, Equatable {
 
 private extension JSONEncoder {
     static var databaseEncoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 }
 
 private extension JSONDecoder {
     static var databaseDecoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 }
 

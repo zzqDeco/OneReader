@@ -85,9 +85,7 @@ enum CloudKitRecordCodec {
             throw SyncError.invalidRecord("编码载荷类型不匹配：\(envelope.key.cloudRecordName)")
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
+        let encoder = SyncDateCoding.makeEncoder()
         let payloadData = try encoder.encode(payload)
         guard payloadData.count <= maximumMetadataBytes else {
             throw SyncError.invalidRecord("同步记录元数据超出 1 MiB 限制：\(envelope.key.cloudRecordName)")
@@ -154,8 +152,7 @@ enum CloudKitRecordCodec {
             throw SyncError.invalidRecord("缺少有效 payloadJSON：\(key.cloudRecordName)")
         }
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        let decoder = SyncDateCoding.makeDecoder()
         var payload = try decoder.decode(SyncPayload.self, from: payloadData)
         guard payload.recordType == key.type else {
             throw SyncError.invalidRecord("解码后的 payload 类型与记录类型不匹配")

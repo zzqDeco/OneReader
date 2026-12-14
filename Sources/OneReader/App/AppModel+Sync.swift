@@ -98,11 +98,18 @@ extension AppModel {
     }
 
     private func handleSyncRemoteApplied(_ result: SyncApplyResult) {
+        let previousOpenSnapshotID = presentationDocument?.locator.snapshotID
+            ?? adapterPlan?.snapshotID
+            ?? currentPositionLocator?.snapshotID
         do {
             try reloadLibraryState(preservingSelection: true)
             if let selectedSpaceID, result.affectedSpaceIDs.contains(selectedSpaceID) {
                 try? loadSpaceState(spaceID: selectedSpaceID)
             }
+            reconcileOpenSourceAfterSync(
+                previousOpenSnapshotID: previousOpenSnapshotID,
+                newlyMaterializedSnapshotIDs: result.newlyMaterializedSnapshotIDs
+            )
         } catch {
             notice = AppNotice(title: "同步后刷新资料库失败", message: error.localizedDescription)
         }

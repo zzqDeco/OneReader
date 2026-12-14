@@ -122,6 +122,7 @@ final class AppModel: ObservableObject {
     @Published var isNotesCenterPresented = false
     @Published private(set) var notesCenter: NotesCenterModel?
     @Published private(set) var annotationPreviewSnapshotID: String?
+    private var isSyncPinnedHistoricalSnapshot = false
     private var notesOpenGeneration = UUID()
     private var pendingNotesOpenURL: URL?
 
@@ -821,6 +822,7 @@ final class AppModel: ObservableObject {
             flushReadingPosition()
         }
         annotationPreviewSnapshotID = annotationSnapshotID
+        isSyncPinnedHistoricalSnapshot = false
         let requestedLocator = locator ?? currentProgress.sourcePositions[sourceID]?.locator
         bilingualReading.sourceWillChange(spaceID: spaceID, sourceID: sourceID, snapshotID: snapshotID)
         if selectedSourceID != sourceID || selectedSnapshot?.id != snapshotID {
@@ -870,6 +872,7 @@ final class AppModel: ObservableObject {
                 }
                 let target = try await resolvedTarget(
                     requestedLocator,
+                    allowFallbackOnOrphaned: locator == nil,
                     plan: plan,
                     nodes: nodes,
                     coordinator: coordinator
@@ -2071,6 +2074,7 @@ final class AppModel: ObservableObject {
 
     private func resolvedTarget(
         _ requested: Locator?,
+        allowFallbackOnOrphaned: Bool = false,
         plan: AdapterPlan,
         nodes: [ContentNode],
         coordinator: AdapterCoordinator
@@ -2084,6 +2088,9 @@ final class AppModel: ObservableObject {
         case .current, .relocated:
             return resolution.resolved
         case .orphaned:
+            if allowFallbackOnOrphaned {
+                return preferredDefaultNode(in: nodes, listingAdapterID: plan.capabilityRoutes[.list])?.locator
+            }
             throw AdapterError.invalidLocator("旧引用在当前阅读版本中无法恢复")
         }
     }
@@ -2290,6 +2297,7 @@ final class AppModel: ObservableObject {
         flushReadingPosition()
         notesOpenGeneration = UUID()
         annotationPreviewSnapshotID = nil
+        isSyncPinnedHistoricalSnapshot = false
         workspaceGeneration = UUID()
         contentGeneration = UUID()
         contentTask?.cancel()
@@ -2924,6 +2932,83 @@ final class AppModel: ObservableObject {
         guard preservingSelection else { return }
         if let selectedSpaceID, !spaces.contains(where: { $0.id == selectedSpaceID }) {
             closeReadingWorkspace()
+        }
+    }
+
+    func reconcileOpenSourceAfterSync(
+        previousOpenSnapshotID: String?,
+        newlyMaterializedSnapshotIDs: [String]
+    ) {
+        guard let spaceID = selectedSpaceID,
+              let openSourceID = selectedSourceID,
+              let database else {
+            return
+        }
+
+        let spaceSourceIDs = sourceIDs(in: spaceID)
+        guard spaceSourceIDs.contains(openSourceID) else {
+            positionSaveTask?.cancel()
+            pendingPositionUpdate = nil
+            isSyncPinnedHistoricalSnapshot = false
+            if let nextSourceID = spaceSourceIDs.first {
+                openSource(nextSourceID, locator: nil, captureOutgoingPosition: false)
+            } else {
+                selectedSourceID = nil
+                annotationPreviewSnapshotID = nil
+                adapterPlan = nil
+                contentNodes = []
+                presentationState = .empty
+                currentObservation = nil
+                currentSelection = nil
+                currentPositionLocator = nil
+            }
+            return
+        }
+
+        guard let activeSource = source(id: openSourceID),
+              let latestSnapshotID = activeSource.latestSnapshotID else {
+            return
+        }
+
+        let latestSnapshot = snapshots.first { $0.id == latestSnapshotID }
+        let latestContentAvailable: Bool = {
+            guard let relativePath = latestSnapshot?.managedRelativePath,
+                  !relativePath.isEmpty,
+                  let url = try? database.layout.url(forRelativePath: relativePath) else {
+                return false
+            }
+            return FileManager.default.fileExists(atPath: url.path)
+        }()
+
+        let snapshotChanged = previousOpenSnapshotID != nil && previousOpenSnapshotID != latestSnapshotID
+        let blobJustMaterialized = newlyMaterializedSnapshotIDs.contains(latestSnapshotID)
+            && presentationDocument?.locator.snapshotID != latestSnapshotID
+
+        if latestContentAvailable {
+            if (snapshotChanged && annotationPreviewSnapshotID == nil)
+                || isSyncPinnedHistoricalSnapshot
+                || (blobJustMaterialized && annotationPreviewSnapshotID == nil) {
+                positionSaveTask?.cancel()
+                pendingPositionUpdate = nil
+                isSyncPinnedHistoricalSnapshot = false
+                openSource(
+                    openSourceID,
+                    locator: nil,
+                    captureOutgoingPosition: false,
+                    annotationSnapshotID: nil
+                )
+            }
+        } else if snapshotChanged,
+                  annotationPreviewSnapshotID == nil,
+                  let previousOpenSnapshotID,
+                  snapshots.contains(where: { $0.id == previousOpenSnapshotID }) {
+            // The remote source moved to a newer snapshot whose immutable blob has not finished
+            // downloading yet. Explicitly pin the live presentation to its historical snapshot so
+            // `selectedSnapshot`, annotations, and reading positions stay revision-consistent.
+            positionSaveTask?.cancel()
+            pendingPositionUpdate = nil
+            annotationPreviewSnapshotID = previousOpenSnapshotID
+            isSyncPinnedHistoricalSnapshot = true
         }
     }
 

@@ -550,15 +550,10 @@ extension LibraryDatabase {
     }
 
     private static var readerEncoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 
     private static var readerDecoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 }

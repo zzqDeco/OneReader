@@ -202,6 +202,11 @@ extension LibraryDatabase {
                     at: now
                 )
             }
+            try Self.recordReassignedAnnotationTagLinksForSync(
+                annotationIDs: movedAnnotationIDs,
+                in: db,
+                at: now
+            )
 
             if let row = try Row.fetchOne(
                 db,
@@ -413,6 +418,11 @@ extension LibraryDatabase {
                     at: now
                 )
             }
+            try Self.recordReassignedAnnotationTagLinksForSync(
+                annotationIDs: reassignedAnnotationIDs,
+                in: db,
+                at: now
+            )
 
             // Defensive safeguard: if any surviving (non-removed) source still has
             // annotations bound to this space without another space_sources entry,
@@ -470,6 +480,11 @@ extension LibraryDatabase {
                         at: now
                     )
                 }
+                try Self.recordReassignedAnnotationTagLinksForSync(
+                    annotationIDs: promotedAnnotationIDs,
+                    in: db,
+                    at: now
+                )
             }
 
             let cascadingSourceIDs = try String.fetchAll(
@@ -598,16 +613,35 @@ extension LibraryDatabase {
         return standaloneSpaceID
     }
 
+    private static func recordReassignedAnnotationTagLinksForSync(
+        annotationIDs: [String],
+        in db: Database,
+        at date: Date
+    ) throws {
+        for annotationID in annotationIDs {
+            let tagIDs = try String.fetchAll(
+                db,
+                sql: "SELECT tag_id FROM annotation_tag_links WHERE annotation_id = ?",
+                arguments: [annotationID]
+            )
+            for tagID in tagIDs {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: tagID)
+                    ),
+                    at: date
+                )
+            }
+        }
+    }
+
     private static var deskLifecycleEncoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 
     private static var deskLifecycleDecoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 }

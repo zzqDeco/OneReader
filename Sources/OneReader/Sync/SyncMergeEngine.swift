@@ -369,7 +369,8 @@ struct SyncMergeEngine: Sendable {
         if let existingVersion,
            existingVersion.contentHash == incomingHash,
            payload.recordType != .readingProgress,
-           payload.recordType != .annotationTag {
+           payload.recordType != .annotationTag,
+           payload.recordType != .annotationTagLink {
             if let systemFields = envelope.systemFields {
                 try LibraryDatabase.saveSyncRecordVersion(
                     SyncRecordVersion(
@@ -527,6 +528,14 @@ struct SyncMergeEngine: Sendable {
                         source.id,
                     ]
                 )
+                if localSource.latestSnapshotID != source.latestSnapshotID {
+                    try pruneStalePositionsForSource(
+                        sourceID: source.id,
+                        activeSnapshotID: source.latestSnapshotID,
+                        in: db,
+                        result: &result
+                    )
+                }
             } else {
                 try db.execute(
                     sql: """
@@ -972,8 +981,9 @@ struct SyncMergeEngine: Sendable {
                     let remoteWinsCanonical = tag.createdAt < localCreatedAt
                         || (tag.createdAt == localCreatedAt && tag.id < localID)
                     if remoteWinsCanonical {
-                        // Promote remote ID as canonical and redirect existing links + transitive
-                        // aliases BEFORE deleting `localID` so ON DELETE CASCADE never drops them.
+                        // Promote remote ID as canonical and redirect existing links + pending
+                        // link uploads + transitive aliases BEFORE deleting `localID` so
+                        // ON DELETE CASCADE never drops them.
                         try db.execute(
                             sql: "UPDATE annotation_tags SET normalized_name = ? WHERE id = ?",
                             arguments: ["__sync_tmp_\(localID)", localID]
@@ -990,11 +1000,14 @@ struct SyncMergeEngine: Sendable {
                             arguments: [tag.id, tag.name, tag.normalizedName, tag.createdAt, tag.updatedAt]
                         )
                         try db.execute(
-                            sql: """
-                                INSERT OR IGNORE INTO annotation_tag_links (annotation_id, tag_id)
-                                SELECT annotation_id, ? FROM annotation_tag_links WHERE tag_id = ?
-                                """,
-                            arguments: [tag.id, localID]
+                            sql: "DELETE FROM sync_tag_aliases WHERE alias_tag_id = ?",
+                            arguments: [tag.id]
+                        )
+                        try migrateTagLinksAndPendingUploads(
+                            from: localID,
+                            to: tag.id,
+                            in: db,
+                            at: max(envelope.updatedAt, tag.updatedAt)
                         )
                         try LibraryDatabase.saveSyncTagAlias(
                             aliasTagID: localID,
@@ -1006,14 +1019,13 @@ struct SyncMergeEngine: Sendable {
                         result.conflictsResolved += 1
                     } else {
                         // Local tag remains canonical; if `tag.id` also existed locally under an
-                        // older name, migrate its links and remove the superseded row before aliasing.
+                        // older name, migrate its links and pending uploads before aliasing.
                         if existingByID != nil {
-                            try db.execute(
-                                sql: """
-                                    INSERT OR IGNORE INTO annotation_tag_links (annotation_id, tag_id)
-                                    SELECT annotation_id, ? FROM annotation_tag_links WHERE tag_id = ?
-                                    """,
-                                arguments: [localID, tag.id]
+                            try migrateTagLinksAndPendingUploads(
+                                from: tag.id,
+                                to: localID,
+                                in: db,
+                                at: max(envelope.updatedAt, tag.updatedAt)
                             )
                         }
                         // Persist alias BEFORE deleting any superseded local row so ON DELETE CASCADE
@@ -1036,6 +1048,10 @@ struct SyncMergeEngine: Sendable {
                     sql: "UPDATE annotation_tags SET name = ?, normalized_name = ?, updated_at = ? WHERE id = ?",
                     arguments: [tag.name, tag.normalizedName, tag.updatedAt, tag.id]
                 )
+                try db.execute(
+                    sql: "DELETE FROM sync_tag_aliases WHERE alias_tag_id = ?",
+                    arguments: [tag.id]
+                )
             } else {
                 try db.execute(
                     sql: """
@@ -1047,6 +1063,12 @@ struct SyncMergeEngine: Sendable {
                             updated_at = excluded.updated_at
                         """,
                     arguments: [tag.id, tag.name, tag.normalizedName, tag.createdAt, tag.updatedAt]
+                )
+                // Reconcile any persisted alias pointing away from a tag ID that has now
+                // been materialized under a distinct normalized_name so future links stay bound.
+                try db.execute(
+                    sql: "DELETE FROM sync_tag_aliases WHERE alias_tag_id = ?",
+                    arguments: [tag.id]
                 )
             }
             try finishSyncedVersion(envelope: envelope, contentHash: incomingHash, in: db)
@@ -1247,13 +1269,51 @@ struct SyncMergeEngine: Sendable {
                     sql: "DELETE FROM space_sources WHERE space_id = ? AND source_id = ?",
                     arguments: [spaceID, sourceID]
                 )
+                try pruneSourceFromReadingProgress(
+                    sourceID: sourceID,
+                    spaceIDs: [spaceID],
+                    in: db,
+                    result: &result
+                )
                 result.affectedSpaceIDs.insert(spaceID)
             }
         case .readingSpace:
+            let cascadedAnnotations = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM annotations WHERE space_id = ?",
+                arguments: [tombstone.key.recordID]
+            )
+            let cascadedTagLinks = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT l.annotation_id, l.tag_id
+                    FROM annotation_tag_links l
+                    JOIN annotations a ON a.id = l.annotation_id
+                    WHERE a.space_id = ?
+                    """,
+                arguments: [tombstone.key.recordID]
+            )
             try db.execute(
                 sql: "DELETE FROM reading_spaces WHERE id = ?",
                 arguments: [tombstone.key.recordID]
             )
+            for annotationID in cascadedAnnotations {
+                try db.execute(
+                    sql: "DELETE FROM sync_record_versions WHERE record_type = ? AND record_id = ?",
+                    arguments: [SyncRecordType.annotation.rawValue, annotationID]
+                )
+            }
+            for row in cascadedTagLinks {
+                let annotationID: String = row["annotation_id"]
+                let tagID: String = row["tag_id"]
+                try db.execute(
+                    sql: "DELETE FROM sync_record_versions WHERE record_type = ? AND record_id = ?",
+                    arguments: [
+                        SyncRecordType.annotationTagLink.rawValue,
+                        SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: tagID),
+                    ]
+                )
+            }
             result.affectedSpaceIDs.insert(tombstone.key.recordID)
         case .source:
             let spaceIDs = try String.fetchAll(
@@ -1273,12 +1333,148 @@ struct SyncMergeEngine: Sendable {
                     """,
                 arguments: [tombstone.deletedAt, tombstone.key.recordID]
             )
+            try pruneSourceFromReadingProgress(
+                sourceID: tombstone.key.recordID,
+                spaceIDs: nil,
+                in: db,
+                result: &result
+            )
             result.affectedSpaceIDs.formUnion(spaceIDs)
         case .snapshot, .snapshotBlob:
             // Snapshots and content-addressed blobs are immutable historical evidence.
             break
         }
         result.appliedCount += 1
+    }
+
+    private func migrateTagLinksAndPendingUploads(
+        from oldTagID: String,
+        to canonicalTagID: String,
+        in db: Database,
+        at date: Date
+    ) throws {
+        let linkedAnnotationIDs = try String.fetchAll(
+            db,
+            sql: "SELECT annotation_id FROM annotation_tag_links WHERE tag_id = ?",
+            arguments: [oldTagID]
+        )
+        try db.execute(
+            sql: """
+                INSERT OR IGNORE INTO annotation_tag_links (annotation_id, tag_id)
+                SELECT annotation_id, ? FROM annotation_tag_links WHERE tag_id = ?
+                """,
+            arguments: [canonicalTagID, oldTagID]
+        )
+        // Clear stale outbox entries keyed by the superseded tag ID and re-enqueue canonical
+        // tag-link upserts so unuploaded local associations propagate under the canonical ID.
+        try db.execute(
+            sql: "DELETE FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
+            arguments: [SyncRecordType.annotationTag.rawValue, oldTagID]
+        )
+        let pendingOldLinks = try Row.fetchAll(
+            db,
+            sql: "SELECT record_id, change_kind FROM sync_pending_changes WHERE record_type = ?",
+            arguments: [SyncRecordType.annotationTagLink.rawValue]
+        )
+        var annotationIDsToEnqueue = Set(linkedAnnotationIDs)
+        for row in pendingOldLinks {
+            let recordID: String = row["record_id"]
+            if let (annotationID, tagID) = SyncRecordKey.parseTagLinkID(recordID), tagID == oldTagID {
+                try db.execute(
+                    sql: "DELETE FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
+                    arguments: [SyncRecordType.annotationTagLink.rawValue, recordID]
+                )
+                let kind: String = row["change_kind"]
+                if kind == SyncChangeKind.upsert.rawValue {
+                    annotationIDsToEnqueue.insert(annotationID)
+                }
+            }
+        }
+        if try LibraryDatabase.isCloudSyncEnabled(in: db) {
+            for annotationID in annotationIDsToEnqueue {
+                let linkExists = try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?)",
+                    arguments: [annotationID, canonicalTagID]
+                ) == true
+                guard linkExists else { continue }
+                try LibraryDatabase.enqueuePendingSyncChange(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: canonicalTagID)
+                    ),
+                    kind: .upsert,
+                    at: date
+                )
+            }
+        }
+    }
+
+    private func pruneStalePositionsForSource(
+        sourceID: String,
+        activeSnapshotID: String?,
+        in db: Database,
+        result: inout SyncApplyResult
+    ) throws {
+        let rows = try Row.fetchAll(db, sql: "SELECT space_id, payload_json FROM reading_progress")
+        for row in rows {
+            let spaceID: String = row["space_id"]
+            let payloadData: Data = row["payload_json"]
+            guard var progress = try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: payloadData),
+                  let position = progress.sourcePositions[sourceID],
+                  position.locator.snapshotID != activeSnapshotID else {
+                continue
+            }
+            progress.sourcePositions.removeValue(forKey: sourceID)
+            let encoded = try LibraryDatabase.syncJSONEncoder.encode(progress)
+            try db.execute(
+                sql: "UPDATE reading_progress SET payload_json = ? WHERE space_id = ?",
+                arguments: [encoded, spaceID]
+            )
+            result.affectedSpaceIDs.insert(spaceID)
+        }
+    }
+
+    private func pruneSourceFromReadingProgress(
+        sourceID: String,
+        spaceIDs: [String]?,
+        in db: Database,
+        result: inout SyncApplyResult
+    ) throws {
+        let rows: [Row]
+        if let spaceIDs {
+            var fetched: [Row] = []
+            for spaceID in spaceIDs {
+                if let row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT space_id, payload_json FROM reading_progress WHERE space_id = ?",
+                    arguments: [spaceID]
+                ) {
+                    fetched.append(row)
+                }
+            }
+            rows = fetched
+        } else {
+            rows = try Row.fetchAll(db, sql: "SELECT space_id, payload_json FROM reading_progress")
+        }
+
+        for row in rows {
+            let spaceID: String = row["space_id"]
+            let payloadData: Data = row["payload_json"]
+            guard var progress = try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: payloadData) else {
+                continue
+            }
+            let hadPosition = progress.sourcePositions.removeValue(forKey: sourceID) != nil
+            let hadRole = progress.sourceRoles.removeValue(forKey: sourceID) != nil
+            guard hadPosition || hadRole else { continue }
+            let encoded = try LibraryDatabase.syncJSONEncoder.encode(progress)
+            try db.execute(
+                sql: "UPDATE reading_progress SET payload_json = ? WHERE space_id = ?",
+                arguments: [encoded, spaceID]
+            )
+            result.affectedSpaceIDs.insert(spaceID)
+        }
     }
 
     private func finishSyncedVersion(

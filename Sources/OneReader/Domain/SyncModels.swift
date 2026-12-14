@@ -374,9 +374,7 @@ struct SyncEnvelope: Codable, Equatable, Sendable {
     }
 
     func contentHash() throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
+        let encoder = SyncDateCoding.makeEncoder()
         let data = try encoder.encode(
             HashMaterial(
                 schemaVersion: schemaVersion,
@@ -604,5 +602,127 @@ enum SyncError: LocalizedError, Equatable, Sendable {
         case .transportFailure(let detail):
             "CloudKit 同步失败：\(detail)"
         }
+    }
+}
+
+/// Lossless UTC RFC3339 date coding with microsecond precision (6 fractional digits),
+/// backward-compatible with legacy whole-second ISO-8601 payloads. Prevents sub-second
+/// timestamp truncation from reversing LWW conflict ordering across sync and persistence.
+enum SyncDateCoding {
+    static func format(_ date: Date) -> String {
+        let totalMicros = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+        var wholeSeconds = totalMicros / 1_000_000
+        var micros = totalMicros % 1_000_000
+        if micros < 0 {
+            micros += 1_000_000
+            wholeSeconds -= 1
+        }
+        var rawTime = time_t(wholeSeconds)
+        var utc = tm()
+        gmtime_r(&rawTime, &utc)
+        let year = Int(utc.tm_year) + 1900
+        let month = Int(utc.tm_mon) + 1
+        let day = Int(utc.tm_mday)
+        let hour = Int(utc.tm_hour)
+        let minute = Int(utc.tm_min)
+        let second = Int(utc.tm_sec)
+        return "\(pad(year, width: 4))-\(pad(month, width: 2))-\(pad(day, width: 2))T\(pad(hour, width: 2)):\(pad(minute, width: 2)):\(pad(second, width: 2)).\(pad(Int(micros), width: 6))Z"
+    }
+
+    static func parse(_ string: String) -> Date? {
+        if let exact = parseExactUTC(string) {
+            return exact
+        }
+        if let fractional = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(string) {
+            return fractional
+        }
+        if let whole = try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(string) {
+            return whole
+        }
+        return nil
+    }
+
+    static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(format(date))
+        }
+        return encoder
+    }
+
+    static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let string = try container.decode(String.self)
+            guard let date = parse(string) else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "Invalid ISO-8601 date string: \(string)"
+                )
+            }
+            return date
+        }
+        return decoder
+    }
+
+    private static func pad(_ value: Int, width: Int) -> String {
+        let raw = String(max(0, value))
+        if raw.count >= width { return raw }
+        return String(repeating: "0", count: width - raw.count) + raw
+    }
+
+    private static func parseExactUTC(_ string: String) -> Date? {
+        let bytes = Array(string.utf8)
+        guard bytes.count >= 20, bytes.last == UInt8(ascii: "Z") else { return nil }
+        guard bytes[4] == UInt8(ascii: "-"),
+              bytes[7] == UInt8(ascii: "-"),
+              bytes[10] == UInt8(ascii: "T"),
+              bytes[13] == UInt8(ascii: ":"),
+              bytes[16] == UInt8(ascii: ":") else {
+            return nil
+        }
+        func digits(_ start: Int, _ count: Int) -> Int? {
+            var value = 0
+            for index in start..<(start + count) {
+                let c = bytes[index]
+                guard c >= UInt8(ascii: "0"), c <= UInt8(ascii: "9") else { return nil }
+                value = value * 10 + Int(c - UInt8(ascii: "0"))
+            }
+            return value
+        }
+        guard let year = digits(0, 4),
+              let month = digits(5, 2), (1...12).contains(month),
+              let day = digits(8, 2), (1...31).contains(day),
+              let hour = digits(11, 2), (0...23).contains(hour),
+              let minute = digits(14, 2), (0...59).contains(minute),
+              let second = digits(17, 2), (0...60).contains(second) else {
+            return nil
+        }
+        var fraction: Double = 0
+        if bytes.count > 20 {
+            guard bytes[19] == UInt8(ascii: ".") else { return nil }
+            let fracStart = 20
+            let fracEnd = bytes.count - 1
+            guard fracEnd > fracStart, (fracEnd - fracStart) <= 9 else { return nil }
+            var scale = 0.1
+            for index in fracStart..<fracEnd {
+                let c = bytes[index]
+                guard c >= UInt8(ascii: "0"), c <= UInt8(ascii: "9") else { return nil }
+                fraction += Double(c - UInt8(ascii: "0")) * scale
+                scale *= 0.1
+            }
+        }
+        var utc = tm()
+        utc.tm_year = Int32(year - 1900)
+        utc.tm_mon = Int32(month - 1)
+        utc.tm_mday = Int32(day)
+        utc.tm_hour = Int32(hour)
+        utc.tm_min = Int32(minute)
+        utc.tm_sec = Int32(second)
+        let epochSeconds = timegm(&utc)
+        return Date(timeIntervalSince1970: Double(epochSeconds) + fraction)
     }
 }

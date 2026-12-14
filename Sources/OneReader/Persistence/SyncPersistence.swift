@@ -1096,16 +1096,11 @@ extension LibraryDatabase {
     // MARK: - Private Decoders
 
     static var syncJSONEncoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 
     static var syncJSONDecoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 
     private static func decodePendingSyncChange(_ row: Row) -> SyncPendingChange? {

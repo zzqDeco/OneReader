@@ -1462,6 +1462,484 @@ final class CloudKitSyncTests: XCTestCase {
         XCTAssertEqual(status.phase, .disabled)
         await coordinator.stop()
     }
+
+    // MARK: - 14. Round-3 Regression Tests
+
+    func testSpaceDeletionBeforeReassignedAnnotationBatchPreservesTagLinks() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "reassign-tag-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "reassign-tag-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let fixtureDir = try makeTempDir(prefix: "reassign-tag-files")
+        let doc = try makeFile(in: fixtureDir, name: "Shared.md", contents: "# Shared\nTagged note survives space deletion.\n")
+        let docOther = try makeFile(in: fixtureDir, name: "Other.md", contents: "# Other\nSecond space anchor.\n")
+        let imp = try await libMac.importLocalSource(at: doc)
+        let impSpace2 = try await libMac.importLocalSource(at: docOther)
+        try dbMac.attachSourceToSpace(sourceID: imp.source.id, spaceID: impSpace2.space.id)
+
+        let tagID = try await dbMac.createNotesTag(name: "KeepMe")
+        let now = Date.now
+        let ann = Annotation(
+            id: "ann-shared-tagged",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .highlight,
+            locator: Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"]),
+            anchorState: .current,
+            selectedText: "Tagged note",
+            note: "Important",
+            createdAt: now,
+            updatedAt: now
+        )
+        try dbMac.saveAnnotation(ann)
+        try await dbMac.editNote(id: ann.id, expectedUpdatedAt: ann.updatedAt, note: "Important", tagIDs: [tagID])
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy)
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy)
+        )
+        await coordMac.start()
+        await coordPhone.start()
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+
+        // Verify baseline: Phone has annotation in Space 1 linked to KeepMe.
+        let fetchedPhoneInitial = try await dbPhone.notesEntry(id: ann.id)
+        let phoneInitialNote = try XCTUnwrap(fetchedPhoneInitial)
+        XCTAssertEqual(phoneInitialNote.tags.map(\.id), [tagID])
+
+        // Mac deletes Space 1 -> annotation moves to Space 2 and its tag link MUST be re-enqueued.
+        try dbMac.deleteSpaceRecord(id: imp.space.id)
+
+        // Deliver Space 1 deletion FIRST to Phone (cascading annotation & tag links locally),
+        // then deliver the reassigned annotation + re-enqueued tag link in a separate second batch!
+        let phoneEngine = SyncMergeEngine(database: dbPhone, storagePolicy: policy)
+        let macDeviceID = try dbMac.syncDeviceID()
+        let spaceDeleteTombstone = SyncTombstone(
+            key: SyncRecordKey(type: .readingSpace, recordID: imp.space.id),
+            deletedAt: Date.now.addingTimeInterval(1),
+            deviceID: macDeviceID
+        )
+        _ = try phoneEngine.apply(batch: SyncRemoteBatch(deletes: [spaceDeleteTombstone]))
+        XCTAssertTrue(try dbPhone.fetchAnnotations(spaceID: imp.space.id).isEmpty)
+
+        // Confirm Mac's outbox includes BOTH the moved annotation AND its tag link!
+        let macPending = try dbMac.pendingSyncChanges()
+        let expectedLinkKey = SyncRecordKey(
+            type: .annotationTagLink,
+            recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: tagID)
+        )
+        XCTAssertTrue(macPending.contains { $0.key == expectedLinkKey && $0.changeKind == .upsert })
+
+        // Now deliver Batch 2 containing the reassigned annotation and re-enqueued tag link.
+        let movedAnnEnvelope = try XCTUnwrap(try dbMac.buildOutgoingSyncEnvelope(for: SyncRecordKey(type: .annotation, recordID: ann.id)))
+        let tagLinkEnvelope = try XCTUnwrap(try dbMac.buildOutgoingSyncEnvelope(for: expectedLinkKey))
+        _ = try phoneEngine.apply(batch: SyncRemoteBatch(upserts: [movedAnnEnvelope, tagLinkEnvelope]))
+
+        let restoredAnnotations = try dbPhone.fetchAnnotations(spaceID: impSpace2.space.id)
+        XCTAssertEqual(restoredAnnotations.map(\.id), [ann.id])
+        let fetchedRestoredNote = try await dbPhone.notesEntry(id: ann.id)
+        let restoredNote = try XCTUnwrap(fetchedRestoredNote)
+        XCTAssertEqual(restoredNote.tags.map(\.id), [tagID], "Tag links on reassigned annotations must survive early remote Space deletion")
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    func testSubSecondFractionalTimestampsPreserveLWWOrderingAcrossSyncCodecAndPersistence() async throws {
+        // Legacy whole-second ISO-8601 remains decodable while microsecond timestamps round-trip losslessly.
+        XCTAssertNotNil(SyncDateCoding.parse("2026-01-02T03:04:05Z"))
+        let baseSecond = Date(timeIntervalSince1970: 1_760_000_000)
+        let localTime = baseSecond.addingTimeInterval(0.100)
+        let remoteTime = baseSecond.addingTimeInterval(0.900)
+        let roundTrippedRemote = try XCTUnwrap(SyncDateCoding.parse(SyncDateCoding.format(remoteTime)))
+        XCTAssertEqual(roundTrippedRemote.timeIntervalSince1970, remoteTime.timeIntervalSince1970, accuracy: 0.000_01)
+
+        let (db, lib) = try makeTestLibrary(name: "subsecond-lww")
+        let fixtureDir = try makeTempDir(prefix: "subsecond-files")
+        let doc = try makeFile(in: fixtureDir, name: "Timing.md", contents: "# Timing\nLine 2\nLine 3\n")
+        let imp = try await lib.importLocalSource(at: doc)
+
+        let localLocator = Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"])
+        let remoteLocator = Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "3"])
+
+        var localProgress = ReadingProgress(lastActiveAt: localTime)
+        localProgress.sourcePositions[imp.source.id] = SourcePosition(
+            sourceID: imp.source.id,
+            locator: localLocator,
+            updatedAt: localTime,
+            progressFraction: 0.25
+        )
+        try db.saveReadingProgress(localProgress, spaceID: imp.space.id)
+
+        var remoteProgress = ReadingProgress(lastActiveAt: remoteTime)
+        remoteProgress.sourcePositions[imp.source.id] = SourcePosition(
+            sourceID: imp.source.id,
+            locator: remoteLocator,
+            updatedAt: remoteTime,
+            progressFraction: 0.75
+        )
+        let encodedRecord = try CloudKitRecordCodec.encode(
+            envelope: SyncEnvelope(
+                key: SyncRecordKey(type: .readingProgress, recordID: imp.space.id),
+                updatedAt: remoteTime,
+                modifiedByDeviceID: "0000-older-lexicographic-device",
+                payload: .readingProgress(SyncReadingProgressPayload(spaceID: imp.space.id, progress: remoteProgress))
+            )
+        )
+        let decodedEnvelope = try CloudKitRecordCodec.decode(record: encodedRecord)
+        let engine = SyncMergeEngine(database: db)
+        _ = try engine.apply(batch: SyncRemoteBatch(upserts: [decodedEnvelope]))
+
+        let converged = try db.fetchReadingProgress(spaceID: imp.space.id)
+        XCTAssertEqual(converged.sourcePositions[imp.source.id]?.locator.payload["startLine"], "3")
+        XCTAssertEqual(converged.sourcePositions[imp.source.id]?.progressFraction, 0.75)
+    }
+
+    func testCanonicalTagReplacementRemapsPendingLocalTagLinkUploadsToCanonicalID() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbA, libA) = try makeTestLibrary(name: "remap-link-a")
+        let (dbB, _) = try makeTestLibrary(name: "remap-link-b")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let fixtureDir = try makeTempDir(prefix: "remap-link-files")
+        let doc = try makeFile(in: fixtureDir, name: "Remap.md", contents: "# Remap\nCanonical tag link upload.\n")
+        let imp = try await libA.importLocalSource(at: doc)
+
+        let coordA = SyncCoordinator(
+            database: dbA,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbA, storagePolicy: policy)
+        )
+        let coordB = SyncCoordinator(
+            database: dbB,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbB, storagePolicy: policy)
+        )
+        await coordA.start()
+        await coordB.start()
+        await coordA.setEnabled(true)
+        await coordB.setEnabled(true)
+
+        // Device A creates earlier canonical tag `tagA("Focus")` and uploads it.
+        let earlier = Date.now.addingTimeInterval(-120)
+        let tagAEnvelope = SyncEnvelope(
+            key: SyncRecordKey(type: .annotationTag, recordID: "tag-canonical-a"),
+            updatedAt: earlier,
+            modifiedByDeviceID: try dbA.syncDeviceID(),
+            payload: .annotationTag(
+                SyncAnnotationTagPayload(
+                    id: "tag-canonical-a",
+                    name: "Focus",
+                    normalizedName: "focus",
+                    createdAt: earlier,
+                    updatedAt: earlier
+                )
+            )
+        )
+        _ = try await server.upsert(
+            record: try CloudKitRecordCodec.encode(envelope: tagAEnvelope),
+            key: tagAEnvelope.key
+        )
+
+        // Meanwhile offline Device B creates duplicate tag `tagB("Focus")` and links a new annotation to `tagB`.
+        let tagBID = try await dbB.createNotesTag(name: "Focus")
+        let now = Date.now
+        let annB = Annotation(
+            id: "ann-from-b",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .highlight,
+            locator: Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"]),
+            anchorState: .current,
+            selectedText: "Canonical tag link upload.",
+            note: "Created on B",
+            createdAt: now,
+            updatedAt: now
+        )
+        try dbB.saveAnnotation(annB)
+        try await dbB.editNote(id: annB.id, expectedUpdatedAt: annB.updatedAt, note: "Created on B", tagIDs: [tagBID])
+
+        // Device B syncs: fetches canonical `tag-canonical-a`, replaces `tagB`, remaps pending link
+        // `ann-from-b::tagB` -> `ann-from-b::tag-canonical-a`, and uploads `ann-from-b` + remapped link.
+        await coordB.syncNow()
+        await coordA.syncNow()
+
+        let fetchedNoteOnA = try await dbA.notesEntry(id: annB.id)
+        let noteOnA = try XCTUnwrap(fetchedNoteOnA)
+        XCTAssertEqual(noteOnA.tags.map(\.id), ["tag-canonical-a"], "Remapped canonical tag link must upload to other devices")
+
+        await coordA.stop()
+        await coordB.stop()
+    }
+
+    func testRenamedPreviouslyAliasedTagReconcilesAliasSoFutureLinksBindToRenamedTag() async throws {
+        let (db, lib) = try makeTestLibrary(name: "reconcile-alias")
+        let fixtureDir = try makeTempDir(prefix: "reconcile-alias-files")
+        let doc = try makeFile(in: fixtureDir, name: "AliasRename.md", contents: "# Alias\nTag renamed offline.\n")
+        let imp = try await lib.importLocalSource(at: doc)
+
+        let now = Date.now
+        let ann = Annotation(
+            id: "ann-renamed-alias",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .highlight,
+            locator: Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"]),
+            anchorState: .current,
+            selectedText: "Tag renamed offline.",
+            createdAt: now,
+            updatedAt: now
+        )
+        try db.saveAnnotation(ann)
+
+        let engine = SyncMergeEngine(database: db)
+        let t0 = Date.now.addingTimeInterval(-300)
+        let t1 = Date.now.addingTimeInterval(-200)
+        let t2 = Date.now.addingTimeInterval(-60)
+
+        // Step 1: Canonical A("Focus") and duplicate B("Focus") converge -> alias `B -> A` is persisted.
+        _ = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTag, recordID: "tag-a"),
+                updatedAt: t0,
+                modifiedByDeviceID: "dev-a",
+                payload: .annotationTag(
+                    SyncAnnotationTagPayload(id: "tag-a", name: "Focus", normalizedName: "focus", createdAt: t0, updatedAt: t0)
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTag, recordID: "tag-b"),
+                updatedAt: t1,
+                modifiedByDeviceID: "dev-b",
+                payload: .annotationTag(
+                    SyncAnnotationTagPayload(id: "tag-b", name: "Focus", normalizedName: "focus", createdAt: t1, updatedAt: t1)
+                )
+            ),
+        ]))
+
+        // Step 2: Offline peer still using B renames B to unused name "Research" and links `ann -> B`.
+        _ = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTag, recordID: "tag-b"),
+                updatedAt: t2,
+                modifiedByDeviceID: "dev-b",
+                payload: .annotationTag(
+                    SyncAnnotationTagPayload(id: "tag-b", name: "Research", normalizedName: "research", createdAt: t1, updatedAt: t2)
+                )
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTagLink, recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: "tag-b")),
+                updatedAt: t2,
+                modifiedByDeviceID: "dev-b",
+                payload: .annotationTagLink(SyncAnnotationTagLinkPayload(annotationID: ann.id, tagID: "tag-b"))
+            ),
+        ]))
+
+        let fetchedAttachedNote = try await db.notesEntry(id: ann.id)
+        let attachedNote = try XCTUnwrap(fetchedAttachedNote)
+        XCTAssertEqual(attachedNote.tags.map(\.id), ["tag-b"], "Re-materializing a renamed aliased tag must clear its old alias so links bind to the renamed tag")
+        XCTAssertEqual(attachedNote.tags.first?.name, "Research")
+    }
+
+    func testRemoteSourceDeletionPrunesObsoleteProgressPositionsSoSubsequentSavesSucceed() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "prune-pos-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "prune-pos-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let fixtureDir = try makeTempDir(prefix: "prune-pos-files")
+        let doc1 = try makeFile(in: fixtureDir, name: "Keep.md", contents: "# Keep\nLine 2\nLine 3\n")
+        let doc2 = try makeFile(in: fixtureDir, name: "Remove.md", contents: "# Remove\nLine 2\n")
+        let imp1 = try await libMac.importLocalSource(at: doc1)
+        let imp2 = try await libMac.importLocalSource(at: doc2, intoSpaceID: imp1.space.id)
+
+        var macProgress = ReadingProgress(lastActiveAt: Date.now)
+        macProgress.sourcePositions[imp1.source.id] = SourcePosition(
+            sourceID: imp1.source.id,
+            locator: Locator(sourceID: imp1.source.id, snapshotID: imp1.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"]),
+            updatedAt: Date.now,
+            progressFraction: 0.4
+        )
+        macProgress.sourcePositions[imp2.source.id] = SourcePosition(
+            sourceID: imp2.source.id,
+            locator: Locator(sourceID: imp2.source.id, snapshotID: imp2.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"]),
+            updatedAt: Date.now,
+            progressFraction: 0.8
+        )
+        macProgress.sourceRoles[imp2.source.id] = .reference
+        try dbMac.saveReadingProgress(macProgress, spaceID: imp1.space.id)
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy)
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy)
+        )
+        await coordMac.start()
+        await coordPhone.start()
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+
+        // Mac removes Source 2 and syncs (sending both updated progress and source deletion in one batch).
+        _ = try await libMac.removeSource(id: imp2.source.id)
+        await coordMac.syncNow()
+        await coordPhone.syncNow()
+
+        let phoneProgress = try dbPhone.fetchReadingProgress(spaceID: imp1.space.id)
+        XCTAssertNil(phoneProgress.sourcePositions[imp2.source.id], "Deleted source position must be pruned from reading_progress")
+        XCTAssertNil(phoneProgress.sourceRoles[imp2.source.id], "Deleted source role must be pruned from reading_progress")
+
+        // Subsequent position save for surviving Source 1 MUST succeed without failing membership validation!
+        var updatedPhoneProgress = phoneProgress
+        updatedPhoneProgress.sourcePositions[imp1.source.id] = SourcePosition(
+            sourceID: imp1.source.id,
+            locator: Locator(sourceID: imp1.source.id, snapshotID: imp1.snapshot.id, adapterID: "markdown", payload: ["startLine": "3"]),
+            updatedAt: Date.now.addingTimeInterval(5),
+            progressFraction: 0.9
+        )
+        updatedPhoneProgress.lastActiveAt = Date.now.addingTimeInterval(5)
+        XCTAssertNoThrow(try dbPhone.saveReadingProgress(updatedPhoneProgress, spaceID: imp1.space.id))
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    @MainActor
+    func testAppModelReloadsOrHistoricallyPinsOpenSourceWhenSyncedSnapshotChanges() async throws {
+        let server = InMemoryCloudSyncServer()
+        let rootA = try makeTempDir(prefix: "reload-snap-a")
+        let rootB = try makeTempDir(prefix: "reload-snap-b")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let modelA = AppModel(
+            libraryRootURL: rootA,
+            syncTransportFactory: { db in
+                InMemoryCloudSyncTransport(server: server, database: db, storagePolicy: policy)
+            },
+            automaticBootstrap: false
+        )
+        let modelB = AppModel(
+            libraryRootURL: rootB,
+            syncTransportFactory: { db in
+                InMemoryCloudSyncTransport(server: server, database: db, storagePolicy: policy)
+            },
+            automaticBootstrap: false
+        )
+        await modelA.bootstrap()
+        await modelB.bootstrap()
+
+        let fixtureDir = try makeTempDir(prefix: "reload-snap-files")
+        let doc = try makeFile(in: fixtureDir, name: "LiveDoc.md", contents: "# Version 1\nOriginal synced paragraph.\n")
+        let libA = try XCTUnwrap(modelA.managedLibrary)
+        let dbA = try XCTUnwrap(modelA.database)
+        let impV1 = try await libA.importLocalSource(at: doc)
+        try modelA.reloadLibraryState()
+
+        await modelA.syncCoordinator?.setEnabled(true)
+        await modelB.syncCoordinator?.setEnabled(true)
+
+        // Open the synced Space and Source on Model B and wait for v1 presentation to become ready.
+        modelB.openSpace(impV1.space.id)
+        for _ in 0..<40 {
+            if modelB.presentationDocument?.locator.snapshotID == impV1.snapshot.id { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(modelB.presentationDocument?.locator.snapshotID, impV1.snapshot.id)
+        XCTAssertEqual(modelB.selectedSnapshot?.id, impV1.snapshot.id)
+
+        // Phase 1: Simulate metadata-only sync where Source advances to `snap-v2` before its blob arrives.
+        let dbB = try XCTUnwrap(modelB.database)
+        let phase1Time = impV1.source.updatedAt.addingTimeInterval(0.01)
+        let missingBlobSnapshot = SourceSnapshot(
+            id: "snap-v2-pending-blob",
+            sourceID: impV1.source.id,
+            revision: "pending-v2-digest-0001",
+            revisionKind: .contentDigest,
+            digest: "pending-v2-digest-0001",
+            observedAt: phase1Time,
+            origin: impV1.source.originURL,
+            managedRelativePath: "Sources/pe/pending-v2-digest-0001/LiveDoc.md",
+            byteCount: 64
+        )
+        var advancedSource = impV1.source
+        advancedSource.latestSnapshotID = missingBlobSnapshot.id
+        advancedSource.updatedAt = phase1Time
+        let mergeB = SyncMergeEngine(database: dbB, storagePolicy: policy)
+        let pendingApply = try mergeB.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: SyncRecordKey(type: .snapshot, recordID: missingBlobSnapshot.id),
+                updatedAt: missingBlobSnapshot.observedAt,
+                modifiedByDeviceID: "device-remote",
+                payload: .snapshot(missingBlobSnapshot)
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .source, recordID: advancedSource.id),
+                updatedAt: advancedSource.updatedAt,
+                modifiedByDeviceID: "device-remote",
+                payload: .source(advancedSource)
+            ),
+        ]))
+        let previousSnapID = modelB.presentationDocument?.locator.snapshotID
+        try modelB.reloadLibraryState(preservingSelection: true)
+        modelB.reconcileOpenSourceAfterSync(
+            previousOpenSnapshotID: previousSnapID,
+            newlyMaterializedSnapshotIDs: pendingApply.newlyMaterializedSnapshotIDs
+        )
+
+        // Because v2's blob is NOT on disk yet, Model B pins `selectedSnapshot` to v1 so
+        // presentation, selectedSnapshot, and bookmark creation stay revision-consistent!
+        XCTAssertEqual(modelB.annotationPreviewSnapshotID, impV1.snapshot.id)
+        XCTAssertEqual(modelB.selectedSnapshot?.id, impV1.snapshot.id)
+        XCTAssertEqual(modelB.presentationDocument?.locator.snapshotID, impV1.snapshot.id)
+
+        // Phase 2: Now Device A updates the real file on disk, refreshes Source -> real v2 + blob, and syncs!
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try "# Version 2\nUpdated synced paragraph on Device A.\n".write(to: doc, atomically: true, encoding: .utf8)
+        let candidateV2 = try await libA.stageLocalRefresh(sourceID: impV1.source.id)
+        _ = try dbA.commitSnapshotRefreshAndInvalidateRuns(candidateV2.snapshot)
+        await modelA.syncCoordinator?.syncNow()
+        await modelB.syncCoordinator?.syncNow()
+
+        // Wait for Model B's automatic sync reload to unpin and render the new v2 snapshot!
+        for _ in 0..<50 {
+            if modelB.presentationDocument?.locator.snapshotID == candidateV2.snapshot.id
+                && modelB.annotationPreviewSnapshotID == nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNil(modelB.annotationPreviewSnapshotID)
+        XCTAssertEqual(modelB.selectedSnapshot?.id, candidateV2.snapshot.id)
+        XCTAssertEqual(modelB.presentationDocument?.locator.snapshotID, candidateV2.snapshot.id)
+
+        await modelA.syncCoordinator?.stop()
+        await modelB.syncCoordinator?.stop()
+    }
 }
 
 private actor BlockingFetchTestTransport: CloudSyncTransport {
