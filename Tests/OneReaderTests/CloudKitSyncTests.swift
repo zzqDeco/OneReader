@@ -888,4 +888,402 @@ final class CloudKitSyncTests: XCTestCase {
         await coordMac.stop()
         await coordPhone.stop()
     }
+
+    // MARK: - 9. PR #38 Review Regression Tests (All 8 P1/P2 Fixes)
+
+    func testInFlightMutationPreservedWhenUploadAckArrivesForOlderVersion() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "inflight-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "inflight-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        await coordMac.start()
+        await coordPhone.start()
+
+        let fixtureDir = try makeTempDir(prefix: "inflight-files")
+        let doc = try makeFile(in: fixtureDir, name: "InFlight.md", contents: "# In-Flight\nBody.")
+        let imp = try await libMac.importLocalSource(at: doc)
+        let loc = Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"])
+        let t0 = Date.now
+        var ann = Annotation(
+            id: "ann-inflight",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .note,
+            locator: loc,
+            anchorState: .current,
+            selectedText: nil,
+            note: "v1-uploading",
+            color: nil,
+            createdAt: t0,
+            updatedAt: t0
+        )
+        try dbMac.saveAnnotation(ann)
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+
+        // Mutate to v2, and inject a v3 local edit WHILE v2 is mid-upload on the server!
+        let v2Date = t0.addingTimeInterval(5)
+        let v3Date = t0.addingTimeInterval(10)
+        ann.note = "v2-stale"
+        ann.updatedAt = v2Date
+        try dbMac.saveAnnotation(ann)
+
+        let injectedOnce = LockBox(false)
+        let v3Ann = Annotation(
+            id: ann.id,
+            spaceID: ann.spaceID,
+            sourceID: ann.sourceID,
+            snapshotID: ann.snapshotID,
+            kind: ann.kind,
+            locator: ann.locator,
+            anchorState: ann.anchorState,
+            selectedText: ann.selectedText,
+            note: "v3-edited-while-uploading",
+            color: ann.color,
+            createdAt: ann.createdAt,
+            updatedAt: v3Date
+        )
+        await server.setOnBeforeUpsert { key in
+            guard key == SyncRecordKey(type: .annotation, recordID: "ann-inflight") else { return }
+            let shouldInject = injectedOnce.withLock { already -> Bool in
+                if already { return false }
+                already = true
+                return true
+            }
+            if shouldInject {
+                try? dbMac.saveAnnotation(v3Ann)
+            }
+        }
+
+        // First sync uploads v2; because v3 mutated the outbox while v2 was in flight,
+        // the mismatching mutationToken keeps v3 in the outbox and the next pass/sync pushes v3!
+        await coordMac.syncNow()
+        await coordPhone.syncNow()
+        let phoneNote = try dbPhone.fetchAnnotations(spaceID: imp.space.id).first?.note
+        XCTAssertEqual(phoneNote, "v3-edited-while-uploading")
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    func testFirstSyncAdoptsOlderRemoteReadingProgressAndPropagatesPrimaryRoleReset() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "prog-adopt-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "prog-adopt-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        await coordMac.start()
+        await coordPhone.start()
+
+        let fixtureDir = try makeTempDir(prefix: "prog-adopt-files")
+        let doc = try makeFile(in: fixtureDir, name: "Goal.md", contents: "# Goal\nParagraph.")
+        let imp = try await libMac.importLocalSource(at: doc)
+        let loc = Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"])
+
+        // Mac saves historical progress (1 hour in the past!) with non-default goal, graph/unit/plan, and .reference role.
+        let oneHourAgo = Date.now.addingTimeInterval(-3_600)
+        let initialProgress = ReadingProgress(
+            graphVersion: "graph-v4",
+            activeGoal: .review,
+            currentUnitID: "unit-9",
+            currentPlanStepID: "step-4",
+            units: ["unit-9": UnitProgress(unitID: "unit-9", state: .reading, fraction: 0.5, updatedAt: oneHourAgo)],
+            sourcePositions: [imp.source.id: SourcePosition(sourceID: imp.source.id, locator: loc, updatedAt: oneHourAgo, progressFraction: 0.5)],
+            sourceRoles: [imp.source.id: .reference],
+            lastActiveAt: oneHourAgo
+        )
+        try dbMac.saveReadingProgress(initialProgress, spaceID: imp.space.id)
+
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+
+        // Device B had NO local reading_progress row: it MUST adopt remote progress directly
+        // without treating synthetic `.empty` (Date.now) as a newer edit, and MUST NOT re-enqueue a reset!
+        let phoneInitial = try dbPhone.fetchReadingProgress(spaceID: imp.space.id)
+        XCTAssertEqual(phoneInitial.activeGoal, .review)
+        XCTAssertEqual(phoneInitial.graphVersion, "graph-v4")
+        XCTAssertEqual(phoneInitial.currentUnitID, "unit-9")
+        XCTAssertEqual(phoneInitial.currentPlanStepID, "step-4")
+        XCTAssertEqual(phoneInitial.role(for: imp.source.id), .reference)
+        XCTAssertEqual(try dbPhone.pendingSyncChangeCount(), 0)
+
+        // Now Mac explicitly resets source role back to `.primary` (by removing key from `sourceRoles`).
+        var resetProgress = initialProgress
+        resetProgress.sourceRoles[imp.source.id] = nil
+        resetProgress.lastActiveAt = Date.now.addingTimeInterval(10)
+        try dbMac.saveReadingProgress(resetProgress, spaceID: imp.space.id)
+
+        await coordMac.syncNow()
+        await coordPhone.syncNow()
+
+        let phoneAfterReset = try dbPhone.fetchReadingProgress(spaceID: imp.space.id)
+        XCTAssertEqual(phoneAfterReset.role(for: imp.source.id), .primary)
+        XCTAssertNil(phoneAfterReset.sourceRoles[imp.source.id])
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    func testTransientBlobInstallFailureRetriesAndRecoversOnSubsequentSync() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "retry-blob-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "retry-blob-phone")
+        let fullPolicy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        // Phone initially reports 0 free bytes so blob install fails transiently.
+        let freeSpace = LockBox<Int64>(0)
+        let phonePolicy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 10_000,
+            capacityProvider: { _ in freeSpace.withLock { $0 } }
+        )
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: fullPolicy),
+            storagePolicy: fullPolicy
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: phonePolicy),
+            storagePolicy: phonePolicy
+        )
+        await coordMac.start()
+        await coordPhone.start()
+
+        let fixtureDir = try makeTempDir(prefix: "retry-blob-files")
+        let doc = try makeFile(in: fixtureDir, name: "Recoverable.md", contents: "# Recoverable\nDisk full recovery.")
+        let imp = try await libMac.importLocalSource(at: doc)
+        await coordMac.setEnabled(true)
+
+        // First sync on Phone fails blob installation due to insufficient free space,
+        // even though zone sequence advances past the immutable blob record.
+        await coordPhone.setEnabled(true)
+        let failedBlob = try XCTUnwrap(try dbPhone.syncBlobState(digest: imp.snapshot.digest))
+        XCTAssertEqual(failedBlob.state, .failed)
+        XCTAssertTrue(failedBlob.isRetryable)
+        XCTAssertEqual(try dbPhone.fetchSources().first?.managedState, .processing)
+
+        // User frees disk space and runs a normal sync (NO resetSyncState needed!).
+        freeSpace.withLock { $0 = 10 * 1024 * 1024 * 1024 }
+        await coordPhone.syncNow()
+
+        let recoveredBlob = try XCTUnwrap(try dbPhone.syncBlobState(digest: imp.snapshot.digest))
+        XCTAssertEqual(recoveredBlob.state, .available)
+        XCTAssertEqual(try dbPhone.fetchSources().first?.managedState, .ready)
+        let phoneSnap = try XCTUnwrap(try dbPhone.fetchSnapshots(sourceID: imp.source.id).first)
+        let relPath = try XCTUnwrap(phoneSnap.managedRelativePath)
+        let installedText = try String(contentsOf: try dbPhone.layout.url(forRelativePath: relPath), encoding: .utf8)
+        XCTAssertEqual(installedText, "# Recoverable\nDisk full recovery.")
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+
+    func testPartialSpaceMembershipDefersProgressAndTagAliasesPersistAcrossBatches() async throws {
+        let (dbPhone, _) = try makeTestLibrary(name: "defer-alias-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let mergeEngine = SyncMergeEngine(database: dbPhone, storagePolicy: policy)
+        let now = Date.now
+        let digest1 = String(repeating: "1", count: 64)
+        let digest2 = String(repeating: "2", count: 64)
+
+        let space = ReadingSpace(id: "sp-multi", title: "双材料空间", createdAt: now, updatedAt: now)
+        let src1 = Source(id: "src-1", displayName: "One.md", originKind: .localFile, originURL: nil, managedState: .ready, latestSnapshotID: "snap-1", createdAt: now, updatedAt: now)
+        let src2 = Source(id: "src-2", displayName: "Two.md", originKind: .localFile, originURL: nil, managedState: .ready, latestSnapshotID: "snap-2", createdAt: now, updatedAt: now)
+        let snap1 = SourceSnapshot(id: "snap-1", sourceID: "src-1", revision: digest1, revisionKind: .contentDigest, digest: digest1, observedAt: now, origin: nil, managedRelativePath: nil, byteCount: 10)
+        let snap2 = SourceSnapshot(id: "snap-2", sourceID: "src-2", revision: digest2, revisionKind: .contentDigest, digest: digest2, observedAt: now, origin: nil, managedRelativePath: nil, byteCount: 10)
+        let loc1 = Locator(sourceID: "src-1", snapshotID: "snap-1", adapterID: "markdown", payload: ["startLine": "10"])
+        let loc2 = Locator(sourceID: "src-2", snapshotID: "snap-2", adapterID: "markdown", payload: ["startLine": "20"])
+
+        // Create local canonical tag "核心" with earlier timestamp.
+        let canonicalLocalTagID = try await dbPhone.createNotesTag(name: "核心")
+
+        // Batch 1: Space + Source 1 + Snapshot 1 + Membership 1 + Progress referencing BOTH Source 1 & Source 2
+        // PLUS a colliding remote tag "核心" (later timestamp, losing ID "remote-losing-tag") + Annotation 1.
+        let progress = ReadingProgress(
+            sourcePositions: [
+                "src-1": SourcePosition(sourceID: "src-1", locator: loc1, updatedAt: now, progressFraction: 0.3),
+                "src-2": SourcePosition(sourceID: "src-2", locator: loc2, updatedAt: now, progressFraction: 0.7),
+            ],
+            lastActiveAt: now
+        )
+        let ann1 = Annotation(
+            id: "ann-alias-1",
+            spaceID: space.id,
+            sourceID: src1.id,
+            snapshotID: snap1.id,
+            kind: .note,
+            locator: loc1,
+            anchorState: .current,
+            selectedText: nil,
+            note: "跨批次标签别名测试",
+            color: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+        let batch1 = SyncRemoteBatch(upserts: [
+            SyncEnvelope(key: .init(type: .readingSpace, recordID: space.id), updatedAt: now, modifiedByDeviceID: "mac", payload: .readingSpace(space)),
+            SyncEnvelope(key: .init(type: .source, recordID: src1.id), updatedAt: now, modifiedByDeviceID: "mac", payload: .source(src1)),
+            SyncEnvelope(key: .init(type: .snapshot, recordID: snap1.id), updatedAt: now, modifiedByDeviceID: "mac", payload: .snapshot(snap1)),
+            SyncEnvelope(key: .init(type: .spaceSource, recordID: SyncRecordKey.spaceSourceID(spaceID: space.id, sourceID: src1.id)), updatedAt: now, modifiedByDeviceID: "mac", payload: .spaceSource(.init(spaceID: space.id, sourceID: src1.id, position: 0, addedAt: now))),
+            SyncEnvelope(key: .init(type: .readingProgress, recordID: space.id), updatedAt: now, modifiedByDeviceID: "mac", payload: .readingProgress(.init(spaceID: space.id, progress: progress))),
+            SyncEnvelope(key: .init(type: .annotationTag, recordID: "remote-losing-tag"), updatedAt: now.addingTimeInterval(60), modifiedByDeviceID: "mac", payload: .annotationTag(.init(id: "remote-losing-tag", name: "核心", normalizedName: "核心", createdAt: now.addingTimeInterval(60)))),
+            SyncEnvelope(key: .init(type: .annotation, recordID: ann1.id), updatedAt: now, modifiedByDeviceID: "mac", payload: .annotation(ann1)),
+        ])
+        let res1 = try mergeEngine.apply(batch: batch1)
+        // Progress MUST be deferred (not truncated!) because src-2 has not arrived yet.
+        XCTAssertGreaterThanOrEqual(res1.deferredCount, 1)
+        XCTAssertTrue(try dbPhone.fetchReadingProgress(spaceID: space.id).sourcePositions.isEmpty)
+
+        // Batch 2 (completely separate fetch batch!): Source 2 + Snapshot 2 + Membership 2
+        // AND tag link referencing the losing tag ID "remote-losing-tag"!
+        let batch2 = SyncRemoteBatch(upserts: [
+            SyncEnvelope(key: .init(type: .source, recordID: src2.id), updatedAt: now, modifiedByDeviceID: "mac", payload: .source(src2)),
+            SyncEnvelope(key: .init(type: .snapshot, recordID: snap2.id), updatedAt: now, modifiedByDeviceID: "mac", payload: .snapshot(snap2)),
+            SyncEnvelope(key: .init(type: .spaceSource, recordID: SyncRecordKey.spaceSourceID(spaceID: space.id, sourceID: src2.id)), updatedAt: now, modifiedByDeviceID: "mac", payload: .spaceSource(.init(spaceID: space.id, sourceID: src2.id, position: 1, addedAt: now))),
+            SyncEnvelope(key: .init(type: .annotationTagLink, recordID: SyncRecordKey.tagLinkID(annotationID: ann1.id, tagID: "remote-losing-tag")), updatedAt: now, modifiedByDeviceID: "mac", payload: .annotationTagLink(.init(annotationID: ann1.id, tagID: "remote-losing-tag"))),
+        ])
+        _ = try mergeEngine.apply(batch: batch2)
+
+        // Deferred progress replayed with BOTH Source 1 AND Source 2 intact!
+        let finalProgress = try dbPhone.fetchReadingProgress(spaceID: space.id)
+        XCTAssertEqual(finalProgress.sourcePositions["src-1"]?.progressFraction, 0.3)
+        XCTAssertEqual(finalProgress.sourcePositions["src-2"]?.progressFraction, 0.7)
+
+        // Cross-batch tag link resolved through persisted `sync_tag_aliases` to canonicalLocalTagID!
+        let fetchedEntry = try await dbPhone.notesEntry(id: ann1.id)
+        let noteEntry = try XCTUnwrap(fetchedEntry)
+        XCTAssertEqual(noteEntry.tags.map(\.id), [canonicalLocalTagID])
+        XCTAssertEqual(try dbPhone.deferredSyncRecordCount(), 0)
+    }
+
+    func testResetSyncMetadataPreservesPendingTombstonesAndDrainsOver500Records() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbMac, libMac) = try makeTestLibrary(name: "reset-tranche-mac")
+        let (dbPhone, _) = try makeTestLibrary(name: "reset-tranche-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let coordMac = SyncCoordinator(
+            database: dbMac,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbMac, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        let coordPhone = SyncCoordinator(
+            database: dbPhone,
+            transport: InMemoryCloudSyncTransport(server: server, database: dbPhone, storagePolicy: policy),
+            storagePolicy: policy
+        )
+        await coordMac.start()
+        await coordPhone.start()
+
+        let fixtureDir = try makeTempDir(prefix: "reset-tranche-files")
+        let doc = try makeFile(in: fixtureDir, name: "Bulk.md", contents: "# Bulk\nLine 1.")
+        let imp = try await libMac.importLocalSource(at: doc)
+        let loc = Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"])
+        let doomed = Annotation(
+            id: "ann-deleted-before-reset",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .bookmark,
+            locator: loc,
+            anchorState: .current,
+            selectedText: nil,
+            note: "待删",
+            color: nil,
+            createdAt: .now,
+            updatedAt: .now
+        )
+        try dbMac.saveAnnotation(doomed)
+        await coordMac.setEnabled(true)
+        await coordPhone.setEnabled(true)
+        XCTAssertEqual(try dbPhone.fetchAnnotations(spaceID: imp.space.id).map(\.id), ["ann-deleted-before-reset"])
+
+        // Delete `doomed` locally on Mac, then immediately reset sync state BEFORE pushing!
+        try dbMac.deleteAnnotation(id: doomed.id, spaceID: imp.space.id)
+        // Also seed 520 history entries (> 500 tranche limit) to prove full multi-tranche outbox drain.
+        for idx in 0..<520 {
+            try dbMac.recordReadingHistory(
+                ReadingHistoryEntry(
+                    id: "hist-bulk-\(idx)",
+                    spaceID: imp.space.id,
+                    sourceID: imp.source.id,
+                    snapshotID: imp.snapshot.id,
+                    locator: loc,
+                    openedAt: Date.now.addingTimeInterval(Double(idx)),
+                    durationSeconds: 1
+                )
+            )
+        }
+
+        await coordMac.resetSyncState()
+        XCTAssertEqual(try dbMac.pendingSyncChangeCount(), 0, "All >500 pending records and retained tombstones must drain cleanly")
+
+        await coordPhone.syncNow()
+        XCTAssertTrue(
+            try dbPhone.fetchAnnotations(spaceID: imp.space.id).isEmpty,
+            "Tombstone retained across resetSyncState must still propagate deletion to iPhone"
+        )
+
+        await coordMac.stop()
+        await coordPhone.stop()
+    }
+}
+
+private final class LockBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func withLock<T>(_ body: (inout Value) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
 }

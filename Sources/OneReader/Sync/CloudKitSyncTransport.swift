@@ -21,6 +21,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     private var onRemoteBatch: (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)?
     private var onStatusEvent: (@Sendable (SyncPhase, Date?, String?) async -> Void)?
     private var stagedUploadFiles: [CKRecord.ID: URL] = [:]
+    private var inFlightMutationTokens: [CKRecord.ID: String] = [:]
 
     init(
         configuration: SyncConfiguration = .fromMainBundle(),
@@ -108,6 +109,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         let filesToClean: [URL] = stateQueue.sync {
             let files = Array(stagedUploadFiles.values)
             stagedUploadFiles.removeAll()
+            inFlightMutationTokens.removeAll()
             syncEngine = nil
             container = nil
             onRemoteBatch = nil
@@ -131,7 +133,18 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         }
         await enqueueDatabaseOutboxIntoEngine(engine)
         try await engine.fetchChanges()
-        try await engine.sendChanges()
+        await retryMissingBlobDownloadsIfNeeded()
+        // Loop sendChanges while database outbox tranches remain so initial backfills
+        // exceeding 500 records complete without requiring additional manual triggers.
+        var sendPass = 0
+        while sendPass < 20 {
+            sendPass += 1
+            await enqueueDatabaseOutboxIntoEngine(engine)
+            if engine.state.pendingRecordZoneChanges.isEmpty { break }
+            try await engine.sendChanges()
+            let remaining = (try? database.pendingSyncChangeCount()) ?? 0
+            if remaining == 0 { break }
+        }
     }
 
     func resetState() async throws {
@@ -210,7 +223,11 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             }
             if !upserts.isEmpty || !deletes.isEmpty {
                 do {
-                    _ = try await batchHandler?(SyncRemoteBatch(upserts: upserts, deletes: deletes))
+                    let applyResult = try await batchHandler?(SyncRemoteBatch(upserts: upserts, deletes: deletes))
+                    if let firstError = applyResult?.errors.first {
+                        try? database.saveLastSyncError(firstError)
+                        await statusHandler?(.error(message: firstError, retryable: true), nil, firstError)
+                    }
                     await enqueueDatabaseOutboxIntoEngine(syncEngine)
                 } catch {
                     try? database.saveLastSyncError(error.localizedDescription)
@@ -219,9 +236,10 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             }
 
         case .sentRecordZoneChanges(let sentChanges):
-            var clearedKeys: [SyncRecordKey] = []
+            var needsOutboxRefill = false
             for savedRecord in sentChanges.savedRecords {
                 cleanupStagedUpload(for: savedRecord.recordID)
+                let submittedToken = popInFlightMutationToken(for: savedRecord.recordID)
                 if let envelope = try? CloudKitRecordCodec.decode(record: savedRecord),
                    let hash = try? envelope.contentHash() {
                     try? database.saveSyncRecordVersion(
@@ -245,17 +263,38 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                             )
                         )
                     }
-                    clearedKeys.append(envelope.key)
+                    if let submittedToken {
+                        let cleared = (try? database.clearPendingSyncChange(
+                            envelope.key,
+                            expectedToken: submittedToken
+                        )) ?? false
+                        if !cleared {
+                            // A newer local edit or deletion arrived while this upload was in flight.
+                            needsOutboxRefill = true
+                        }
+                    } else {
+                        needsOutboxRefill = true
+                    }
                 }
             }
 
             for deletedID in sentChanges.deletedRecordIDs {
                 cleanupStagedUpload(for: deletedID)
+                let submittedToken = popInFlightMutationToken(for: deletedID)
                 if let key = try? CloudKitRecordCodec.key(from: deletedID) {
-                    clearedKeys.append(key)
+                    if let submittedToken {
+                        let cleared = (try? database.clearPendingSyncChange(
+                            key,
+                            expectedToken: submittedToken
+                        )) ?? false
+                        if !cleared {
+                            needsOutboxRefill = true
+                        }
+                    } else {
+                        needsOutboxRefill = true
+                    }
                 }
             }
-            try? database.clearPendingSyncChanges(clearedKeys)
 
             var needsZoneRecreate = false
             var serverConflictEnvelopes: [SyncEnvelope] = []
@@ -264,6 +303,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             for failedSave in sentChanges.failedRecordSaves {
                 let recordID = failedSave.record.recordID
                 cleanupStagedUpload(for: recordID)
+                _ = popInFlightMutationToken(for: recordID)
                 let error = failedSave.error
                 switch error.code {
                 case .serverRecordChanged:
@@ -291,13 +331,24 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                 }
             }
 
+            for failedDelete in sentChanges.failedRecordDeletes {
+                cleanupStagedUpload(for: failedDelete.key)
+                _ = popInFlightMutationToken(for: failedDelete.key)
+                if let key = try? CloudKitRecordCodec.key(from: failedDelete.key) {
+                    try? database.markPendingSyncChangeFailed(key, error: failedDelete.value.localizedDescription)
+                }
+            }
+
             if !serverConflictEnvelopes.isEmpty {
                 _ = try? await batchHandler?(SyncRemoteBatch(upserts: serverConflictEnvelopes))
-                await enqueueDatabaseOutboxIntoEngine(syncEngine)
+                needsOutboxRefill = true
             }
             if needsZoneRecreate {
                 let zone = CKRecordZone(zoneName: configuration.zoneName)
                 syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
+                needsOutboxRefill = true
+            }
+            if needsOutboxRefill || ((try? database.pendingSyncChangeCount()) ?? 0) > 0 {
                 await enqueueDatabaseOutboxIntoEngine(syncEngine)
             }
             if let latestError {
@@ -306,13 +357,18 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             }
 
         case .willFetchChanges:
+            try? database.saveLastSyncError(nil)
             await statusHandler?(.syncing(detail: "正在从 iCloud 拉取变更…"), nil, nil)
 
         case .didFetchChanges:
             let now = Date.now
             try? database.saveLastSyncDate(now)
-            try? database.saveLastSyncError(nil)
-            await statusHandler?(.idle, now, nil)
+            let lastErr = try? database.loadLastSyncError()
+            if let lastErr {
+                await statusHandler?(.error(message: lastErr, retryable: true), now, lastErr)
+            } else {
+                await statusHandler?(.idle, now, nil)
+            }
 
         case .willSendChanges:
             await statusHandler?(.syncing(detail: "正在向 iCloud 上传变更…"), nil, nil)
@@ -355,11 +411,21 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             selected = Array(allPending.prefix(SyncConfiguration.blobBatchLimit))
         }
 
+        // Record mutation tokens for pending deletes before handing the batch to CKSyncEngine.
+        for change in selected {
+            if case .deleteRecord(let recordID) = change,
+               let key = try? CloudKitRecordCodec.key(from: recordID),
+               let pending = try? database.pendingSyncChange(for: key) {
+                recordInFlightMutationToken(pending.mutationToken, for: recordID)
+            }
+        }
+
         let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: selected) { recordID in
             guard let key = try? CloudKitRecordCodec.key(from: recordID) else {
                 return nil
             }
+            let pending = try? self.database.pendingSyncChange(for: key)
             do {
                 let archiver = self.blobArchiver
                 guard let envelope = try self.database.buildOutgoingSyncEnvelope(
@@ -368,10 +434,15 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                         try archiver.pack(snapshot: snapshot)
                     }
                 ) else {
-                    try? self.database.clearPendingSyncChanges([key])
+                    if let token = pending?.mutationToken {
+                        _ = try? self.database.clearPendingSyncChange(key, expectedToken: token)
+                    }
                     return nil
                 }
                 let record = try CloudKitRecordCodec.encode(envelope: envelope, zoneID: zoneID)
+                if let token = pending?.mutationToken {
+                    self.recordInFlightMutationToken(token, for: record.recordID)
+                }
                 if case .snapshotBlob(let blob)? = envelope.payload, let stagedURL = blob.assetFileURL {
                     self.recordStagedUpload(stagedURL, for: record.recordID)
                 }
@@ -386,22 +457,74 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
     // MARK: - Helpers
 
+    private func retryMissingBlobDownloadsIfNeeded() async {
+        guard let ckContainer = stateQueue.sync(execute: { container }),
+              let batchHandler = stateQueue.sync(execute: { onRemoteBatch }) else {
+            return
+        }
+        guard let digests = try? database.retryableMissingBlobDigests(), !digests.isEmpty else {
+            return
+        }
+        let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
+        let recordIDs = digests.map {
+            CloudKitRecordCodec.recordID(
+                for: SyncRecordKey(type: .snapshotBlob, recordID: $0),
+                zoneID: zoneID
+            )
+        }
+        do {
+            let results = try await ckContainer.privateCloudDatabase.records(for: recordIDs)
+            var recovered: [SyncEnvelope] = []
+            for (_, outcome) in results {
+                if case .success(let record) = outcome,
+                   let envelope = try? CloudKitRecordCodec.decode(record: record) {
+                    recovered.append(envelope)
+                }
+            }
+            if !recovered.isEmpty {
+                let applyResult = try await batchHandler(SyncRemoteBatch(upserts: recovered))
+                if let firstError = applyResult.errors.first {
+                    try? database.saveLastSyncError(firstError)
+                }
+            }
+        } catch {
+            Self.logger.error("Retry fetch for missing snapshot blobs failed: \(error.localizedDescription)")
+        }
+    }
+
     private func enqueueDatabaseOutboxIntoEngine(_ engine: CKSyncEngine) async {
         guard let pending = try? database.pendingSyncChanges(limit: 500), !pending.isEmpty else {
             return
         }
         let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
+        let alreadyQueued = Set(engine.state.pendingRecordZoneChanges)
         let ordered = pending.sorted { $0.key.type.applyOrder < $1.key.type.applyOrder }
-        let changes: [CKSyncEngine.PendingRecordZoneChange] = ordered.map { item in
+        let changes: [CKSyncEngine.PendingRecordZoneChange] = ordered.compactMap { item in
             let recordID = CloudKitRecordCodec.recordID(for: item.key, zoneID: zoneID)
+            let candidate: CKSyncEngine.PendingRecordZoneChange
             switch item.changeKind {
             case .upsert:
-                return .saveRecord(recordID)
+                candidate = .saveRecord(recordID)
             case .delete:
-                return .deleteRecord(recordID)
+                candidate = .deleteRecord(recordID)
             }
+            return alreadyQueued.contains(candidate) ? nil : candidate
         }
-        engine.state.add(pendingRecordZoneChanges: changes)
+        if !changes.isEmpty {
+            engine.state.add(pendingRecordZoneChanges: changes)
+        }
+    }
+
+    private func recordInFlightMutationToken(_ token: String, for recordID: CKRecord.ID) {
+        stateQueue.sync {
+            inFlightMutationTokens[recordID] = token
+        }
+    }
+
+    private func popInFlightMutationToken(for recordID: CKRecord.ID) -> String? {
+        stateQueue.sync {
+            inFlightMutationTokens.removeValue(forKey: recordID)
+        }
     }
 
     private func isBlobChange(_ change: CKSyncEngine.PendingRecordZoneChange) -> Bool {

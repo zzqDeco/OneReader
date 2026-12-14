@@ -31,6 +31,7 @@ extension LibraryDatabase {
                     record_id TEXT NOT NULL,
                     change_kind TEXT NOT NULL CHECK (change_kind IN ('upsert', 'delete')),
                     enqueued_at DATETIME NOT NULL,
+                    mutation_token TEXT NOT NULL DEFAULT '',
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT,
                     PRIMARY KEY (record_type, record_id)
@@ -54,7 +55,8 @@ extension LibraryDatabase {
                     ),
                     byte_count INTEGER NOT NULL DEFAULT 0,
                     updated_at DATETIME NOT NULL,
-                    last_error TEXT
+                    last_error TEXT,
+                    is_retryable INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX sync_blob_states_state ON sync_blob_states(state, updated_at);
 
@@ -65,6 +67,13 @@ extension LibraryDatabase {
                     received_at DATETIME NOT NULL,
                     PRIMARY KEY (record_type, record_id)
                 );
+
+                CREATE TABLE sync_tag_aliases (
+                    alias_tag_id TEXT PRIMARY KEY NOT NULL,
+                    canonical_tag_id TEXT NOT NULL REFERENCES annotation_tags(id) ON DELETE CASCADE,
+                    updated_at DATETIME NOT NULL
+                );
+                CREATE INDEX sync_tag_aliases_canonical ON sync_tag_aliases(canonical_tag_id);
 
                 UPDATE library_metadata SET value = '15' WHERE key = 'database_schema';
                 """)
@@ -329,23 +338,39 @@ extension LibraryDatabase {
         kind: SyncChangeKind,
         at date: Date = .now
     ) throws {
+        let token = UUID().uuidString.lowercased()
         try db.execute(
             sql: """
-                INSERT INTO sync_pending_changes (record_type, record_id, change_kind, enqueued_at, retry_count, last_error)
-                VALUES (?, ?, ?, ?, 0, NULL)
+                INSERT INTO sync_pending_changes
+                    (record_type, record_id, change_kind, enqueued_at, mutation_token, retry_count, last_error)
+                VALUES (?, ?, ?, ?, ?, 0, NULL)
                 ON CONFLICT(record_type, record_id) DO UPDATE SET
                     change_kind = excluded.change_kind,
                     enqueued_at = excluded.enqueued_at,
+                    mutation_token = excluded.mutation_token,
                     retry_count = 0,
                     last_error = NULL
                 """,
-            arguments: [key.type.rawValue, key.recordID, kind.rawValue, date]
+            arguments: [key.type.rawValue, key.recordID, kind.rawValue, date, token]
         )
     }
 
     func enqueuePendingSyncChange(_ key: SyncRecordKey, kind: SyncChangeKind) throws {
         try pool.write { db in
             try Self.enqueuePendingSyncChange(in: db, key: key, kind: kind)
+        }
+    }
+
+    func pendingSyncChange(for key: SyncRecordKey) throws -> SyncPendingChange? {
+        try pool.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
+                arguments: [key.type.rawValue, key.recordID]
+            ) else {
+                return nil
+            }
+            return Self.decodePendingSyncChange(row)
         }
     }
 
@@ -366,6 +391,22 @@ extension LibraryDatabase {
     func pendingSyncChangeCount() throws -> Int {
         try pool.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sync_pending_changes") ?? 0
+        }
+    }
+
+    /// Clears a pending outbox row only when its `mutation_token` still matches the submitted
+    /// generation, preserving any newer local edit or deletion made while the upload was in flight.
+    @discardableResult
+    func clearPendingSyncChange(_ key: SyncRecordKey, expectedToken: String) throws -> Bool {
+        try pool.write { db in
+            try db.execute(
+                sql: """
+                    DELETE FROM sync_pending_changes
+                    WHERE record_type = ? AND record_id = ? AND mutation_token = ?
+                    """,
+                arguments: [key.type.rawValue, key.recordID, expectedToken]
+            )
+            return db.changesCount > 0
         }
     }
 
@@ -496,14 +537,16 @@ extension LibraryDatabase {
     static func upsertSyncBlobState(_ record: SyncBlobStateRecord, in db: Database) throws {
         try db.execute(
             sql: """
-                INSERT INTO sync_blob_states (digest, snapshot_id, state, byte_count, updated_at, last_error)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sync_blob_states
+                    (digest, snapshot_id, state, byte_count, updated_at, last_error, is_retryable)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(digest) DO UPDATE SET
                     snapshot_id = COALESCE(excluded.snapshot_id, sync_blob_states.snapshot_id),
                     state = excluded.state,
                     byte_count = excluded.byte_count,
                     updated_at = excluded.updated_at,
-                    last_error = excluded.last_error
+                    last_error = excluded.last_error,
+                    is_retryable = excluded.is_retryable
                 """,
             arguments: [
                 record.digest,
@@ -512,8 +555,66 @@ extension LibraryDatabase {
                 record.byteCount,
                 record.updatedAt,
                 record.lastError,
+                record.isRetryable,
             ]
         )
+    }
+
+    func retryableMissingBlobDigests(limit: Int = 64) throws -> [String] {
+        try pool.read { db in
+            try String.fetchAll(
+                db,
+                sql: """
+                    SELECT digest FROM sync_blob_states
+                    WHERE state IN ('missingLocal', 'failed') AND is_retryable = 1
+                    ORDER BY updated_at ASC, digest ASC
+                    LIMIT ?
+                    """,
+                arguments: [max(1, limit)]
+            )
+        }
+    }
+
+    static func saveSyncTagAlias(
+        aliasTagID: String,
+        canonicalTagID: String,
+        in db: Database,
+        at date: Date = .now
+    ) throws {
+        guard aliasTagID != canonicalTagID else { return }
+        // Collapse transitive aliases that previously pointed to `aliasTagID`.
+        try db.execute(
+            sql: """
+                UPDATE sync_tag_aliases
+                SET canonical_tag_id = ?, updated_at = ?
+                WHERE canonical_tag_id = ?
+                """,
+            arguments: [canonicalTagID, date, aliasTagID]
+        )
+        try db.execute(
+            sql: """
+                INSERT INTO sync_tag_aliases (alias_tag_id, canonical_tag_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(alias_tag_id) DO UPDATE SET
+                    canonical_tag_id = excluded.canonical_tag_id,
+                    updated_at = excluded.updated_at
+                """,
+            arguments: [aliasTagID, canonicalTagID, date]
+        )
+    }
+
+    static func resolveCanonicalTagID(_ tagID: String, in db: Database) throws -> String {
+        var current = tagID
+        var visited = Set<String>([current])
+        while let next = try String.fetchOne(
+            db,
+            sql: "SELECT canonical_tag_id FROM sync_tag_aliases WHERE alias_tag_id = ?",
+            arguments: [current]
+        ) {
+            if !visited.insert(next).inserted { break }
+            current = next
+        }
+        return current
     }
 
     func syncBlobState(digest: String) throws -> SyncBlobStateRecord? {
@@ -740,22 +841,30 @@ extension LibraryDatabase {
                 )
             }
 
-            // 10. Existing tombstones for records previously synced
+            // 10. Requeue all retained local tombstones that do not conflict with an active
+            //     record enqueued above (preserving pending deletions even after sync metadata reset).
             let tombstoneRows = try Row.fetchAll(
                 db,
-                sql: """
-                    SELECT t.record_type, t.record_id
-                    FROM sync_tombstones t
-                    JOIN sync_record_versions v
-                      ON v.record_type = t.record_type AND v.record_id = t.record_id
-                    """
+                sql: "SELECT record_type, record_id FROM sync_tombstones"
             )
             for row in tombstoneRows {
                 guard let type = SyncRecordType(rawValue: row["record_type"]) else { continue }
                 let recordID: String = row["record_id"]
                 let key = SyncRecordKey(type: type, recordID: recordID)
-                try Self.enqueuePendingSyncChange(in: db, key: key, kind: .delete, at: now)
-                enqueued += 1
+                let alreadyQueuedUpsert = try Bool.fetchOne(
+                    db,
+                    sql: """
+                        SELECT EXISTS(
+                            SELECT 1 FROM sync_pending_changes
+                            WHERE record_type = ? AND record_id = ? AND change_kind = 'upsert'
+                        )
+                        """,
+                    arguments: [key.type.rawValue, key.recordID]
+                ) ?? false
+                if !alreadyQueuedUpsert {
+                    try Self.enqueuePendingSyncChange(in: db, key: key, kind: .delete, at: now)
+                    enqueued += 1
+                }
             }
 
             return enqueued
@@ -1001,6 +1110,7 @@ extension LibraryDatabase {
             key: SyncRecordKey(type: type, recordID: row["record_id"]),
             changeKind: kind,
             enqueuedAt: row["enqueued_at"],
+            mutationToken: row["mutation_token"],
             retryCount: row["retry_count"],
             lastError: row["last_error"]
         )
@@ -1010,13 +1120,15 @@ extension LibraryDatabase {
         guard let state = SyncBlobStateKind(rawValue: row["state"]) else {
             return nil
         }
+        let rawRetryable: Int? = row["is_retryable"]
         return SyncBlobStateRecord(
             digest: row["digest"],
             snapshotID: row["snapshot_id"],
             state: state,
             byteCount: row["byte_count"],
             updatedAt: row["updated_at"],
-            lastError: row["last_error"]
+            lastError: row["last_error"],
+            isRetryable: (rawRetryable ?? 1) != 0
         )
     }
 

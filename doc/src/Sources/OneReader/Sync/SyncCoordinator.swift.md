@@ -6,9 +6,10 @@ conflict-safe replication boundaries across:
 - `Sources/OneReader/Domain/SyncModels.swift`: shared record keys, envelopes,
   payload contracts, blob state, availability, and status snapshots.
 - `Sources/OneReader/Persistence/SyncPersistence.swift`: Database Schema v15
-  migration (`sync_metadata`, `sync_record_versions`, `sync_pending_changes`,
-  `sync_tombstones`, `sync_blob_states`, `sync_deferred_records`), transactional
-  local outbox capture, and initial full-Library backfill.
+  migration (`sync_metadata`, `sync_record_versions`, `sync_pending_changes`
+  with `mutation_token`, `sync_tombstones`, `sync_blob_states` with retryable
+  status, `sync_deferred_records`, `sync_tag_aliases`), transactional local
+  outbox capture, and initial full-Library backfill.
 - `Sources/OneReader/Sync/SnapshotBlobArchiver.swift`: SHA-256 deduplicated
   single-file and sorted-ZIP `CKAsset` packing/unpacking with path-traversal,
   symlink, capacity, and cryptographic digest verification.

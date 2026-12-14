@@ -18,17 +18,23 @@ Database migration `v15-cloudkit-sync` adds device-local sync bookkeeping inside
   timestamps, and last error text.
 - `sync_record_versions`: archived `CKRecord` system fields (`recordChangeTag`)
   for optimistic concurrency plus `(updated_at, device_id, content_hash)`.
-- `sync_pending_changes`: transactional outbox populated atomically inside the
-  same SQLite write transactions as local mutations, plus full-Library backfill
-  on first enable.
+- `sync_pending_changes`: transactional outbox with per-mutation `mutation_token`
+  compare-and-clear semantics (preserving edits made while an upload is in
+  flight), populated atomically inside local write transactions and refilled
+  across bounded tranches until drained.
 - `sync_tombstones`: deletion records preventing stale offline edits from
   resurrecting deleted Spaces, Sources, memberships, annotations, tags, or tag
-  links.
+  links; preserved and re-enqueued across sync-state rebuilds.
 - `sync_blob_states`: SHA-256 deduplicated tracking of immutable managed
-  Snapshot `CKAsset` uploads and downloads.
-- `sync_deferred_records`: dependency buffer holding child records that arrive
-  before their parent `Source`, `Snapshot`, or `ReadingSpace` across fetch
-  batches.
+  Snapshot `CKAsset` uploads and downloads, including retryable failure tracking
+  so transient install failures (such as temporary low disk space) automatically
+  re-fetch immutable blobs on subsequent syncs.
+- `sync_deferred_records`: dependency buffer holding child records (including
+  multi-source `ReadingProgress` waiting on missing Space memberships) until
+  required parents materialize.
+- `sync_tag_aliases`: persistent alias table mapping converged duplicate
+  `AnnotationTag.normalized_name` IDs to their canonical local tag ID across
+  separate fetch batches.
 
 ## Synced Scope vs Local-Only Boundary
 

@@ -109,6 +109,7 @@ struct SyncPendingChange: Codable, Equatable, Sendable {
     let key: SyncRecordKey
     let changeKind: SyncChangeKind
     let enqueuedAt: Date
+    let mutationToken: String
     let retryCount: Int
     let lastError: String?
 }
@@ -149,6 +150,25 @@ struct SyncBlobStateRecord: Codable, Equatable, Sendable {
     let byteCount: Int64
     let updatedAt: Date
     let lastError: String?
+    let isRetryable: Bool
+
+    init(
+        digest: String,
+        snapshotID: String?,
+        state: SyncBlobStateKind,
+        byteCount: Int64,
+        updatedAt: Date,
+        lastError: String?,
+        isRetryable: Bool = true
+    ) {
+        self.digest = digest
+        self.snapshotID = snapshotID
+        self.state = state
+        self.byteCount = byteCount
+        self.updatedAt = updatedAt
+        self.lastError = lastError
+        self.isRetryable = isRetryable
+    }
 }
 
 struct SyncSpaceSourcePayload: Codable, Equatable, Sendable {

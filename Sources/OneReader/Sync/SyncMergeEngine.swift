@@ -43,6 +43,7 @@ struct SyncMergeEngine: Sendable {
                     let relativePath = try blobArchiver.install(blob: blobPayload, from: assetURL)
                     installedBlobEnvelopes.append((envelope, blobPayload, relativePath))
                 } catch {
+                    let retryable = Self.isRetryableBlobInstallError(error)
                     try? database.upsertSyncBlobState(
                         SyncBlobStateRecord(
                             digest: blobPayload.digest,
@@ -50,7 +51,8 @@ struct SyncMergeEngine: Sendable {
                             state: .failed,
                             byteCount: blobPayload.uncompressedByteCount,
                             updatedAt: .now,
-                            lastError: error.localizedDescription
+                            lastError: error.localizedDescription,
+                            isRetryable: retryable
                         )
                     )
                     result.errors.append(error.localizedDescription)
@@ -309,14 +311,19 @@ struct SyncMergeEngine: Sendable {
             }
         }
 
-        var mergedRoles: [String: SpaceSourceRole] = local.sourceRoles
-        for (sourceID, remoteRole) in remote.sourceRoles {
-            if let localRole = mergedRoles[sourceID] {
-                if localRole != remoteRole, remoteIsNewer {
-                    mergedRoles[sourceID] = remoteRole
-                }
+        var mergedRoles: [String: SpaceSourceRole] = [:]
+        let allRoleSourceIDs = Set(local.sourceRoles.keys).union(remote.sourceRoles.keys)
+        for sourceID in allRoleSourceIDs {
+            let localRole = local.sourceRoles[sourceID] ?? .primary
+            let remoteRole = remote.sourceRoles[sourceID] ?? .primary
+            let winner: SpaceSourceRole
+            if localRole == remoteRole {
+                winner = localRole
             } else {
-                mergedRoles[sourceID] = remoteRole
+                winner = remoteIsNewer ? remoteRole : localRole
+            }
+            if winner != .primary {
+                mergedRoles[sourceID] = winner
             }
         }
 
@@ -700,34 +707,91 @@ struct SyncMergeEngine: Sendable {
                 }
             }
 
-            // If incoming progress references a source/snapshot not yet arrived in this space,
-            // defer until its Source/Snapshot/SpaceSource commits.
-            let missingPositionParent = progressPayload.progress.sourcePositions.values.contains { pos in
-                validSnapshotBySourceID[pos.sourceID] == nil
+            // If incoming progress references any non-tombstoned source or snapshot not yet
+            // materialized in this space, defer the entire progress record instead of truncating it.
+            var hasMissingParent = false
+            for pos in progressPayload.progress.sourcePositions.values {
+                if let activeSnapshotID = validSnapshotBySourceID[pos.sourceID] {
+                    if pos.locator.snapshotID != activeSnapshotID {
+                        let snapshotExists = try Bool.fetchOne(
+                            db,
+                            sql: "SELECT EXISTS(SELECT 1 FROM snapshots WHERE id = ? AND source_id = ?)",
+                            arguments: [pos.locator.snapshotID, pos.sourceID]
+                        ) ?? false
+                        if !snapshotExists {
+                            hasMissingParent = true
+                            break
+                        }
+                    }
+                } else {
+                    let sourceDeleted = try LibraryDatabase.syncTombstone(
+                        for: SyncRecordKey(type: .source, recordID: pos.sourceID),
+                        in: db
+                    ) != nil
+                    let membershipDeleted = try LibraryDatabase.syncTombstone(
+                        for: SyncRecordKey(
+                            type: .spaceSource,
+                            recordID: SyncRecordKey.spaceSourceID(
+                                spaceID: progressPayload.spaceID,
+                                sourceID: pos.sourceID
+                            )
+                        ),
+                        in: db
+                    ) != nil
+                    if !sourceDeleted && !membershipDeleted {
+                        hasMissingParent = true
+                        break
+                    }
+                }
             }
-            if missingPositionParent && activeRows.isEmpty {
+            if hasMissingParent {
                 return .deferred
             }
 
-            let localProgress: ReadingProgress
+            let localProgress: ReadingProgress?
             if let existingRow = try Row.fetchOne(
                 db,
                 sql: "SELECT payload_json FROM reading_progress WHERE space_id = ?",
                 arguments: [progressPayload.spaceID]
             ) {
                 let data: Data = existingRow["payload_json"]
-                localProgress = (try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: data)) ?? .empty
+                localProgress = try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: data)
             } else {
-                localProgress = .empty
+                localProgress = nil
             }
 
-            let merged = Self.mergeReadingProgress(
-                local: localProgress,
-                remote: progressPayload.progress,
-                localDeviceID: existingVersion?.deviceID ?? localDeviceID,
-                remoteDeviceID: envelope.modifiedByDeviceID,
-                validSnapshotBySourceID: validSnapshotBySourceID
-            )
+            let merged: ReadingProgress
+            if let localProgress {
+                merged = Self.mergeReadingProgress(
+                    local: localProgress,
+                    remote: progressPayload.progress,
+                    localDeviceID: existingVersion?.deviceID ?? localDeviceID,
+                    remoteDeviceID: envelope.modifiedByDeviceID,
+                    validSnapshotBySourceID: validSnapshotBySourceID
+                )
+            } else {
+                var filteredPositions: [String: SourcePosition] = [:]
+                for (sourceID, pos) in progressPayload.progress.sourcePositions {
+                    if pos.sourceID == sourceID,
+                       pos.locator.sourceID == sourceID,
+                       pos.locator.schemaVersion == Locator.currentSchemaVersion,
+                       validSnapshotBySourceID[sourceID] == pos.locator.snapshotID {
+                        filteredPositions[sourceID] = pos
+                    }
+                }
+                let canonicalRoles = progressPayload.progress.sourceRoles.filter { $0.value != .primary }
+                merged = ReadingProgress(
+                    schemaVersion: ReadingProgress.currentSchemaVersion,
+                    graphVersion: progressPayload.progress.graphVersion,
+                    activeGoal: progressPayload.progress.activeGoal,
+                    currentUnitID: progressPayload.progress.currentUnitID,
+                    currentPlanStepID: progressPayload.progress.currentPlanStepID,
+                    units: progressPayload.progress.units,
+                    sourcePositions: filteredPositions,
+                    sourceRoles: canonicalRoles,
+                    lastActiveAt: progressPayload.progress.lastActiveAt
+                )
+            }
             let mergedData = try LibraryDatabase.syncJSONEncoder.encode(merged)
             try db.execute(
                 sql: """
@@ -881,10 +945,21 @@ struct SyncMergeEngine: Sendable {
                             arguments: [tag.id, localID]
                         )
                         try db.execute(sql: "DELETE FROM annotation_tags WHERE id = ?", arguments: [localID])
+                        try LibraryDatabase.saveSyncTagAlias(
+                            aliasTagID: localID,
+                            canonicalTagID: tag.id,
+                            in: db
+                        )
                         tagIDRemap[localID] = tag.id
                         result.conflictsResolved += 1
                     } else {
-                        // Local tag remains canonical; remap any incoming links referencing tag.id -> localID.
+                        // Local tag remains canonical; persist alias so links arriving in later
+                        // fetch batches also converge to `localID`.
+                        try LibraryDatabase.saveSyncTagAlias(
+                            aliasTagID: tag.id,
+                            canonicalTagID: localID,
+                            in: db
+                        )
                         tagIDRemap[tag.id] = localID
                         result.conflictsResolved += 1
                     }
@@ -1000,7 +1075,10 @@ struct SyncMergeEngine: Sendable {
             return .applied
 
         case .annotationTagLink(let link):
-            let resolvedTagID = tagIDRemap[link.tagID] ?? link.tagID
+            let resolvedTagID = try LibraryDatabase.resolveCanonicalTagID(
+                tagIDRemap[link.tagID] ?? link.tagID,
+                in: db
+            )
             let bothExist = try Bool.fetchOne(
                 db,
                 sql: """
@@ -1023,6 +1101,18 @@ struct SyncMergeEngine: Sendable {
             try finishSyncedVersion(envelope: envelope, contentHash: incomingHash, in: db)
             return .applied
         }
+    }
+
+    private static func isRetryableBlobInstallError(_ error: Error) -> Bool {
+        if let syncError = error as? SyncError {
+            switch syncError {
+            case .blobDigestMismatch, .unsafeBlobPath, .invalidRecord, .blobArchiveLimitExceeded, .unsupportedSchema:
+                return false
+            case .missingEntitlement, .accountUnavailable, .missingManagedContent, .transportFailure:
+                return true
+            }
+        }
+        return true
     }
 
     private func applyDelete(
@@ -1050,9 +1140,10 @@ struct SyncMergeEngine: Sendable {
         switch tombstone.key.type {
         case .annotationTagLink:
             if let (annotationID, tagID) = SyncRecordKey.parseTagLinkID(tombstone.key.recordID) {
+                let canonicalTagID = try LibraryDatabase.resolveCanonicalTagID(tagID, in: db)
                 try db.execute(
-                    sql: "DELETE FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?",
-                    arguments: [annotationID, tagID]
+                    sql: "DELETE FROM annotation_tag_links WHERE annotation_id = ? AND tag_id IN (?, ?)",
+                    arguments: [annotationID, tagID, canonicalTagID]
                 )
             }
         case .annotation:

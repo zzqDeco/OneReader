@@ -118,7 +118,24 @@ actor InMemoryCloudSyncServer {
         Set(entries.keys)
     }
 
-    func upsert(record: CKRecord, key: SyncRecordKey) throws -> CKRecord {
+    var onBeforeUpsert: (@Sendable (SyncRecordKey) async -> Void)?
+
+    func setOnBeforeUpsert(_ hook: (@Sendable (SyncRecordKey) async -> Void)?) {
+        onBeforeUpsert = hook
+    }
+
+    func fetchRecords(keys: [SyncRecordKey]) throws -> [SyncEnvelope] {
+        if let injectedError { throw injectedError }
+        return keys.compactMap { key in
+            guard let entry = entries[key] else { return nil }
+            return try? CloudKitRecordCodec.decode(record: entry.record)
+        }
+    }
+
+    func upsert(record: CKRecord, key: SyncRecordKey) async throws -> CKRecord {
+        if let hook = onBeforeUpsert {
+            await hook(key)
+        }
         if let injectedError { throw injectedError }
         var copiedAssetURL: URL?
         if let asset = record["payloadAsset"] as? CKAsset, let sourceURL = asset.fileURL {
@@ -243,73 +260,105 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
         )
         lastFetchedSequence = fetched.newSequence
         lastZoneResetVersion = fetched.zoneResetVersion
+        var lastApplyError: String?
         if fetched.batch.zoneWasReset || !fetched.batch.upserts.isEmpty || !fetched.batch.deletes.isEmpty {
-            _ = try await onRemoteBatch(fetched.batch)
+            let applyResult = try await onRemoteBatch(fetched.batch)
+            if let firstError = applyResult.errors.first {
+                lastApplyError = firstError
+            }
+        }
+
+        // Explicitly retry any immutable snapshot blobs whose previous download/install failed
+        // transiently (e.g. disk full) even though the zone change sequence already advanced.
+        let retryDigests = (try? database.retryableMissingBlobDigests()) ?? []
+        if !retryDigests.isEmpty {
+            let retryKeys = retryDigests.map { SyncRecordKey(type: .snapshotBlob, recordID: $0) }
+            let retryEnvelopes = try await server.fetchRecords(keys: retryKeys)
+            if !retryEnvelopes.isEmpty {
+                let retryResult = try await onRemoteBatch(SyncRemoteBatch(upserts: retryEnvelopes))
+                if let firstError = retryResult.errors.first {
+                    lastApplyError = firstError
+                }
+            }
         }
 
         await onStatusEvent?(.syncing(detail: "正在上传本地变更…"), nil, nil)
-        let pending = try database.pendingSyncChanges(limit: 1_000)
         let deviceID = try database.syncDeviceID()
-        let orderedPending = pending.sorted { lhs, rhs in
-            lhs.key.type.applyOrder < rhs.key.type.applyOrder
-        }
 
         var tempFiles: [URL] = []
         defer {
             for url in tempFiles { try? FileManager.default.removeItem(at: url) }
         }
 
-        for change in orderedPending {
-            switch change.changeKind {
-            case .delete:
-                let tombstone = try database.syncTombstone(for: change.key)
-                try await server.delete(
-                    key: change.key,
-                    deviceID: tombstone?.deviceID ?? deviceID,
-                    at: tombstone?.deletedAt ?? change.enqueuedAt
-                )
-                try database.clearPendingSyncChanges([change.key])
+        // Drain the entire outbox across bounded tranches, preserving any mutation that arrives
+        // while an upload is in flight by verifying `mutationToken` before clearing.
+        var pass = 0
+        while pass < 20 {
+            pass += 1
+            let pending = try database.pendingSyncChanges(limit: 500)
+            guard !pending.isEmpty else { break }
+            let orderedPending = pending.sorted { lhs, rhs in
+                lhs.key.type.applyOrder < rhs.key.type.applyOrder
+            }
+            var madeProgress = false
 
-            case .upsert:
-                let archiver = self.blobArchiver
-                guard let envelope = try database.buildOutgoingSyncEnvelope(
-                    for: change.key,
-                    blobProvider: { snapshot in
-                        try archiver.pack(snapshot: snapshot)
-                    }
-                ) else {
-                    try database.clearPendingSyncChanges([change.key])
-                    continue
-                }
-                if case .snapshotBlob(let blob)? = envelope.payload, let assetURL = blob.assetFileURL {
-                    tempFiles.append(assetURL)
-                }
-                let record = try CloudKitRecordCodec.encode(envelope: envelope)
-                let savedRecord = try await server.upsert(record: record, key: change.key)
-                let hash = try envelope.contentHash()
-                try database.saveSyncRecordVersion(
-                    SyncRecordVersion(
+            for change in orderedPending {
+                switch change.changeKind {
+                case .delete:
+                    let tombstone = try database.syncTombstone(for: change.key)
+                    try await server.delete(
                         key: change.key,
-                        updatedAt: envelope.updatedAt,
-                        deviceID: envelope.modifiedByDeviceID,
-                        contentHash: hash,
-                        systemFields: CloudKitRecordCodec.encodeSystemFields(of: savedRecord)
+                        deviceID: tombstone?.deviceID ?? deviceID,
+                        at: tombstone?.deletedAt ?? change.enqueuedAt
                     )
-                )
-                if case .snapshotBlob(let blob)? = envelope.payload {
-                    try database.upsertSyncBlobState(
-                        SyncBlobStateRecord(
-                            digest: blob.digest,
-                            snapshotID: nil,
-                            state: .uploaded,
-                            byteCount: blob.uncompressedByteCount,
-                            updatedAt: .now,
-                            lastError: nil
+                    _ = try database.clearPendingSyncChange(change.key, expectedToken: change.mutationToken)
+                    madeProgress = true
+
+                case .upsert:
+                    let archiver = self.blobArchiver
+                    guard let envelope = try database.buildOutgoingSyncEnvelope(
+                        for: change.key,
+                        blobProvider: { snapshot in
+                            try archiver.pack(snapshot: snapshot)
+                        }
+                    ) else {
+                        if try database.clearPendingSyncChange(change.key, expectedToken: change.mutationToken) {
+                            madeProgress = true
+                        }
+                        continue
+                    }
+                    if case .snapshotBlob(let blob)? = envelope.payload, let assetURL = blob.assetFileURL {
+                        tempFiles.append(assetURL)
+                    }
+                    let record = try CloudKitRecordCodec.encode(envelope: envelope)
+                    let savedRecord = try await server.upsert(record: record, key: change.key)
+                    let hash = try envelope.contentHash()
+                    try database.saveSyncRecordVersion(
+                        SyncRecordVersion(
+                            key: change.key,
+                            updatedAt: envelope.updatedAt,
+                            deviceID: envelope.modifiedByDeviceID,
+                            contentHash: hash,
+                            systemFields: CloudKitRecordCodec.encodeSystemFields(of: savedRecord)
                         )
                     )
+                    if case .snapshotBlob(let blob)? = envelope.payload {
+                        try database.upsertSyncBlobState(
+                            SyncBlobStateRecord(
+                                digest: blob.digest,
+                                snapshotID: nil,
+                                state: .uploaded,
+                                byteCount: blob.uncompressedByteCount,
+                                updatedAt: .now,
+                                lastError: nil
+                            )
+                        )
+                    }
+                    _ = try database.clearPendingSyncChange(change.key, expectedToken: change.mutationToken)
+                    madeProgress = true
                 }
-                try database.clearPendingSyncChanges([change.key])
             }
+            if !madeProgress { break }
         }
 
         // Pull again in case any server sequence advanced while we pushed.
@@ -322,18 +371,25 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
         let foreignUpserts = postPush.batch.upserts.filter { $0.modifiedByDeviceID != deviceID }
         let foreignDeletes = postPush.batch.deletes.filter { $0.deviceID != deviceID }
         if postPush.batch.zoneWasReset || !foreignUpserts.isEmpty || !foreignDeletes.isEmpty {
-            _ = try await onRemoteBatch(
+            let postResult = try await onRemoteBatch(
                 SyncRemoteBatch(
                     upserts: foreignUpserts,
                     deletes: foreignDeletes,
                     zoneWasReset: postPush.batch.zoneWasReset
                 )
             )
+            if let firstError = postResult.errors.first {
+                lastApplyError = firstError
+            }
         }
 
         let now = Date.now
         try database.saveLastSyncDate(now)
-        try database.saveLastSyncError(nil)
-        await onStatusEvent?(.idle, now, nil)
+        try database.saveLastSyncError(lastApplyError)
+        if let lastApplyError {
+            await onStatusEvent?(.error(message: lastApplyError, retryable: true), now, lastApplyError)
+        } else {
+            await onStatusEvent?(.idle, now, nil)
+        }
     }
 }
