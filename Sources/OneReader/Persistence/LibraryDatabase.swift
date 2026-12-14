@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import os
 
 enum LibraryDatabaseError: LocalizedError, Equatable {
     case corruptValue(table: String, column: String, value: String)
@@ -16,12 +17,24 @@ enum LibraryDatabaseError: LocalizedError, Equatable {
 }
 
 final class LibraryDatabase: @unchecked Sendable {
-    static let schemaVersion = 14
+    static let schemaVersion = 15
     static let adapterSchemaVersion = 1
     static let agentRuntimeSchemaVersion = 6
 
     let layout: ApplicationSupportLayout
     let pool: DatabasePool
+    private let syncMutationObserverLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(
+        initialState: nil
+    )
+
+    func setSyncMutationObserver(_ observer: (@Sendable () -> Void)?) {
+        syncMutationObserverLock.withLock { $0 = observer }
+    }
+
+    func notifyLocalSyncMutation() {
+        let observer = syncMutationObserverLock.withLock { $0 }
+        observer?()
+    }
 
     init(rootURL: URL? = nil) throws {
         layout = ApplicationSupportLayout(rootURL: rootURL)
@@ -301,7 +314,30 @@ final class LibraryDatabase: @unchecked Sendable {
                     arguments: [source.id, snapshot.id, space.id, Date.now, capture.jobID, capture.attemptID]
                 )
             }
+            if createsSpace {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingSpace, recordID: space.id)
+                )
+            }
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .source, recordID: source.id)
+            )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .snapshot, recordID: snapshot.id)
+            )
+            try Self.recordLocalSnapshotBlobIfNeeded(in: db, snapshot: snapshot)
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(
+                    type: .spaceSource,
+                    recordID: SyncRecordKey.spaceSourceID(spaceID: space.id, sourceID: source.id)
+                )
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     func sourceAccessBookmark(sourceID: String) throws -> Data? {
@@ -334,7 +370,7 @@ final class LibraryDatabase: @unchecked Sendable {
         _ snapshot: SourceSnapshot,
         migrations: SourceRevisionMigrationBatch = .empty
     ) throws -> [String: Int] {
-        try pool.write { db in
+        let generations = try pool.write { db in
             guard let state = try String.fetchOne(
                 db,
                 sql: "SELECT managed_state FROM sources WHERE id = ?",
@@ -454,6 +490,35 @@ final class LibraryDatabase: @unchecked Sendable {
                     ]
                 )
             }
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .snapshot, recordID: snapshot.id),
+                at: snapshot.observedAt
+            )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .source, recordID: snapshot.sourceID),
+                at: snapshot.observedAt
+            )
+            try Self.recordLocalSnapshotBlobIfNeeded(
+                in: db,
+                snapshot: snapshot,
+                at: snapshot.observedAt
+            )
+            for migration in migrations.annotations {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .annotation, recordID: migration.annotationID),
+                    at: snapshot.observedAt
+                )
+            }
+            for migration in migrations.positions {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingProgress, recordID: migration.spaceID),
+                    at: snapshot.observedAt
+                )
+            }
             let metadata = try JSONEncoder.databaseEncoder.encode([
                 "category": "source-revision-changed",
                 "sourceID": snapshot.sourceID,
@@ -468,6 +533,8 @@ final class LibraryDatabase: @unchecked Sendable {
                 metadata: metadata
             )
         }
+        notifyLocalSyncMutation()
+        return generations
     }
 
     #if DEBUG
@@ -534,10 +601,31 @@ final class LibraryDatabase: @unchecked Sendable {
     }
 
     func commitRemoval(sourceID: String) throws -> [String: Int] {
-        try pool.write { db in
+        let generations = try pool.write { db in
+            let now = Date.now
             let spaceIDs = try String.fetchAll(
                 db,
                 sql: "SELECT space_id FROM space_sources WHERE source_id = ? ORDER BY space_id",
+                arguments: [sourceID]
+            )
+            let deletedAnnotationIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM annotations WHERE source_id = ?",
+                arguments: [sourceID]
+            )
+            let deletedTagLinkRows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT l.annotation_id, l.tag_id
+                    FROM annotation_tag_links l
+                    JOIN annotations a ON a.id = l.annotation_id
+                    WHERE a.source_id = ?
+                    """,
+                arguments: [sourceID]
+            )
+            let deletedHistoryIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM reading_history WHERE source_id = ?",
                 arguments: [sourceID]
             )
             let metadata = try JSONEncoder.databaseEncoder.encode([
@@ -565,6 +653,7 @@ final class LibraryDatabase: @unchecked Sendable {
                 sql: "DELETE FROM source_access_bookmarks WHERE source_id = ?",
                 arguments: [sourceID]
             )
+            var updatedProgressSpaceIDs: [String] = []
             for spaceID in spaceIDs {
                 if let row = try Row.fetchOne(
                     db,
@@ -581,11 +670,12 @@ final class LibraryDatabase: @unchecked Sendable {
                         from: payload
                     )
                     progress.sourcePositions[sourceID] = nil
+                    progress.sourceRoles[sourceID] = nil
                     progress.graphVersion = nil
                     progress.currentUnitID = nil
                     progress.currentPlanStepID = nil
                     progress.units = [:]
-                    progress.lastActiveAt = .now
+                    progress.lastActiveAt = now
                     try db.execute(
                         sql: "UPDATE reading_progress SET payload_json = ?, updated_at = ? WHERE space_id = ?",
                         arguments: [
@@ -594,6 +684,7 @@ final class LibraryDatabase: @unchecked Sendable {
                             spaceID,
                         ]
                     )
+                    updatedProgressSpaceIDs.append(spaceID)
                 }
                 try db.execute(
                     sql: "DELETE FROM reading_plans WHERE space_id = ?",
@@ -611,7 +702,7 @@ final class LibraryDatabase: @unchecked Sendable {
                     SET managed_state = 'removed', latest_snapshot_id = NULL, updated_at = ?
                     WHERE id = ? AND managed_state != 'removed'
                 """,
-                arguments: [Date.now, sourceID]
+                arguments: [now, sourceID]
             )
             guard db.changesCount == 1 else {
                 throw LibraryStorageError.missingSource(sourceID)
@@ -620,8 +711,59 @@ final class LibraryDatabase: @unchecked Sendable {
                 sql: "DELETE FROM space_sources WHERE source_id = ?",
                 arguments: [sourceID]
             )
+
+            for row in deletedTagLinkRows {
+                let annotationID: String = row["annotation_id"]
+                let tagID: String = row["tag_id"]
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: tagID)
+                    ),
+                    at: now
+                )
+            }
+            for annotationID in deletedAnnotationIDs {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .annotation, recordID: annotationID),
+                    at: now
+                )
+            }
+            for historyID in deletedHistoryIDs {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .readingHistory, recordID: historyID),
+                    at: now
+                )
+            }
+            for spaceID in spaceIDs {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .spaceSource,
+                        recordID: SyncRecordKey.spaceSourceID(spaceID: spaceID, sourceID: sourceID)
+                    ),
+                    at: now
+                )
+            }
+            for spaceID in updatedProgressSpaceIDs {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingProgress, recordID: spaceID),
+                    at: now
+                )
+            }
+            try Self.recordLocalSyncDelete(
+                in: db,
+                key: SyncRecordKey(type: .source, recordID: sourceID),
+                at: now
+            )
             return generations
         }
+        notifyLocalSyncMutation()
+        return generations
     }
 
     private static func invalidateAgentRuns(
@@ -1471,6 +1613,7 @@ final class LibraryDatabase: @unchecked Sendable {
         registerNotesMigration(&migrator)
         registerTranslationMigration(&migrator)
         registerOCRMigration(&migrator)
+        registerCloudSyncMigration(&migrator)
         return migrator
     }
 
@@ -2028,18 +2171,13 @@ struct SourceRevisionMigrationBatch: Sendable, Equatable {
 
 private extension JSONEncoder {
     static var databaseEncoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 }
 
 private extension JSONDecoder {
     static var databaseDecoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 }
 

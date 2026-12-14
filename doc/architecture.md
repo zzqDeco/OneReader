@@ -237,5 +237,9 @@ document-granular. Reader preferences persist independently in
 
 The v0.3 target adds native iPhone/iPad shells, checked generated project
 metadata, and shared icon assets without changing the v0.2 reading contracts.
-OCR, sync, accounts, collaboration, third-party plugins, model-controlled file
-writes, mobile distribution, and notarization remain outside this milestone.
+Schema v15 adds opt-in native CloudKit (`CKSyncEngine`) cross-device sync over
+the local GRDB Library and SHA-256 content-addressed snapshots while keeping
+Provider secrets, local file access bookmarks, capture staging, Agent runs, and
+rebuildable FTS indexes strictly device-local; see [CloudKit sync](cloud-sync.md).
+Collaboration, third-party plugins, model-controlled file writes, mobile store
+distribution, and notarization remain outside this milestone.

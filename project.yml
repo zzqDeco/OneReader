@@ -23,6 +23,8 @@ settings:
     ONEREADER_IOS_DISPLAY_NAME: OneReader
     ONEREADER_IOS_PUBLIC_PDF_TEST: "NO"
     ONEREADER_CAPTURE_APP_GROUP: group.io.github.zzqDeco.OneReader.capture
+    ONEREADER_CLOUDKIT_CONTAINER_ID: iCloud.io.github.zzqDeco.OneReader
+    ONEREADER_CLOUDKIT_ENABLED: "NO"
 
 targets:
   OneReader-macOS:
@@ -42,6 +44,8 @@ targets:
       path: Resources/Info.plist
       properties:
         CFBundleDevelopmentRegion: zh_CN
+        OneReaderCloudKitContainerID: $(ONEREADER_CLOUDKIT_CONTAINER_ID)
+        OneReaderCloudKitEnabled: $(ONEREADER_CLOUDKIT_ENABLED)
         CFBundleDisplayName: OneReader
         CFBundleURLTypes:
           - CFBundleURLName: io.github.zzqDeco.OneReader.notes
@@ -100,6 +104,10 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         OneReaderCaptureAppGroup: $(ONEREADER_CAPTURE_APP_GROUP)
+        OneReaderCloudKitContainerID: $(ONEREADER_CLOUDKIT_CONTAINER_ID)
+        OneReaderCloudKitEnabled: $(ONEREADER_CLOUDKIT_ENABLED)
+        UIBackgroundModes:
+          - remote-notification
         CFBundleDisplayName: $(ONEREADER_IOS_DISPLAY_NAME)
         CFBundleURLTypes:
           - CFBundleURLName: io.github.zzqDeco.OneReader.notes

@@ -88,6 +88,12 @@ final class ReadingPositionDisplayState: ObservableObject {
     }
 }
 
+enum ReaderSettingsTab: String, Hashable, Sendable {
+    case appearance
+    case provider
+    case sync
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     let ocrController = OCRReaderController()
@@ -116,6 +122,7 @@ final class AppModel: ObservableObject {
     @Published var isNotesCenterPresented = false
     @Published private(set) var notesCenter: NotesCenterModel?
     @Published private(set) var annotationPreviewSnapshotID: String?
+    private var isSyncPinnedHistoricalSnapshot = false
     private var notesOpenGeneration = UUID()
     private var pendingNotesOpenURL: URL?
 
@@ -190,12 +197,17 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var providerTestInFlightID: String?
     @Published private(set) var providerTestResult: ProviderConnectionTest?
+    @Published var syncStatus: SyncStatusSnapshot = .initial
+    @Published var selectedSettingsTab: ReaderSettingsTab = .appearance
 
-    private let libraryRootURL: URL?
+    let libraryRootURL: URL?
     private let defaults: UserDefaults
     private let presentationRegistry = PresentationRegistry.standard
     private let secretStore: any ProviderSecretStore
     private let agentDriverFactory: any ReadingAgentDriverFactory
+    let syncTransportFactory: (@Sendable (LibraryDatabase) -> any CloudSyncTransport)?
+    var syncCoordinator: SyncCoordinator?
+    var syncLifecycleTask: Task<Void, Never>?
     var database: LibraryDatabase?
     var managedLibrary: ManagedLibrary?
     var registry: AdapterRegistry?
@@ -227,12 +239,14 @@ final class AppModel: ObservableObject {
         defaults: UserDefaults = .standard,
         secretStore: any ProviderSecretStore = KeychainProviderSecretStore(),
         agentDriverFactory: any ReadingAgentDriverFactory = DefaultReadingAgentDriverFactory(),
+        syncTransportFactory: (@Sendable (LibraryDatabase) -> any CloudSyncTransport)? = nil,
         automaticBootstrap: Bool = true
     ) {
         self.libraryRootURL = libraryRootURL
         self.defaults = defaults
         self.secretStore = secretStore
         self.agentDriverFactory = agentDriverFactory
+        self.syncTransportFactory = syncTransportFactory
         preferences = Self.loadPreferences(defaults: defaults)
         if automaticBootstrap {
             Task { [weak self] in
@@ -246,6 +260,7 @@ final class AppModel: ObservableObject {
         searchTask?.cancel()
         unifiedSearchTask?.cancel()
         positionSaveTask?.cancel()
+        syncLifecycleTask?.cancel()
         importTasks.values.forEach { $0.cancel() }
         refreshTasks.values.forEach { $0.cancel() }
         agentTask?.cancel()
@@ -541,6 +556,7 @@ final class AppModel: ObservableObject {
             reloadCaptureJobs()
             try reloadLibraryState()
             try schedulePendingSearchIndexRebuilds()
+            configureSync(database: database)
         } catch {
             notice = AppNotice(title: "资料库无法打开", message: error.localizedDescription)
         }
@@ -806,6 +822,7 @@ final class AppModel: ObservableObject {
             flushReadingPosition()
         }
         annotationPreviewSnapshotID = annotationSnapshotID
+        isSyncPinnedHistoricalSnapshot = false
         let requestedLocator = locator ?? currentProgress.sourcePositions[sourceID]?.locator
         bilingualReading.sourceWillChange(spaceID: spaceID, sourceID: sourceID, snapshotID: snapshotID)
         if selectedSourceID != sourceID || selectedSnapshot?.id != snapshotID {
@@ -855,6 +872,7 @@ final class AppModel: ObservableObject {
                 }
                 let target = try await resolvedTarget(
                     requestedLocator,
+                    allowFallbackOnOrphaned: locator == nil,
                     plan: plan,
                     nodes: nodes,
                     coordinator: coordinator
@@ -1977,7 +1995,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func startIndexing(
+    func startIndexing(
         plan: AdapterPlan,
         spaceID: String,
         pendingID: String? = nil
@@ -2056,6 +2074,7 @@ final class AppModel: ObservableObject {
 
     private func resolvedTarget(
         _ requested: Locator?,
+        allowFallbackOnOrphaned: Bool = false,
         plan: AdapterPlan,
         nodes: [ContentNode],
         coordinator: AdapterCoordinator
@@ -2069,6 +2088,9 @@ final class AppModel: ObservableObject {
         case .current, .relocated:
             return resolution.resolved
         case .orphaned:
+            if allowFallbackOnOrphaned {
+                return preferredDefaultNode(in: nodes, listingAdapterID: plan.capabilityRoutes[.list])?.locator
+            }
             throw AdapterError.invalidLocator("旧引用在当前阅读版本中无法恢复")
         }
     }
@@ -2275,6 +2297,7 @@ final class AppModel: ObservableObject {
         flushReadingPosition()
         notesOpenGeneration = UUID()
         annotationPreviewSnapshotID = nil
+        isSyncPinnedHistoricalSnapshot = false
         workspaceGeneration = UUID()
         contentGeneration = UUID()
         contentTask?.cancel()
@@ -2909,6 +2932,88 @@ final class AppModel: ObservableObject {
         guard preservingSelection else { return }
         if let selectedSpaceID, !spaces.contains(where: { $0.id == selectedSpaceID }) {
             closeReadingWorkspace()
+        }
+    }
+
+    func reconcileOpenSourceAfterSync(
+        previousOpenSnapshotID: String?,
+        newlyMaterializedSnapshotIDs: [String]
+    ) {
+        guard let spaceID = selectedSpaceID,
+              let openSourceID = selectedSourceID,
+              let database else {
+            return
+        }
+
+        let spaceSourceIDs = sourceIDs(in: spaceID)
+        guard spaceSourceIDs.contains(openSourceID) else {
+            positionSaveTask?.cancel()
+            pendingPositionUpdate = nil
+            isSyncPinnedHistoricalSnapshot = false
+            if let nextSourceID = spaceSourceIDs.first {
+                openSource(nextSourceID, locator: nil, captureOutgoingPosition: false)
+            } else {
+                contentTask?.cancel()
+                contentGeneration = UUID()
+                selectedSourceID = nil
+                annotationPreviewSnapshotID = nil
+                adapterPlan = nil
+                contentNodes = []
+                presentationState = .empty
+                currentObservation = nil
+                currentSelection = nil
+                currentPositionLocator = nil
+                ocrController.reset()
+                ocrTextSelectionEnabled = false
+                ocrDisplayRevision = nil
+            }
+            return
+        }
+
+        guard let activeSource = source(id: openSourceID),
+              let latestSnapshotID = activeSource.latestSnapshotID else {
+            return
+        }
+
+        let latestSnapshot = snapshots.first { $0.id == latestSnapshotID }
+        let latestContentAvailable: Bool = {
+            guard let relativePath = latestSnapshot?.managedRelativePath,
+                  !relativePath.isEmpty,
+                  let url = try? database.layout.url(forRelativePath: relativePath) else {
+                return false
+            }
+            return FileManager.default.fileExists(atPath: url.path)
+        }()
+
+        let snapshotChanged = previousOpenSnapshotID != nil && previousOpenSnapshotID != latestSnapshotID
+        let blobJustMaterialized = newlyMaterializedSnapshotIDs.contains(latestSnapshotID)
+            && presentationDocument?.locator.snapshotID != latestSnapshotID
+
+        if latestContentAvailable {
+            if (snapshotChanged && annotationPreviewSnapshotID == nil)
+                || isSyncPinnedHistoricalSnapshot
+                || (blobJustMaterialized && annotationPreviewSnapshotID == nil) {
+                positionSaveTask?.cancel()
+                pendingPositionUpdate = nil
+                isSyncPinnedHistoricalSnapshot = false
+                openSource(
+                    openSourceID,
+                    locator: nil,
+                    captureOutgoingPosition: false,
+                    annotationSnapshotID: nil
+                )
+            }
+        } else if snapshotChanged,
+                  annotationPreviewSnapshotID == nil,
+                  let previousOpenSnapshotID,
+                  snapshots.contains(where: { $0.id == previousOpenSnapshotID }) {
+            // The remote source moved to a newer snapshot whose immutable blob has not finished
+            // downloading yet. Explicitly pin the live presentation to its historical snapshot so
+            // `selectedSnapshot`, annotations, and reading positions stay revision-consistent.
+            positionSaveTask?.cancel()
+            pendingPositionUpdate = nil
+            annotationPreviewSnapshotID = previousOpenSnapshotID
+            isSyncPinnedHistoricalSnapshot = true
         }
     }
 

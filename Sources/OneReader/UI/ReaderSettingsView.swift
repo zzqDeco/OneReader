@@ -4,17 +4,24 @@ struct ReaderSettingsView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        TabView {
+        TabView(selection: $model.selectedSettingsTab) {
             ReadingAppearanceSettings()
                 .environmentObject(model)
                 .tabItem { Label("阅读", systemImage: "textformat.size") }
+                .tag(ReaderSettingsTab.appearance)
 
             ProviderSettings()
                 .environmentObject(model)
                 .tabItem { Label("模型", systemImage: "sparkles") }
+                .tag(ReaderSettingsTab.provider)
+
+            CloudSyncSettingsView()
+                .environmentObject(model)
+                .tabItem { Label("同步", systemImage: "icloud") }
+                .tag(ReaderSettingsTab.sync)
         }
 #if os(macOS)
-        .frame(width: 680, height: 500)
+        .frame(width: 680, height: 520)
 #endif
     }
 }

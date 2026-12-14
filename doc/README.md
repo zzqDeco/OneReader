@@ -17,6 +17,7 @@ implementation sequencing belongs in `plan/`.
 | [Reader workspace](reader-workspace.md) | Native workspace, original-revision evidence, inline highlights, search, and adaptive layout |
 | [全局笔记中心](notes-center.md) | Private annotation search, tags, original-snapshot review, and safe static Markdown export |
 | [Quick capture and reading inbox](capture-inbox.md) | Durable receipts, Space organization, Share Extension and recovery boundaries |
+| [CloudKit cross-device sync](cloud-sync.md) | Native `CKSyncEngine` sync, Schema v15, SHA-256 blob verification, conflict merge, and paid-team activation |
 | [Acceptance](acceptance.md) | Automated/native acceptance and scoped frame-profile evidence |
 | [v0.4.0 release notes](release-v0.4.0.md) | Progressive Evidence Desk, local OCR, capture inbox, notes center, native UI polish, and distribution limits |
 | [v0.3.3 release notes](release-v0.3.3.md) | Full-text search, file import/native zoom, PDF order/viewport repairs and distribution limits |

@@ -26,6 +26,9 @@ struct WorkspaceView: View {
     @State private var isDropTargeted = false
     @State private var isMobileNavigationPresented = false
     @State private var isSettingsPresented = false
+#if os(macOS)
+    @State private var isSyncPopoverPresented = false
+#endif
     @State private var spaceRenameDraft = ""
     @State private var sourceRenameDraft = ""
     @State private var readingPositionCaptureTargetID = UUID()
@@ -127,6 +130,7 @@ struct WorkspaceView: View {
                 model.flushReadingPosition()
             } else {
                 model.resumeCaptures()
+                model.handleForegroundSync()
             }
         }
         .onChange(of: model.readerNavigationRequestID) { _, _ in
@@ -338,6 +342,10 @@ struct WorkspaceView: View {
             }
 #endif
 
+            if !model.isReadingWorkspaceOpen {
+                syncToolbarButton
+            }
+
             if !model.isReadingWorkspaceOpen || !usesCompactReader {
                 Menu {
                     Button("选择文件或目录…", systemImage: "folder") {
@@ -405,6 +413,35 @@ struct WorkspaceView: View {
             }
 #endif
         }
+    }
+
+    @ViewBuilder
+    private var syncToolbarButton: some View {
+        Button {
+            if model.syncStatus.isEnabled && model.syncStatus.availability.isUsable {
+                model.triggerManualSync()
+            } else {
+                model.selectedSettingsTab = .sync
+#if os(iOS)
+                isSettingsPresented = true
+#else
+                isSyncPopoverPresented = true
+#endif
+            }
+        } label: {
+            Label(model.syncStatus.shortLabel, systemImage: model.syncStatus.systemImage)
+        }
+        .disabled(model.syncStatus.phase.isSyncing)
+        .help(model.syncStatus.shortLabel)
+        .accessibilityLabel("iCloud 同步：\(model.syncStatus.shortLabel)")
+        .accessibilityIdentifier("library-sync-status-button")
+#if os(macOS)
+        .popover(isPresented: $isSyncPopoverPresented, arrowEdge: .top) {
+            CloudSyncSettingsView()
+                .environmentObject(model)
+                .frame(width: 440, height: 480)
+        }
+#endif
     }
 
     private var usesCompactReader: Bool {

@@ -1,7 +1,38 @@
 import Foundation
 import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+#if os(macOS)
+private final class OneReaderMacAppDelegate: NSObject, NSApplicationDelegate {
+    func application(
+        _ application: NSApplication,
+        didReceiveRemoteNotification userInfo: [String: Any]
+    ) {
+        NotificationCenter.default.post(name: .oneReaderDidReceiveCloudKitPush, object: nil)
+    }
+}
+#else
+private final class OneReaderIOSAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any]
+    ) async -> UIBackgroundFetchResult {
+        NotificationCenter.default.post(name: .oneReaderDidReceiveCloudKitPush, object: nil)
+        return .newData
+    }
+}
+#endif
 
 public struct OneReaderScene: Scene {
+#if os(macOS)
+    @NSApplicationDelegateAdaptor(OneReaderMacAppDelegate.self) private var appDelegate
+#else
+    @UIApplicationDelegateAdaptor(OneReaderIOSAppDelegate.self) private var appDelegate
+#endif
     @StateObject private var model: AppModel
 
     public init() {
@@ -56,6 +87,13 @@ public struct OneReaderScene: Scene {
             CommandMenu("阅读") {
                 Button("笔记中心") { model.openNotesCenter() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
+                Button("立即同步") { model.triggerManualSync() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(
+                        !model.syncStatus.isEnabled
+                            || !model.syncStatus.availability.isUsable
+                            || model.syncStatus.phase.isSyncing
+                    )
                 Divider()
                 Button("上一项") {
                     model.selectPreviousNode()

@@ -19,7 +19,12 @@ extension LibraryDatabase {
                 sql: "UPDATE reading_spaces SET title = ?, updated_at = ? WHERE id = ?",
                 arguments: [normalized, Date.now, id]
             )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .readingSpace, recordID: id)
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     func renameSource(id: String, displayName: String) throws {
@@ -39,7 +44,12 @@ extension LibraryDatabase {
                 sql: "UPDATE sources SET display_name = ?, updated_at = ? WHERE id = ?",
                 arguments: [normalized, Date.now, id]
             )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .source, recordID: id)
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     func exclusivelyOwnedSourceIDs(inSpaceID spaceID: String) throws -> [String] {
@@ -88,11 +98,22 @@ extension LibraryDatabase {
                     """,
                 arguments: [spaceID, sourceID, position, Date.now]
             )
+            if db.changesCount > 0 {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .spaceSource,
+                        recordID: SyncRecordKey.spaceSourceID(spaceID: spaceID, sourceID: sourceID)
+                    )
+                )
+            }
         }
+        notifyLocalSyncMutation()
     }
 
     func detachSourceFromSpace(sourceID: String, spaceID: String) throws -> Int? {
-        try pool.write { db in
+        let generation: Int? = try pool.write { db in
+            let now = Date.now
             guard try Bool.fetchOne(
                 db,
                 sql: "SELECT EXISTS(SELECT 1 FROM reading_spaces WHERE id = ?)",
@@ -108,9 +129,28 @@ extension LibraryDatabase {
                 throw LibraryStorageError.missingSource(sourceID)
             }
 
+            let movedAnnotationIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM annotations WHERE space_id = ? AND source_id = ?",
+                arguments: [spaceID, sourceID]
+            )
+            let deletedHistoryIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM reading_history WHERE space_id = ? AND source_id = ?",
+                arguments: [spaceID, sourceID]
+            )
+
             try db.execute(
                 sql: "DELETE FROM space_sources WHERE space_id = ? AND source_id = ?",
                 arguments: [spaceID, sourceID]
+            )
+            try Self.recordLocalSyncDelete(
+                in: db,
+                key: SyncRecordKey(
+                    type: .spaceSource,
+                    recordID: SyncRecordKey.spaceSourceID(spaceID: spaceID, sourceID: sourceID)
+                ),
+                at: now
             )
 
             let destinationSpaceID: String
@@ -136,11 +176,36 @@ extension LibraryDatabase {
                 )
                 destinationSpaceID = standaloneSpaceID
                 createdStandaloneSpace = true
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingSpace, recordID: standaloneSpaceID),
+                    at: now
+                )
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .spaceSource,
+                        recordID: SyncRecordKey.spaceSourceID(spaceID: standaloneSpaceID, sourceID: sourceID)
+                    ),
+                    at: now
+                )
             }
 
             try db.execute(
-                sql: "UPDATE annotations SET space_id = ? WHERE space_id = ? AND source_id = ?",
-                arguments: [destinationSpaceID, spaceID, sourceID]
+                sql: "UPDATE annotations SET space_id = ?, updated_at = ? WHERE space_id = ? AND source_id = ?",
+                arguments: [destinationSpaceID, now, spaceID, sourceID]
+            )
+            for annotationID in movedAnnotationIDs {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .annotation, recordID: annotationID),
+                    at: now
+                )
+            }
+            try Self.recordReassignedAnnotationTagLinksForSync(
+                annotationIDs: movedAnnotationIDs,
+                in: db,
+                at: now
             )
 
             if let row = try Row.fetchOne(
@@ -164,7 +229,7 @@ extension LibraryDatabase {
                 progress.currentUnitID = nil
                 progress.currentPlanStepID = nil
                 progress.units = [:]
-                progress.lastActiveAt = .now
+                progress.lastActiveAt = now
                 try db.execute(
                     sql: "UPDATE reading_progress SET payload_json = ?, updated_at = ? WHERE space_id = ?",
                     arguments: [
@@ -172,6 +237,11 @@ extension LibraryDatabase {
                         progress.lastActiveAt,
                         spaceID,
                     ]
+                )
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingProgress, recordID: spaceID),
+                    at: now
                 )
 
                 if createdStandaloneSpace, let detachedPosition {
@@ -192,6 +262,11 @@ extension LibraryDatabase {
                             standaloneProgress.lastActiveAt,
                         ]
                     )
+                    try Self.recordLocalSyncUpsert(
+                        in: db,
+                        key: SyncRecordKey(type: .readingProgress, recordID: destinationSpaceID),
+                        at: now
+                    )
                 }
             }
 
@@ -207,6 +282,13 @@ extension LibraryDatabase {
                 sql: "DELETE FROM reading_history WHERE space_id = ? AND source_id = ?",
                 arguments: [spaceID, sourceID]
             )
+            for historyID in deletedHistoryIDs {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .readingHistory, recordID: historyID),
+                    at: now
+                )
+            }
 
             let metadata = try Self.deskLifecycleEncoder.encode([
                 "category": "source-detached",
@@ -277,10 +359,13 @@ extension LibraryDatabase {
                 arguments: [spaceID]
             )
         }
+        notifyLocalSyncMutation()
+        return generation
     }
 
     func deleteSpaceRecord(id spaceID: String) throws {
         try pool.write { db in
+            let now = Date.now
             guard try Bool.fetchOne(
                 db,
                 sql: "SELECT EXISTS(SELECT 1 FROM reading_spaces WHERE id = ?)",
@@ -288,6 +373,21 @@ extension LibraryDatabase {
             ) ?? false else {
                 throw LibraryStorageError.missingSpace(spaceID)
             }
+
+            let reassignedAnnotationIDs = try String.fetchAll(
+                db,
+                sql: """
+                    SELECT id FROM annotations
+                    WHERE space_id = ?
+                      AND EXISTS (
+                          SELECT 1
+                          FROM space_sources
+                          WHERE space_sources.source_id = annotations.source_id
+                            AND space_sources.space_id != ?
+                      )
+                    """,
+                arguments: [spaceID, spaceID]
+            )
 
             try db.execute(
                 sql: """
@@ -299,7 +399,8 @@ extension LibraryDatabase {
                           AND space_sources.space_id != ?
                         ORDER BY added_at ASC, space_id ASC
                         LIMIT 1
-                    )
+                    ),
+                    updated_at = ?
                     WHERE space_id = ?
                       AND EXISTS (
                           SELECT 1
@@ -308,7 +409,19 @@ extension LibraryDatabase {
                             AND space_sources.space_id != ?
                       )
                     """,
-                arguments: [spaceID, spaceID, spaceID]
+                arguments: [spaceID, now, spaceID, spaceID]
+            )
+            for annotationID in reassignedAnnotationIDs {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .annotation, recordID: annotationID),
+                    at: now
+                )
+            }
+            try Self.recordReassignedAnnotationTagLinksForSync(
+                annotationIDs: reassignedAnnotationIDs,
+                in: db,
+                at: now
             )
 
             // Defensive safeguard: if any surviving (non-removed) source still has
@@ -333,22 +446,133 @@ extension LibraryDatabase {
                 arguments: [spaceID, spaceID]
             )
             for sourceID in unattachedAnnotationSourceIDs {
+                let promotedAnnotationIDs = try String.fetchAll(
+                    db,
+                    sql: "SELECT id FROM annotations WHERE space_id = ? AND source_id = ?",
+                    arguments: [spaceID, sourceID]
+                )
                 let standaloneSpaceID = try Self.createStandaloneSpaceForDetachedSource(
                     db: db,
                     sourceID: sourceID,
                     originSpaceID: spaceID
                 )
                 try db.execute(
-                    sql: "UPDATE annotations SET space_id = ? WHERE space_id = ? AND source_id = ?",
-                    arguments: [standaloneSpaceID, spaceID, sourceID]
+                    sql: "UPDATE annotations SET space_id = ?, updated_at = ? WHERE space_id = ? AND source_id = ?",
+                    arguments: [standaloneSpaceID, now, spaceID, sourceID]
+                )
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingSpace, recordID: standaloneSpaceID),
+                    at: now
+                )
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .spaceSource,
+                        recordID: SyncRecordKey.spaceSourceID(spaceID: standaloneSpaceID, sourceID: sourceID)
+                    ),
+                    at: now
+                )
+                for annotationID in promotedAnnotationIDs {
+                    try Self.recordLocalSyncUpsert(
+                        in: db,
+                        key: SyncRecordKey(type: .annotation, recordID: annotationID),
+                        at: now
+                    )
+                }
+                try Self.recordReassignedAnnotationTagLinksForSync(
+                    annotationIDs: promotedAnnotationIDs,
+                    in: db,
+                    at: now
                 )
             }
+
+            let cascadingSourceIDs = try String.fetchAll(
+                db,
+                sql: "SELECT source_id FROM space_sources WHERE space_id = ?",
+                arguments: [spaceID]
+            )
+            let cascadingAnnotationIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM annotations WHERE space_id = ?",
+                arguments: [spaceID]
+            )
+            let cascadingTagLinks = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT l.annotation_id, l.tag_id
+                    FROM annotation_tag_links l
+                    JOIN annotations a ON a.id = l.annotation_id
+                    WHERE a.space_id = ?
+                    """,
+                arguments: [spaceID]
+            )
+            let cascadingHistoryIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM reading_history WHERE space_id = ?",
+                arguments: [spaceID]
+            )
+            let hadProgress = try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM reading_progress WHERE space_id = ?)",
+                arguments: [spaceID]
+            ) ?? false
 
             try db.execute(
                 sql: "DELETE FROM reading_spaces WHERE id = ?",
                 arguments: [spaceID]
             )
+
+            for row in cascadingTagLinks {
+                let annotationID: String = row["annotation_id"]
+                let tagID: String = row["tag_id"]
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: tagID)
+                    ),
+                    at: now
+                )
+            }
+            for annotationID in cascadingAnnotationIDs {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .annotation, recordID: annotationID),
+                    at: now
+                )
+            }
+            for historyID in cascadingHistoryIDs {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .readingHistory, recordID: historyID),
+                    at: now
+                )
+            }
+            for sourceID in cascadingSourceIDs {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .spaceSource,
+                        recordID: SyncRecordKey.spaceSourceID(spaceID: spaceID, sourceID: sourceID)
+                    ),
+                    at: now
+                )
+            }
+            if hadProgress {
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .readingProgress, recordID: spaceID),
+                    at: now
+                )
+            }
+            try Self.recordLocalSyncDelete(
+                in: db,
+                key: SyncRecordKey(type: .readingSpace, recordID: spaceID),
+                at: now
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     private static func createStandaloneSpaceForDetachedSource(
@@ -389,16 +613,35 @@ extension LibraryDatabase {
         return standaloneSpaceID
     }
 
+    private static func recordReassignedAnnotationTagLinksForSync(
+        annotationIDs: [String],
+        in db: Database,
+        at date: Date
+    ) throws {
+        for annotationID in annotationIDs {
+            let tagIDs = try String.fetchAll(
+                db,
+                sql: "SELECT tag_id FROM annotation_tag_links WHERE annotation_id = ?",
+                arguments: [annotationID]
+            )
+            for tagID in tagIDs {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: SyncRecordKey.tagLinkID(annotationID: annotationID, tagID: tagID)
+                    ),
+                    at: date
+                )
+            }
+        }
+    }
+
     private static var deskLifecycleEncoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 
     private static var deskLifecycleDecoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 }

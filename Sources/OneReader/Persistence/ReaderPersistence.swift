@@ -55,6 +55,15 @@ extension LibraryDatabase {
                     arguments: [openedAt, openedAt, id]
                 )
             }
+            if title != nil || isFavorite != nil || openedAt != nil {
+                try Self.recordLocalSyncUpsert(
+                    in: db,
+                    key: SyncRecordKey(type: .readingSpace, recordID: id)
+                )
+            }
+        }
+        if title != nil || isFavorite != nil || openedAt != nil {
+            notifyLocalSyncMutation()
         }
     }
 
@@ -71,7 +80,12 @@ extension LibraryDatabase {
                 sql: "UPDATE sources SET is_favorite = ?, updated_at = ? WHERE id = ?",
                 arguments: [isFavorite, Date.now, id]
             )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .source, recordID: id)
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     func saveAnnotation(_ annotation: Annotation) throws {
@@ -124,7 +138,13 @@ extension LibraryDatabase {
                     annotation.updatedAt,
                 ]
             )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .annotation, recordID: annotation.id),
+                at: annotation.updatedAt
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     func fetchAnnotations(
@@ -161,7 +181,13 @@ extension LibraryDatabase {
     }
 
     func deleteAnnotation(id: String, spaceID: String) throws {
+        var didDelete = false
         try pool.write { db in
+            let tagIDs = try String.fetchAll(
+                db,
+                sql: "SELECT tag_id FROM annotation_tag_links WHERE annotation_id = ?",
+                arguments: [id]
+            )
             try db.execute(
                 sql: """
                     DELETE FROM annotations
@@ -170,6 +196,28 @@ extension LibraryDatabase {
                     """,
                 arguments: [id, spaceID, spaceID]
             )
+            if db.changesCount > 0 {
+                didDelete = true
+                let now = Date.now
+                for tagID in tagIDs {
+                    try Self.recordLocalSyncDelete(
+                        in: db,
+                        key: SyncRecordKey(
+                            type: .annotationTagLink,
+                            recordID: SyncRecordKey.tagLinkID(annotationID: id, tagID: tagID)
+                        ),
+                        at: now
+                    )
+                }
+                try Self.recordLocalSyncDelete(
+                    in: db,
+                    key: SyncRecordKey(type: .annotation, recordID: id),
+                    at: now
+                )
+            }
+        }
+        if didDelete {
+            notifyLocalSyncMutation()
         }
     }
 
@@ -236,7 +284,13 @@ extension LibraryDatabase {
                     """,
                 arguments: [spaceID, progress.schemaVersion, payload, progress.lastActiveAt]
             )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .readingProgress, recordID: spaceID),
+                at: progress.lastActiveAt
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     func fetchReadingProgress(spaceID: String) throws -> ReadingProgress {
@@ -315,7 +369,13 @@ extension LibraryDatabase {
                     """,
                 arguments: [entry.spaceID, entry.spaceID]
             )
+            try Self.recordLocalSyncUpsert(
+                in: db,
+                key: SyncRecordKey(type: .readingHistory, recordID: entry.id),
+                at: entry.openedAt
+            )
         }
+        notifyLocalSyncMutation()
     }
 
     func fetchReadingHistory(
@@ -490,15 +550,10 @@ extension LibraryDatabase {
     }
 
     private static var readerEncoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 
     private static var readerDecoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 }
