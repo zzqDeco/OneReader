@@ -1269,7 +1269,7 @@ struct SyncMergeEngine: Sendable {
                     sql: "DELETE FROM space_sources WHERE space_id = ? AND source_id = ?",
                     arguments: [spaceID, sourceID]
                 )
-                try pruneSourceFromReadingProgress(
+                try invalidateRoutesAndPruneProgressForRemovedSource(
                     sourceID: sourceID,
                     spaceIDs: [spaceID],
                     in: db,
@@ -1333,9 +1333,10 @@ struct SyncMergeEngine: Sendable {
                     """,
                 arguments: [tombstone.deletedAt, tombstone.key.recordID]
             )
-            try pruneSourceFromReadingProgress(
+            try invalidateRoutesAndPruneProgressForRemovedSource(
                 sourceID: tombstone.key.recordID,
-                spaceIDs: nil,
+                spaceIDs: spaceIDs,
+                scanAllSpaces: true,
                 in: db,
                 result: &result
             )
@@ -1436,43 +1437,68 @@ struct SyncMergeEngine: Sendable {
         }
     }
 
-    private func pruneSourceFromReadingProgress(
+    private func invalidateRoutesAndPruneProgressForRemovedSource(
         sourceID: String,
-        spaceIDs: [String]?,
+        spaceIDs: [String],
+        scanAllSpaces: Bool = false,
         in db: Database,
         result: inout SyncApplyResult
     ) throws {
-        let rows: [Row]
-        if let spaceIDs {
-            var fetched: [Row] = []
-            for spaceID in spaceIDs {
-                if let row = try Row.fetchOne(
-                    db,
-                    sql: "SELECT space_id, payload_json FROM reading_progress WHERE space_id = ?",
-                    arguments: [spaceID]
-                ) {
-                    fetched.append(row)
+        var affectedSpaces = Set(spaceIDs)
+
+        if scanAllSpaces {
+            let graphRows = try Row.fetchAll(db, sql: "SELECT space_id, payload_json FROM reading_graphs")
+            for row in graphRows {
+                let spaceID: String = row["space_id"]
+                let payloadData: Data = row["payload_json"]
+                if let graph = try? LibraryDatabase.syncJSONDecoder.decode(ReadingGraph.self, from: payloadData),
+                   graph.sourceSnapshots.contains(where: { $0.sourceID == sourceID }) {
+                    affectedSpaces.insert(spaceID)
                 }
             }
-            rows = fetched
-        } else {
-            rows = try Row.fetchAll(db, sql: "SELECT space_id, payload_json FROM reading_progress")
+            let allProgressRows = try Row.fetchAll(db, sql: "SELECT space_id, payload_json FROM reading_progress")
+            for row in allProgressRows {
+                let spaceID: String = row["space_id"]
+                let payloadData: Data = row["payload_json"]
+                if let progress = try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: payloadData),
+                   progress.sourcePositions[sourceID] != nil || progress.sourceRoles[sourceID] != nil {
+                    affectedSpaces.insert(spaceID)
+                }
+            }
         }
 
-        for row in rows {
-            let spaceID: String = row["space_id"]
-            let payloadData: Data = row["payload_json"]
-            guard var progress = try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: payloadData) else {
-                continue
+        for spaceID in affectedSpaces {
+            // Match `LibraryDatabase.commitRemoval`: invalidate device-local reading graphs/plans
+            // and reset graph/unit activation so deleted source units never remain selectable.
+            try db.execute(sql: "DELETE FROM reading_plans WHERE space_id = ?", arguments: [spaceID])
+            try db.execute(sql: "DELETE FROM reading_graphs WHERE space_id = ?", arguments: [spaceID])
+
+            if let row = try Row.fetchOne(
+                db,
+                sql: "SELECT payload_json FROM reading_progress WHERE space_id = ?",
+                arguments: [spaceID]
+            ) {
+                let payloadData: Data = row["payload_json"]
+                if var progress = try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: payloadData) {
+                    let hadPosition = progress.sourcePositions.removeValue(forKey: sourceID) != nil
+                    let hadRole = progress.sourceRoles.removeValue(forKey: sourceID) != nil
+                    let hadRoute = progress.graphVersion != nil
+                        || progress.currentUnitID != nil
+                        || progress.currentPlanStepID != nil
+                        || !progress.units.isEmpty
+                    if hadPosition || hadRole || hadRoute {
+                        progress.graphVersion = nil
+                        progress.currentUnitID = nil
+                        progress.currentPlanStepID = nil
+                        progress.units = [:]
+                        let encoded = try LibraryDatabase.syncJSONEncoder.encode(progress)
+                        try db.execute(
+                            sql: "UPDATE reading_progress SET payload_json = ? WHERE space_id = ?",
+                            arguments: [encoded, spaceID]
+                        )
+                    }
+                }
             }
-            let hadPosition = progress.sourcePositions.removeValue(forKey: sourceID) != nil
-            let hadRole = progress.sourceRoles.removeValue(forKey: sourceID) != nil
-            guard hadPosition || hadRole else { continue }
-            let encoded = try LibraryDatabase.syncJSONEncoder.encode(progress)
-            try db.execute(
-                sql: "UPDATE reading_progress SET payload_json = ? WHERE space_id = ?",
-                arguments: [encoded, spaceID]
-            )
             result.affectedSpaceIDs.insert(spaceID)
         }
     }

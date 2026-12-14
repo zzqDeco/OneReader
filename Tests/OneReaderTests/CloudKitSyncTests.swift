@@ -1940,6 +1940,244 @@ final class CloudKitSyncTests: XCTestCase {
         await modelA.syncCoordinator?.stop()
         await modelB.syncCoordinator?.stop()
     }
+
+    // MARK: - 15. Round-4 Regression Tests
+
+    func testCloudKitEntitlementPlistFlagParserHandlesStringsBooleansAndNumbers() {
+        XCTAssertTrue(CloudKitEntitlementChecker.parsePlistBooleanFlag("YES"))
+        XCTAssertTrue(CloudKitEntitlementChecker.parsePlistBooleanFlag(" yes "))
+        XCTAssertTrue(CloudKitEntitlementChecker.parsePlistBooleanFlag("true"))
+        XCTAssertTrue(CloudKitEntitlementChecker.parsePlistBooleanFlag("1"))
+        XCTAssertTrue(CloudKitEntitlementChecker.parsePlistBooleanFlag(true))
+        XCTAssertTrue(CloudKitEntitlementChecker.parsePlistBooleanFlag(NSNumber(value: 1)))
+
+        XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag("NO"))
+        XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag("false"))
+        XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag("0"))
+        XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag("$(ONEREADER_CLOUDKIT_ENABLED)"))
+        XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag(false))
+        XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag(NSNumber(value: 0)))
+        XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag(nil))
+    }
+
+    @MainActor
+    func testRemovingLastSourceInOpenSpaceCancelsInFlightContentLoadAndLeavesEmptyState() async throws {
+        let server = InMemoryCloudSyncServer()
+        let rootA = try makeTempDir(prefix: "cancel-open-a")
+        let rootB = try makeTempDir(prefix: "cancel-open-b")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let modelA = AppModel(
+            libraryRootURL: rootA,
+            syncTransportFactory: { db in
+                InMemoryCloudSyncTransport(server: server, database: db, storagePolicy: policy)
+            },
+            automaticBootstrap: false
+        )
+        let modelB = AppModel(
+            libraryRootURL: rootB,
+            syncTransportFactory: { db in
+                InMemoryCloudSyncTransport(server: server, database: db, storagePolicy: policy)
+            },
+            automaticBootstrap: false
+        )
+        await modelA.bootstrap()
+        await modelB.bootstrap()
+
+        let fixtureDir = try makeTempDir(prefix: "cancel-open-files")
+        let doc = try makeFile(in: fixtureDir, name: "OnlyDoc.md", contents: "# Only\nWill be deleted mid-load.\n")
+        let libA = try XCTUnwrap(modelA.managedLibrary)
+        let imp = try await libA.importLocalSource(at: doc)
+        try modelA.reloadLibraryState()
+
+        await modelA.syncCoordinator?.setEnabled(true)
+        await modelB.syncCoordinator?.setEnabled(true)
+
+        // Start opening the Space & its only source (launching async `contentTask`),
+        // then immediately remove the source remotely BEFORE `contentTask` publishes!
+        modelB.openSpace(imp.space.id)
+        XCTAssertEqual(modelB.selectedSourceID, imp.source.id)
+
+        let dbB = try XCTUnwrap(modelB.database)
+        let mergeB = SyncMergeEngine(database: dbB, storagePolicy: policy)
+        let deletionApply = try mergeB.apply(batch: SyncRemoteBatch(deletes: [
+            SyncTombstone(
+                key: SyncRecordKey(type: .source, recordID: imp.source.id),
+                deletedAt: Date.now.addingTimeInterval(2),
+                deviceID: "device-a"
+            )
+        ]))
+        try modelB.reloadLibraryState(preservingSelection: true)
+        modelB.reconcileOpenSourceAfterSync(
+            previousOpenSnapshotID: imp.snapshot.id,
+            newlyMaterializedSnapshotIDs: deletionApply.newlyMaterializedSnapshotIDs
+        )
+
+        // Allow any cancelled or suspended load task to finish unwinding.
+        try await Task.sleep(nanoseconds: 250_000_000)
+
+        XCTAssertNil(modelB.selectedSourceID)
+        XCTAssertNil(modelB.presentationDocument, "Cancelled load for removed last source must never publish .ready(document)")
+        XCTAssertNil(modelB.adapterPlan)
+        XCTAssertTrue(modelB.contentNodes.isEmpty)
+        if case .empty = modelB.presentationState {
+            // Expected clean empty state.
+        } else {
+            XCTFail("Expected .empty presentationState after removing last source, got \(modelB.presentationState)")
+        }
+
+        await modelA.syncCoordinator?.stop()
+        await modelB.syncCoordinator?.stop()
+    }
+
+    func testRemoteSourceDeletionInvalidatesLocalReadingGraphsPlansAndRouteActivation() async throws {
+        let (db, lib) = try makeTestLibrary(name: "invalidate-route-on-delete")
+        let fixtureDir = try makeTempDir(prefix: "invalidate-route-files")
+        let doc1 = try makeFile(in: fixtureDir, name: "KeepRoute.md", contents: "# Keep\nBody 1.\n")
+        let doc2 = try makeFile(in: fixtureDir, name: "DropRoute.md", contents: "# Drop\nBody 2.\n")
+        let imp1 = try await lib.importLocalSource(at: doc1)
+        let imp2 = try await lib.importLocalSource(at: doc2, intoSpaceID: imp1.space.id)
+
+        let now = Date.now
+        let unit2 = ReadingUnit(
+            id: "unit-drop-2",
+            title: "Drop Chapter",
+            summary: "Deleted source unit",
+            fragments: [
+                SourceFragment(
+                    id: "frag-2",
+                    sourceID: imp2.source.id,
+                    locator: Locator(sourceID: imp2.source.id, snapshotID: imp2.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"]),
+                    role: .evidence,
+                    label: "Drop"
+                )
+            ],
+            relations: [],
+            estimatedMinutes: 5,
+            importance: 0.8,
+            confidence: 0.9,
+            sourceOrder: 0,
+            preferredPresentation: .markdown
+        )
+        let graph = ReadingGraph(
+            id: "graph-local-1",
+            version: "v-local-1",
+            title: "Combined Route",
+            sourceSnapshots: [imp1.snapshot, imp2.snapshot],
+            units: [unit2],
+            mapperID: "test",
+            mapperVersion: "1",
+            generatedAt: now
+        )
+        let plan = ReadingPlanDraft(
+            id: "plan-local-1",
+            schemaVersion: ReadingPlanDraft.currentSchemaVersion,
+            graphID: graph.id,
+            graphVersion: graph.version,
+            goal: ReadingGoal.systematic.rawValue,
+            orderedUnitIDs: [unit2.id],
+            reasons: [unit2.id: "review"],
+            createdAt: now
+        )
+        try db.saveReadingStructureForTesting(graph: graph, plan: plan, spaceID: imp1.space.id)
+
+        let progress = ReadingProgress(
+            graphVersion: graph.version,
+            activeGoal: .systematic,
+            currentUnitID: unit2.id,
+            currentPlanStepID: unit2.id,
+            units: [unit2.id: UnitProgress(unitID: unit2.id, state: .completed, fraction: 1.0, updatedAt: now)],
+            lastActiveAt: now
+        )
+        try db.saveReadingProgress(progress, spaceID: imp1.space.id)
+
+        // Apply remote source deletion for Source 2.
+        let engine = SyncMergeEngine(database: db)
+        let applyResult = try engine.apply(batch: SyncRemoteBatch(deletes: [
+            SyncTombstone(
+                key: SyncRecordKey(type: .source, recordID: imp2.source.id),
+                deletedAt: now.addingTimeInterval(5),
+                deviceID: "device-remote"
+            )
+        ]))
+        XCTAssertTrue(applyResult.affectedSpaceIDs.contains(imp1.space.id))
+
+        // Local graphs, plans, and route activation MUST be cleared so deleted source units vanish!
+        XCTAssertNil(try db.latestReadingPlan(spaceID: imp1.space.id))
+        XCTAssertNil(try db.readingGraph(id: graph.id))
+        let afterProgress = try db.fetchReadingProgress(spaceID: imp1.space.id)
+        XCTAssertNil(afterProgress.graphVersion)
+        XCTAssertNil(afterProgress.currentUnitID)
+        XCTAssertNil(afterProgress.currentPlanStepID)
+        XCTAssertTrue(afterProgress.units.isEmpty)
+    }
+
+    func testSingleFileBlobInstallRejectsUnderstatedSizeExceedingLimitOrCapacityReserve() throws {
+        let root = try makeTempDir(prefix: "singlefile-limit")
+        let layout = ApplicationSupportLayout(rootURL: root)
+        try FileManager.default.createDirectory(at: layout.sourcesURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: layout.stagingURL, withIntermediateDirectories: true)
+
+        let payloadFile = root.appendingPathComponent("big-single.txt")
+        let actualBytes = Data(repeating: 0x41, count: 4_096)
+        try actualBytes.write(to: payloadFile)
+        let digest = try LocalSourceInspector.digestFile(payloadFile).digest
+
+        // Craft an untrusted blob whose declared `uncompressedByteCount` severely understates
+        // the real 4,096-byte file as just 16 bytes, while matching SHA-256 digests.
+        let understatedBlob = SyncSnapshotBlobPayload(
+            digest: digest,
+            revisionKind: .contentDigest,
+            archiveFormat: .singleFile,
+            entryRelativePath: "payload",
+            uncompressedByteCount: 16,
+            archiveSHA256: digest
+        )
+
+        // 1. Actual byte count exceeds configured archive size limit -> reject BEFORE copy!
+        let smallLimitPolicy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 }
+        )
+        let strictLimitArchiver = SnapshotBlobArchiver(
+            layout: layout,
+            storagePolicy: smallLimitPolicy,
+            maximumArchiveBytes: 1_024
+        )
+        XCTAssertThrowsError(try strictLimitArchiver.install(blob: understatedBlob, from: payloadFile)) { error in
+            if case SyncError.blobArchiveLimitExceeded = error {
+                // Expected rejection based on actual file size.
+            } else {
+                XCTFail("Expected SyncError.blobArchiveLimitExceeded, got \(error)")
+            }
+        }
+        XCTAssertFalse(strictLimitArchiver.hasVerifiedLocalBlob(digest: digest))
+
+        // 2. Actual byte count breaches free-space reserve despite small declared size -> reject BEFORE copy!
+        let tightDiskPolicy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 2_048,
+            capacityProvider: { _ in 3_072 } // Enough for declared 16B + 2048B reserve, NOT for real 4096B!
+        )
+        let tightDiskArchiver = SnapshotBlobArchiver(
+            layout: layout,
+            storagePolicy: tightDiskPolicy,
+            maximumArchiveBytes: 1024 * 1024
+        )
+        XCTAssertThrowsError(try tightDiskArchiver.install(blob: understatedBlob, from: payloadFile)) { error in
+            if case LibraryStorageError.insufficientFreeSpace = error {
+                // Expected capacity rejection based on actual file size.
+            } else {
+                XCTFail("Expected LibraryStorageError.insufficientFreeSpace, got \(error)")
+            }
+        }
+        XCTAssertFalse(tightDiskArchiver.hasVerifiedLocalBlob(digest: digest))
+    }
 }
 
 private actor BlockingFetchTestTransport: CloudSyncTransport {

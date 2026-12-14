@@ -46,7 +46,9 @@ enum CloudKitEntitlementChecker {
             reason: "当前为 ad-hoc / 未配置 CloudKit 容器的 macOS 构建；需使用付费 Apple 开发者账号并开启容器 \(containerID) 后启用原生 iCloud 同步。"
         )
 #else
-        let infoEnabled = (Bundle.main.object(forInfoDictionaryKey: "OneReaderCloudKitEnabled") as? Bool) ?? false
+        let infoEnabled = parsePlistBooleanFlag(
+            Bundle.main.object(forInfoDictionaryKey: "OneReaderCloudKitEnabled")
+        )
         guard infoEnabled, hasEmbeddedCloudKitProvisioning(containerID: containerID) else {
             return .missingEntitlement(
                 reason: "当前 iOS 构建未包含付费 Apple 开发者团队的 iCloud CloudKit 授权；使用付费团队签名并启用容器 \(containerID) 后即可开启同步。"
@@ -54,6 +56,26 @@ enum CloudKitEntitlementChecker {
         }
         return .available(containerID: containerID)
 #endif
+    }
+
+    /// Parses boolean feature flags stored in `Info.plist` either as native `<true/>`/`<false/>`
+    /// booleans or Xcode build-setting string expansions (`"YES"` / `"NO"` / `"true"` / `"1"`).
+    static func parsePlistBooleanFlag(_ rawValue: Any?) -> Bool {
+        if let boolValue = rawValue as? Bool {
+            return boolValue
+        }
+        if let numberValue = rawValue as? NSNumber {
+            return numberValue.boolValue
+        }
+        if let stringValue = rawValue as? String {
+            switch stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "yes", "true", "1":
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
 #if os(iOS)

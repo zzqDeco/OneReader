@@ -2953,6 +2953,8 @@ final class AppModel: ObservableObject {
             if let nextSourceID = spaceSourceIDs.first {
                 openSource(nextSourceID, locator: nil, captureOutgoingPosition: false)
             } else {
+                contentTask?.cancel()
+                contentGeneration = UUID()
                 selectedSourceID = nil
                 annotationPreviewSnapshotID = nil
                 adapterPlan = nil
@@ -2961,6 +2963,9 @@ final class AppModel: ObservableObject {
                 currentObservation = nil
                 currentSelection = nil
                 currentPositionLocator = nil
+                ocrController.reset()
+                ocrTextSelectionEnabled = false
+                ocrDisplayRevision = nil
             }
             return
         }

@@ -5,13 +5,16 @@ import ZIPFoundation
 struct SnapshotBlobArchiver: Sendable {
     let layout: ApplicationSupportLayout
     let storagePolicy: LibraryStoragePolicy
+    let maximumArchiveBytes: Int64
 
     init(
         layout: ApplicationSupportLayout,
-        storagePolicy: LibraryStoragePolicy = .production
+        storagePolicy: LibraryStoragePolicy = .production,
+        maximumArchiveBytes: Int64 = SyncConfiguration.maximumArchiveBytes
     ) {
         self.layout = layout
         self.storagePolicy = storagePolicy
+        self.maximumArchiveBytes = maximumArchiveBytes
     }
 
     static func isValidHexDigest(_ digest: String) -> Bool {
@@ -226,7 +229,7 @@ struct SnapshotBlobArchiver: Sendable {
             throw SyncError.invalidRecord("快照资产摘要格式无效")
         }
         guard blob.uncompressedByteCount >= 0,
-              blob.uncompressedByteCount <= SyncConfiguration.maximumArchiveBytes else {
+              blob.uncompressedByteCount <= maximumArchiveBytes else {
             throw SyncError.blobArchiveLimitExceeded("声明体积超出安全限制")
         }
         guard fileManager.fileExists(atPath: assetFileURL.path) else {
@@ -238,19 +241,23 @@ struct SnapshotBlobArchiver: Sendable {
             return try Self.canonicalManagedRelativePath(forDigest: blob.digest)
         }
 
-        let availableBytes = try storagePolicy.availableCapacity(at: layout.rootURL)
-        if availableBytes - blob.uncompressedByteCount < storagePolicy.minimumFreeCapacity {
-            throw LibraryStorageError.insufficientFreeSpace(
-                required: blob.uncompressedByteCount + storagePolicy.minimumFreeCapacity,
-                available: availableBytes
-            )
-        }
-
         let actualArchive = try LocalSourceInspector.digestFile(assetFileURL)
         guard actualArchive.digest == blob.archiveSHA256 else {
             throw SyncError.blobDigestMismatch(
                 expected: blob.archiveSHA256,
                 actual: actualArchive.digest
+            )
+        }
+        guard actualArchive.byteCount <= maximumArchiveBytes else {
+            throw SyncError.blobArchiveLimitExceeded("快照资产实际体积超出安全限制")
+        }
+
+        let requiredBytes = max(blob.uncompressedByteCount, actualArchive.byteCount)
+        let availableBytes = try storagePolicy.availableCapacity(at: layout.rootURL)
+        if availableBytes - requiredBytes < storagePolicy.minimumFreeCapacity {
+            throw LibraryStorageError.insufficientFreeSpace(
+                required: requiredBytes + storagePolicy.minimumFreeCapacity,
+                available: availableBytes
             )
         }
 
@@ -274,6 +281,7 @@ struct SnapshotBlobArchiver: Sendable {
             try extractSafeZip(
                 from: assetFileURL,
                 to: stagingContainer,
+                availableBytes: availableBytes,
                 fileManager: fileManager
             )
         }
@@ -314,6 +322,7 @@ struct SnapshotBlobArchiver: Sendable {
     private func extractSafeZip(
         from zipURL: URL,
         to destinationRoot: URL,
+        availableBytes: Int64,
         fileManager: FileManager
     ) throws {
         let archive = try Archive(url: zipURL, accessMode: .read)
@@ -358,8 +367,14 @@ struct SnapshotBlobArchiver: Sendable {
             do {
                 _ = try archive.extract(entry, skipCRC32: false) { chunk in
                     totalExtractedBytes += Int64(chunk.count)
-                    guard totalExtractedBytes <= SyncConfiguration.maximumArchiveBytes else {
-                        throw SyncError.blobArchiveLimitExceeded("解压字节超出 512 MiB 上限")
+                    guard totalExtractedBytes <= maximumArchiveBytes else {
+                        throw SyncError.blobArchiveLimitExceeded("解压字节超出安全上限")
+                    }
+                    if availableBytes - totalExtractedBytes < storagePolicy.minimumFreeCapacity {
+                        throw LibraryStorageError.insufficientFreeSpace(
+                            required: totalExtractedBytes + storagePolicy.minimumFreeCapacity,
+                            available: availableBytes
+                        )
                     }
                     try handle.write(contentsOf: chunk)
                 }
