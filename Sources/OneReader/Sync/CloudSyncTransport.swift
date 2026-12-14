@@ -49,13 +49,48 @@ enum CloudKitEntitlementChecker {
         let infoEnabled = parsePlistBooleanFlag(
             Bundle.main.object(forInfoDictionaryKey: "OneReaderCloudKitEnabled")
         )
-        guard infoEnabled, hasEmbeddedCloudKitProvisioning(containerID: containerID) else {
-            return .missingEntitlement(
-                reason: "当前 iOS 构建未包含付费 Apple 开发者团队的 iCloud CloudKit 授权；使用付费团队签名并启用容器 \(containerID) 后即可开启同步。"
-            )
-        }
-        return .available(containerID: containerID)
+        return evaluateIOSAvailability(
+            infoEnabled: infoEnabled,
+            embeddedProfile: loadEmbeddedProvisioningProfile(),
+            containerID: containerID
+        )
 #endif
+    }
+
+    enum EmbeddedProvisioningProfile: Equatable, Sendable {
+        /// No `embedded.mobileprovision` in bundle (standard for App Store downloads per
+        /// Apple TN3125, where App Store Connect validates and re-signs entitlements).
+        case absent
+        /// An `embedded.mobileprovision` file exists in the bundle but could not be read.
+        case unreadable
+        /// Decoded contents of `embedded.mobileprovision` (Development / Personal Team / Ad-Hoc / TestFlight).
+        case present(String)
+    }
+
+    static func evaluateIOSAvailability(
+        infoEnabled: Bool,
+        embeddedProfile: EmbeddedProvisioningProfile,
+        containerID: String
+    ) -> SyncAvailability {
+        let missing = SyncAvailability.missingEntitlement(
+            reason: "当前 iOS 构建未包含付费 Apple 开发者团队的 iCloud CloudKit 授权；使用付费团队签名并启用容器 \(containerID) 后即可开启同步。"
+        )
+        guard infoEnabled else {
+            return missing
+        }
+        switch embeddedProfile {
+        case .absent:
+            // Per Apple TN3125, App Store downloads strip `embedded.mobileprovision` and
+            // rely on Apple's ingestion signing against the build's CloudKit entitlements.
+            return .available(containerID: containerID)
+        case .unreadable:
+            return missing
+        case .present(let content):
+            let authorized = content.contains("com.apple.developer.icloud-services")
+                && content.contains("CloudKit")
+                && (content.contains(containerID) || content.contains("iCloud.*"))
+            return authorized ? .available(containerID: containerID) : missing
+        }
     }
 
     /// Parses boolean feature flags stored in `Info.plist` either as native `<true/>`/`<false/>`
@@ -79,15 +114,15 @@ enum CloudKitEntitlementChecker {
     }
 
 #if os(iOS)
-    private static func hasEmbeddedCloudKitProvisioning(containerID: String) -> Bool {
-        guard let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
-              let rawData = try? Data(contentsOf: profileURL),
-              let content = String(data: rawData, encoding: .isoLatin1) else {
-            return false
+    private static func loadEmbeddedProvisioningProfile() -> EmbeddedProvisioningProfile {
+        guard let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") else {
+            return .absent
         }
-        return content.contains("com.apple.developer.icloud-services")
-            && content.contains("CloudKit")
-            && (content.contains(containerID) || content.contains("iCloud.*"))
+        guard let rawData = try? Data(contentsOf: profileURL),
+              let content = String(data: rawData, encoding: .isoLatin1) else {
+            return .unreadable
+        }
+        return .present(content)
     }
 #endif
 }

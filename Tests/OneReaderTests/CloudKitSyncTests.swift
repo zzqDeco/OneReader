@@ -1958,6 +1958,49 @@ final class CloudKitSyncTests: XCTestCase {
         XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag(false))
         XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag(NSNumber(value: 0)))
         XCTAssertFalse(CloudKitEntitlementChecker.parsePlistBooleanFlag(nil))
+
+        let containerID = SyncConfiguration.defaultContainerID
+        // Default non-CloudKit build (ONEREADER_CLOUDKIT_ENABLED=NO) stays safely unavailable.
+        XCTAssertFalse(
+            CloudKitEntitlementChecker.evaluateIOSAvailability(
+                infoEnabled: false,
+                embeddedProfile: .absent,
+                containerID: containerID
+            ).isUsable
+        )
+        // App Store distribution omits `embedded.mobileprovision` per Apple TN3125 -> allowed when enabled!
+        XCTAssertEqual(
+            CloudKitEntitlementChecker.evaluateIOSAvailability(
+                infoEnabled: true,
+                embeddedProfile: .absent,
+                containerID: containerID
+            ),
+            .available(containerID: containerID)
+        )
+        // Personal Team / misconfigured embedded profile without CloudKit -> safely blocked!
+        XCTAssertFalse(
+            CloudKitEntitlementChecker.evaluateIOSAvailability(
+                infoEnabled: true,
+                embeddedProfile: .present("<plist><key>application-identifier</key></plist>"),
+                containerID: containerID
+            ).isUsable
+        )
+        XCTAssertFalse(
+            CloudKitEntitlementChecker.evaluateIOSAvailability(
+                infoEnabled: true,
+                embeddedProfile: .unreadable,
+                containerID: containerID
+            ).isUsable
+        )
+        // Paid Team Development/TestFlight profile authorizing CloudKit + container -> available!
+        XCTAssertEqual(
+            CloudKitEntitlementChecker.evaluateIOSAvailability(
+                infoEnabled: true,
+                embeddedProfile: .present("<key>com.apple.developer.icloud-services</key><array><string>CloudKit</string></array><string>\(containerID)</string>"),
+                containerID: containerID
+            ),
+            .available(containerID: containerID)
+        )
     }
 
     @MainActor
