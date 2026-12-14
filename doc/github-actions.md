@@ -76,8 +76,9 @@ enabled.
 commits disabled), and a strict `Native validation` check bound to the GitHub
 Actions app. The policy applies to administrators and disallows force pushes and
 deletion. Active rulesets restrict `release/v*` branch creation to elevated
-roles, make published `release/v*` branches and `v*` tags immutable (blocking
-updates, force pushes, and deletion), and restrict `v*` tag creation to elevated
-roles plus GitHub Actions release publication. Release CI still independently
-enforces the `origin/main` tip and metadata version gates; branch or tag
-protection does not replace that content gate.
+roles and make published `release/v*` branches and `v*` tags immutable (blocking
+updates, force pushes, and deletion); GitHub Actions release publication creates
+the permanent `v*` tag directly when a validated `release/vX.Y.Z` branch is
+pushed. Release CI still independently enforces the `origin/main` tip and
+metadata version gates; branch or tag protection does not replace that content
+gate.
