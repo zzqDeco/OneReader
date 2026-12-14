@@ -162,6 +162,14 @@ struct SyncMergeEngine: Sendable {
                 result.appliedCount += 1
             }
 
+            let batchDeletedTagIDs = Set(
+                orderedDeletes.compactMap { $0.key.type == .annotationTag ? $0.key.recordID : nil }
+                + orderedUpserts.compactMap {
+                    ($0.isDeleted && $0.key.type == .annotationTag) ? $0.key.recordID : nil
+                }
+            )
+            var batchUpsertedCanonicalTagLinks = Set<String>()
+
             // 2. Apply metadata upserts in topological dependency order.
             for envelope in orderedUpserts {
                 if envelope.isDeleted {
@@ -172,6 +180,8 @@ struct SyncMergeEngine: Sendable {
                     )
                     try applyDelete(
                         tombstone,
+                        upsertedCanonicalTagLinks: batchUpsertedCanonicalTagLinks,
+                        batchDeletedTagIDs: batchDeletedTagIDs,
                         in: db,
                         result: &result
                     )
@@ -206,6 +216,7 @@ struct SyncMergeEngine: Sendable {
                     payload: payload,
                     localDeviceID: localDeviceID,
                     tagIDRemap: &tagIDRemap,
+                    upsertedCanonicalTagLinks: &batchUpsertedCanonicalTagLinks,
                     in: db,
                     result: &result
                 )
@@ -233,7 +244,13 @@ struct SyncMergeEngine: Sendable {
 
             // 3. Apply explicit record deletions in reverse dependency order.
             for tombstone in orderedDeletes {
-                try applyDelete(tombstone, in: db, result: &result)
+                try applyDelete(
+                    tombstone,
+                    upsertedCanonicalTagLinks: batchUpsertedCanonicalTagLinks,
+                    batchDeletedTagIDs: batchDeletedTagIDs,
+                    in: db,
+                    result: &result
+                )
             }
         }
 
@@ -360,6 +377,7 @@ struct SyncMergeEngine: Sendable {
         payload: SyncPayload,
         localDeviceID: String,
         tagIDRemap: inout [String: String],
+        upsertedCanonicalTagLinks: inout Set<String>,
         in db: Database,
         result: inout SyncApplyResult
     ) throws -> UpsertOutcome {
@@ -1187,6 +1205,9 @@ struct SyncMergeEngine: Sendable {
                     """,
                 arguments: [link.annotationID, resolvedTagID]
             )
+            upsertedCanonicalTagLinks.insert(
+                SyncRecordKey.tagLinkID(annotationID: link.annotationID, tagID: resolvedTagID)
+            )
             try finishSyncedVersion(envelope: envelope, contentHash: incomingHash, in: db)
             return .applied
         }
@@ -1206,6 +1227,8 @@ struct SyncMergeEngine: Sendable {
 
     private func applyDelete(
         _ tombstone: SyncTombstone,
+        upsertedCanonicalTagLinks: Set<String> = [],
+        batchDeletedTagIDs: Set<String> = [],
         in db: Database,
         result: inout SyncApplyResult
     ) throws {
@@ -1229,11 +1252,57 @@ struct SyncMergeEngine: Sendable {
         switch tombstone.key.type {
         case .annotationTagLink:
             if let (annotationID, tagID) = SyncRecordKey.parseTagLinkID(tombstone.key.recordID) {
-                let canonicalTagID = try LibraryDatabase.resolveCanonicalTagID(tagID, in: db)
                 try db.execute(
-                    sql: "DELETE FROM annotation_tag_links WHERE annotation_id = ? AND tag_id IN (?, ?)",
-                    arguments: [annotationID, tagID, canonicalTagID]
+                    sql: "DELETE FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?",
+                    arguments: [annotationID, tagID]
                 )
+                let canonicalTagID = try LibraryDatabase.resolveCanonicalTagID(tagID, in: db)
+                if canonicalTagID != tagID {
+                    let canonicalLinkID = SyncRecordKey.tagLinkID(
+                        annotationID: annotationID,
+                        tagID: canonicalTagID
+                    )
+                    let canonicalLinkKey = SyncRecordKey(
+                        type: .annotationTagLink,
+                        recordID: canonicalLinkID
+                    )
+                    let upsertedInBatch = upsertedCanonicalTagLinks.contains(canonicalLinkID)
+                    let hasTagTombstone = try LibraryDatabase.syncTombstone(
+                        for: SyncRecordKey(type: .annotationTag, recordID: tagID),
+                        in: db
+                    ) != nil
+                    let aliasTagWasDeleted = batchDeletedTagIDs.contains(tagID) || hasTagTombstone
+                    let canonicalHasActiveOrNewerVersion: Bool = {
+                        if let version = try? LibraryDatabase.syncRecordVersion(for: canonicalLinkKey, in: db) {
+                            return version.updatedAt.timeIntervalSince1970
+                                >= tombstone.deletedAt.timeIntervalSince1970 - 0.0005
+                        }
+                        return false
+                    }()
+                    let canonicalHasPendingLocalUpsert = (try? Bool.fetchOne(
+                        db,
+                        sql: """
+                            SELECT EXISTS(
+                                SELECT 1 FROM sync_pending_changes
+                                WHERE record_type = ? AND record_id = ? AND change_kind = ?
+                            )
+                            """,
+                        arguments: [
+                            SyncRecordType.annotationTagLink.rawValue,
+                            canonicalLinkID,
+                            SyncChangeKind.upsert.rawValue,
+                        ]
+                    )) == true
+                    if !upsertedInBatch
+                        && !aliasTagWasDeleted
+                        && !canonicalHasActiveOrNewerVersion
+                        && !canonicalHasPendingLocalUpsert {
+                        try db.execute(
+                            sql: "DELETE FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?",
+                            arguments: [annotationID, canonicalTagID]
+                        )
+                    }
+                }
             }
         case .annotation:
             if let spaceID = try String.fetchOne(

@@ -115,33 +115,42 @@ extension AppModel {
         }
 
         // Automatically prepare deterministic adapter plans and rebuild local FTS5 search
-        // projections for snapshots whose immutable blobs just finished syncing.
-        guard let database, let adapterCoordinator = coordinator,
-              !result.newlyMaterializedSnapshotIDs.isEmpty else {
+        // projections only for active (latest) snapshots whose immutable blobs just finished syncing.
+        guard !result.newlyMaterializedSnapshotIDs.isEmpty else {
             return
         }
         let snapshotIDs = result.newlyMaterializedSnapshotIDs
         Task { [weak self] in
             guard let self else { return }
-            for snapshotID in snapshotIDs {
-                guard let snapshot = (try? database.fetchSnapshots())?.first(where: { $0.id == snapshotID }),
-                      let source = (try? database.fetchSources())?.first(where: { $0.id == snapshot.sourceID }),
-                      let spaceID = (try? database.spaceIDs(containing: source.id))?.first else {
-                    continue
-                }
-                let plan: AdapterPlan?
-                if let existing = try? database.fetchAdapterPlan(snapshotID: snapshotID) {
-                    plan = existing
-                } else {
-                    plan = try? await adapterCoordinator.prepare(
-                        sourceID: source.id,
-                        snapshotID: snapshot.id
-                    )
-                }
-                if let plan {
-                    self.startIndexing(plan: plan, spaceID: spaceID)
-                }
+            await self.indexNewlyMaterializedSyncSnapshots(snapshotIDs)
+        }
+    }
+
+    func indexNewlyMaterializedSyncSnapshots(_ snapshotIDs: [String]) async {
+        guard let database, let adapterCoordinator = coordinator else { return }
+        for snapshotID in snapshotIDs {
+            guard let snapshot = (try? database.fetchSnapshots())?.first(where: { $0.id == snapshotID }),
+                  let source = (try? database.fetchSources())?.first(where: { $0.id == snapshot.sourceID }),
+                  source.latestSnapshotID == snapshot.id,
+                  (try? database.spaceIDs(containing: source.id))?.first != nil else {
+                continue
             }
+            let plan: AdapterPlan?
+            if let existing = try? database.fetchAdapterPlan(snapshotID: snapshotID) {
+                plan = existing
+            } else {
+                plan = try? await adapterCoordinator.prepare(
+                    sourceID: source.id,
+                    snapshotID: snapshot.id
+                )
+            }
+            guard let plan,
+                  let currentSource = (try? database.fetchSources())?.first(where: { $0.id == source.id }),
+                  currentSource.latestSnapshotID == plan.snapshotID,
+                  let activeSpaceID = (try? database.spaceIDs(containing: source.id))?.first else {
+                continue
+            }
+            self.startIndexing(plan: plan, spaceID: activeSpaceID)
         }
     }
 }

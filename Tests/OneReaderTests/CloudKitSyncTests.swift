@@ -2178,6 +2178,129 @@ final class CloudKitSyncTests: XCTestCase {
         }
         XCTAssertFalse(tightDiskArchiver.hasVerifiedLocalBlob(digest: digest))
     }
+
+    // MARK: - 16. Round-5 Regression Tests
+
+    func testDeletingObsoleteAliasTagLinkPreservesCanonicalLinkWhenMergedOrUpsertedInBatch() async throws {
+        let (db, lib) = try makeTestLibrary(name: "preserve-canonical-link-delete")
+        let fixtureDir = try makeTempDir(prefix: "preserve-canonical-link-files")
+        let doc = try makeFile(in: fixtureDir, name: "MergeTag.md", contents: "# Merge\nPreserves canonical link.\n")
+        let imp = try await lib.importLocalSource(at: doc)
+
+        let t0 = Date.now.addingTimeInterval(-300)
+        let t1 = Date.now.addingTimeInterval(-200)
+        let t2 = Date.now.addingTimeInterval(-60)
+        let ann = Annotation(
+            id: "ann-merged-tag",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .highlight,
+            locator: Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "2"]),
+            anchorState: .current,
+            selectedText: "Preserves canonical link.",
+            createdAt: t0,
+            updatedAt: t0
+        )
+        try db.saveAnnotation(ann)
+
+        let engine = SyncMergeEngine(database: db)
+        // Step 1: Establish alias `tag-b -> tag-a` (both devices converged duplicate "Focus").
+        _ = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTag, recordID: "tag-a"),
+                updatedAt: t0,
+                modifiedByDeviceID: "dev-a",
+                payload: .annotationTag(SyncAnnotationTagPayload(id: "tag-a", name: "Focus", normalizedName: "focus", createdAt: t0, updatedAt: t0))
+            ),
+            SyncEnvelope(
+                key: SyncRecordKey(type: .annotationTag, recordID: "tag-b"),
+                updatedAt: t1,
+                modifiedByDeviceID: "dev-b",
+                payload: .annotationTag(SyncAnnotationTagPayload(id: "tag-b", name: "Focus", normalizedName: "focus", createdAt: t1, updatedAt: t1))
+            ),
+        ]))
+
+        // Step 2: Another device runs `renameNotesTag` merging `tag-b` into `tag-a` at t2,
+        // producing `UPSERT ann::tag-a` (with ann.updatedAt = t0) + `DELETE ann::tag-b` (t2).
+        _ = try engine.apply(batch: SyncRemoteBatch(
+            upserts: [
+                SyncEnvelope(
+                    key: SyncRecordKey(type: .annotationTagLink, recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: "tag-a")),
+                    updatedAt: t0,
+                    modifiedByDeviceID: "dev-b",
+                    payload: .annotationTagLink(SyncAnnotationTagLinkPayload(annotationID: ann.id, tagID: "tag-a"))
+                )
+            ],
+            deletes: [
+                SyncTombstone(
+                    key: SyncRecordKey(type: .annotationTagLink, recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: "tag-b")),
+                    deletedAt: t2,
+                    deviceID: "dev-b"
+                )
+            ]
+        ))
+
+        let fetchedAfterMerge = try await db.notesEntry(id: ann.id)
+        let entryAfterMerge = try XCTUnwrap(fetchedAfterMerge)
+        XCTAssertEqual(entryAfterMerge.tags.map(\.id), ["tag-a"], "Deleting obsolete alias link in a tag-merge batch must NOT remove canonical link")
+
+        // Step 3: Even in a subsequent batch, if `tag-b` itself was deleted (`renameNotesTag` tombstone),
+        // a late `DELETE ann::tag-b` must still preserve canonical `ann::tag-a`.
+        _ = try engine.apply(batch: SyncRemoteBatch(deletes: [
+            SyncTombstone(key: SyncRecordKey(type: .annotationTag, recordID: "tag-b"), deletedAt: t2.addingTimeInterval(10), deviceID: "dev-b"),
+            SyncTombstone(key: SyncRecordKey(type: .annotationTagLink, recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: "tag-b")), deletedAt: t2.addingTimeInterval(10), deviceID: "dev-b"),
+        ]))
+        let fetchedAfterTagDelete = try await db.notesEntry(id: ann.id)
+        let entryAfterTagDelete = try XCTUnwrap(fetchedAfterTagDelete)
+        XCTAssertEqual(entryAfterTagDelete.tags.map(\.id), ["tag-a"])
+    }
+
+    @MainActor
+    func testSyncAutoIndexingSkipsHistoricalSnapshotsAndPreservesCurrentSearchProjection() async throws {
+        let root = try makeTempDir(prefix: "sync-index-latest-only")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let model = AppModel(
+            libraryRootURL: root,
+            syncTransportFactory: { db in
+                InMemoryCloudSyncTransport(server: InMemoryCloudSyncServer(), database: db, storagePolicy: policy)
+            },
+            automaticBootstrap: false
+        )
+        await model.bootstrap()
+
+        let fixtureDir = try makeTempDir(prefix: "sync-index-files")
+        let doc = try makeFile(in: fixtureDir, name: "MultiRev.md", contents: "# V1\nLegacyHistoricalOnlyToken\n")
+        let lib = try XCTUnwrap(model.managedLibrary)
+        let db = try XCTUnwrap(model.database)
+        let impV1 = try await lib.importLocalSource(at: doc)
+
+        try "# V2\nActiveLatestRevisionToken\n".write(to: doc, atomically: true, encoding: .utf8)
+        let candidateV2 = try await lib.stageLocalRefresh(sourceID: impV1.source.id)
+        _ = try db.commitSnapshotRefreshAndInvalidateRuns(candidateV2.snapshot)
+        try model.reloadLibraryState()
+
+        // Invoke sync indexing with BOTH current v2 AND historical v1 (v1 arrives after v2).
+        await model.indexNewlyMaterializedSyncSnapshots([candidateV2.snapshot.id, impV1.snapshot.id])
+
+        // Wait for current v2 indexing to complete.
+        var foundLatest = false
+        for _ in 0..<40 {
+            let hits = (try? db.searchObservations(query: "ActiveLatestRevisionToken")) ?? []
+            if !hits.isEmpty {
+                foundLatest = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(foundLatest, "Current latest snapshot must remain indexed and searchable")
+        XCTAssertNil(try db.fetchAdapterPlan(snapshotID: impV1.snapshot.id), "Historical synced snapshot must not trigger adapter preparation or cancel latest indexing")
+        await model.syncCoordinator?.stop()
+    }
 }
 
 private actor BlockingFetchTestTransport: CloudSyncTransport {
