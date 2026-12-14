@@ -4,12 +4,12 @@
 
 `.github/workflows/ci.yml` runs for:
 
-- pushes to `main` and `dev`;
-- pull requests targeting `main` or `dev`;
+- pushes to `main`;
+- pull requests targeting `main`;
 - manual dispatch.
 
 Ordinary topic-branch pushes do not create duplicate hosted builds. Opening or
-updating the pull request provides the required hosted signal.
+updating a pull request against `main` provides the required hosted signal.
 
 The workflow uses commit-pinned official checkout and artifact actions, then
 delegates repository verification to `scripts/validate-native.sh`. The same
@@ -42,34 +42,42 @@ read-only and CI receives no Provider secret.
 
 ## Release
 
-`.github/workflows/release.yml` runs for annotated semantic-version tags and
-manual dry runs.
+`.github/workflows/release.yml` runs when a new immutable `release/vX.Y.Z`
+archive branch is pushed from verified `main`, or on manual dry runs
+(`workflow_dispatch`).
 
-For a tag release it rejects:
+For a release branch push it rejects:
 
-- tags not matching `vX.Y.Z`;
-- lightweight tags;
-- a tag, checkout, or `origin/main` tip that is not the exact same commit;
-- a version that does not match the app bundle metadata.
+- updates or force-pushes to an already-published `release/v*` branch;
+- branch names not matching canonical SemVer `release/vX.Y.Z`;
+- a release commit that does not exactly match the `origin/main` tip;
+- a version whose `vX.Y.Z` tag or GitHub Release already exists;
+- a version that does not match `Resources/Info.plist` (`CFBundleShortVersionString`).
 
-It repeats the authoritative native gate, then creates ad-hoc signed, sandboxed
-Developer Preview DMG and ZIP artifacts, SHA-256 sidecars, and a JSON manifest
-containing tag, exact commit, Swift/Xcode versions, dependency-lock digest,
-database/adapter/agent schemas, and signing/notarization state. Manual dispatch
-only uploads a dry-run bundle. Tag publication runs in a separate job with
-`contents: write`, refuses to overwrite an existing Release, and publishes an
-explicitly unnotarized prerelease.
+It repeats the authoritative native gate (`scripts/validate-native.sh`), then
+creates ad-hoc signed, sandboxed Developer Preview DMG and ZIP artifacts,
+SHA-256 sidecars, and a JSON manifest containing tag, exact commit, Swift/Xcode
+versions, dependency-lock digest, database/adapter/agent schemas, and
+signing/notarization state. Manual dispatch only uploads a dry-run bundle.
+Publication runs in a separate `ubuntu-latest` job with `contents: write`,
+re-verifies artifact checksums and archive immutability, creates the permanent
+annotated `vX.Y.Z` tag at the exact release SHA, refuses to overwrite an
+existing Release, and publishes an explicitly unnotarized prerelease.
 
 ## Repository settings
 
 The public remote is
 [`zzqDeco/OneReader`](https://github.com/zzqDeco/OneReader). It keeps `main` as
-the default branch, Issues and Projects enabled, Wiki disabled, and GitHub
-secret scanning plus push protection enabled.
+the default and sole ongoing development branch (`dev` is retired), Issues and
+Projects enabled, Wiki disabled, and GitHub secret scanning plus push protection
+enabled.
 
-`main` and `dev` both require pull requests and a strict `Native validation`
-check bound to the GitHub Actions app. The policy applies to administrators and
-disallows force pushes and deletion. Active `v*` tag rules restrict creation to
-elevated repository roles and make published version tags immutable. Release CI
-still independently requires an annotated semantic-version tag at the exact
-`origin/main` tip; branch or tag protection does not replace that content gate.
+`main` requires pull requests, linear history (`squash` or `rebase`; merge
+commits disabled), and a strict `Native validation` check bound to the GitHub
+Actions app. The policy applies to administrators and disallows force pushes and
+deletion. Active rulesets restrict `release/v*` branch creation to elevated
+roles, make published `release/v*` branches and `v*` tags immutable (blocking
+updates, force pushes, and deletion), and restrict `v*` tag creation to elevated
+roles plus GitHub Actions release publication. Release CI still independently
+enforces the `origin/main` tip and metadata version gates; branch or tag
+protection does not replace that content gate.

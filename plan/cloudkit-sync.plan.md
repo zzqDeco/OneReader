@@ -1,6 +1,6 @@
 # Native CloudKit Cross-Device Sync (v0.5.0 Direction A)
 
-Status: Active — Branch `feature/cloudkit-sync` from `dev` (`f5535f5`).
+Status: Delivered — PR #38 merged to `main` (`a82506e`).
 
 ## Goal
 
