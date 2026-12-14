@@ -17,7 +17,8 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 
 | Document | Purpose | Status |
 | --- | --- | --- |
-| [Native CloudKit sync](cloudkit-sync.plan.md) | Native `CKSyncEngine` cross-device full-library sync, Schema v15, SHA-256 blob assets, deterministic merge, and entitlement-safe UI | Active |
+| [Trunk-based main and release archives](trunk-based-release-workflow.plan.md) | Retire `dev`, enforce linear-history `main` PRs, and switch releases to immutable `release/vX.Y.Z` archive branches | Active |
+| [Native CloudKit sync](cloudkit-sync.plan.md) | Native `CKSyncEngine` cross-device full-library sync, Schema v15, SHA-256 blob assets, deterministic merge, and entitlement-safe UI | Delivered |
 | [v0.4.0 release](release-v0.4.0.plan.md) | Version 0.4.0 (7) release preparation, physical iPhone & macOS acceptance, protected promotion, and asset verification | Delivered |
 | [Native reader UI polish](native-ui-polish.plan.md) | Consistent macOS/iPhone Library, notes and reading-assistance visual refinement | Delivered |
 | [Progressive Evidence Desk](progressive-evidence-desk.plan.md) | Desk lifecycle, search, inline evidence, intent recovery, and PR #35 review repairs | Delivered |

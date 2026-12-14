@@ -75,20 +75,24 @@ git diff --check
 
 ## Branching
 
-- Stable branch: `main`
-- Integration branch: `dev`
-- Topic branches start from `dev`:
-  - `feature/<desc>`
+- Single ongoing branch: `main` (trunk-based development; `dev` is retired)
+- Topic branches start from `main`:
+  - `feat/<desc>` (or `feature/<desc>`)
   - `fix/<desc>`
   - `docs/<desc>`
   - `refactor/<desc>`
   - `test/<desc>`
   - `ci/<desc>`
   - `chore/<desc>`
-  - `release/<version>`
+- Release archive branches: `release/vX.Y.Z`
 
-Routine work merges into `dev`. Promote `dev` to `main` only after integration
-validation and native acceptance are clean.
+Routine work opens pull requests directly against `main` and merges with linear
+history (`squash` or `rebase`) only after review and `CI / Native validation`
+are clean. Cut releases by pushing a new `release/vX.Y.Z` archive branch from
+the exact verified `main` tip (`git push origin main:refs/heads/release/vX.Y.Z`).
+Published `release/v*` branches and `v*` tags are permanent archives—never
+delete, force-push, or append commits to them; fixes land on `main` and cut a
+new version.
 
 ## Commits
 

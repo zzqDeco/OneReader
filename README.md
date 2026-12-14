@@ -175,9 +175,9 @@ with static Markdown export, and native UI polish. See the
 
 ## Project management
 
-- `main`: stable and releasable
-- `dev`: integration
-- topic branches: cut from `dev` and merged back by pull request
+- `main`: single ongoing trunk branch (stable, releasable; `dev` retired)
+- topic branches: cut from `main` and squash/rebase-merged back by pull request
+- `release/vX.Y.Z`: permanent immutable release archives cut from verified `main`
 - `doc/`: current engineering truth
 - `plan/`: active and recently delivered implementation intent
 - `doc/src/`: source-boundary notes mirroring important code paths
