@@ -22,6 +22,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     private var onStatusEvent: (@Sendable (SyncPhase, Date?, String?) async -> Void)?
     private var stagedUploadFiles: [CKRecord.ID: URL] = [:]
     private var inFlightMutationTokens: [CKRecord.ID: String] = [:]
+    private var activeGeneration: UInt64 = 0
 
     init(
         configuration: SyncConfiguration = .fromMainBundle(),
@@ -94,6 +95,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         let engine = CKSyncEngine(engineConfig)
 
         stateQueue.sync {
+            self.activeGeneration &+= 1
             self.container = ckContainer
             self.syncEngine = engine
             self.onRemoteBatch = onRemoteBatch
@@ -107,6 +109,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
     func stop() async {
         let filesToClean: [URL] = stateQueue.sync {
+            activeGeneration &+= 1
             let files = Array(stagedUploadFiles.values)
             stagedUploadFiles.removeAll()
             inFlightMutationTokens.removeAll()
@@ -127,19 +130,30 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     }
 
     func syncNow() async throws {
-        guard let engine = stateQueue.sync(execute: { syncEngine }) else {
+        let active: (engine: CKSyncEngine, generation: UInt64)? = stateQueue.sync {
+            guard let engine = syncEngine else { return nil }
+            return (engine, activeGeneration)
+        }
+        guard let active else {
             let availability = await checkAvailability()
             throw SyncError.missingEntitlement(availability.summary)
         }
+        let (engine, runGeneration) = active
+        guard isGenerationActive(runGeneration) else { return }
+
         await enqueueDatabaseOutboxIntoEngine(engine)
+        guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
         try await engine.fetchChanges()
-        await retryMissingBlobDownloadsIfNeeded()
+        guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
+        await retryMissingBlobDownloadsIfNeeded(generation: runGeneration)
         // Loop sendChanges while database outbox tranches remain so initial backfills
         // exceeding 500 records complete without requiring additional manual triggers.
         var sendPass = 0
         while sendPass < 20 {
+            guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
             sendPass += 1
             await enqueueDatabaseOutboxIntoEngine(engine)
+            guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
             if engine.state.pendingRecordZoneChanges.isEmpty { break }
             try await engine.sendChanges()
             let remaining = (try? database.pendingSyncChangeCount()) ?? 0
@@ -154,6 +168,8 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     // MARK: - CKSyncEngineDelegate
 
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        let isStillActive = stateQueue.sync { self.syncEngine === syncEngine }
+        guard isStillActive else { return }
         let statusHandler = stateQueue.sync { onStatusEvent }
         let batchHandler = stateQueue.sync { onRemoteBatch }
 
@@ -395,6 +411,10 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         _ context: CKSyncEngine.SendChangesContext,
         syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        guard stateQueue.sync(execute: { self.syncEngine === syncEngine }),
+              (try? database.isCloudSyncEnabled()) == true else {
+            return nil
+        }
         let scope = context.options.scope
         let allPending = syncEngine.state.pendingRecordZoneChanges.filter { change in
             scope.contains(change)
@@ -422,6 +442,10 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
         let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: selected) { recordID in
+            guard self.stateQueue.sync(execute: { self.syncEngine === syncEngine }),
+                  (try? self.database.isCloudSyncEnabled()) == true else {
+                return nil
+            }
             guard let key = try? CloudKitRecordCodec.key(from: recordID) else {
                 return nil
             }
@@ -457,8 +481,15 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
     // MARK: - Helpers
 
-    private func retryMissingBlobDownloadsIfNeeded() async {
-        guard let ckContainer = stateQueue.sync(execute: { container }),
+    private func isGenerationActive(_ generation: UInt64) -> Bool {
+        stateQueue.sync {
+            syncEngine != nil && activeGeneration == generation
+        }
+    }
+
+    private func retryMissingBlobDownloadsIfNeeded(generation: UInt64) async {
+        guard isGenerationActive(generation),
+              let ckContainer = stateQueue.sync(execute: { container }),
               let batchHandler = stateQueue.sync(execute: { onRemoteBatch }) else {
             return
         }
@@ -474,6 +505,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         }
         do {
             let results = try await ckContainer.privateCloudDatabase.records(for: recordIDs)
+            guard isGenerationActive(generation), !Task.isCancelled else { return }
             var recovered: [SyncEnvelope] = []
             for (_, outcome) in results {
                 if case .success(let record) = outcome,
@@ -493,6 +525,9 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     }
 
     private func enqueueDatabaseOutboxIntoEngine(_ engine: CKSyncEngine) async {
+        guard stateQueue.sync(execute: { self.syncEngine === engine }) else {
+            return
+        }
         guard let pending = try? database.pendingSyncChanges(limit: 500), !pending.isEmpty else {
             return
         }

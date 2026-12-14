@@ -21,6 +21,8 @@ actor SyncCoordinator {
     private var needsFollowUpSync = false
     private var debounceTask: Task<Void, Never>?
     private var pushObserverTask: Task<Void, Never>?
+    private var activeSyncTask: Task<String?, Never>?
+    private var lifecycleGeneration: UInt64 = 0
 
     init(
         database: LibraryDatabase,
@@ -41,6 +43,7 @@ actor SyncCoordinator {
     deinit {
         debounceTask?.cancel()
         pushObserverTask?.cancel()
+        activeSyncTask?.cancel()
     }
 
     func start() async {
@@ -77,10 +80,14 @@ actor SyncCoordinator {
     }
 
     func stop() async {
+        lifecycleGeneration &+= 1
         debounceTask?.cancel()
         debounceTask = nil
         pushObserverTask?.cancel()
         pushObserverTask = nil
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+        needsFollowUpSync = false
         database.setSyncMutationObserver(nil)
         if isTransportStarted {
             await transport.stop()
@@ -100,8 +107,12 @@ actor SyncCoordinator {
         availability = await transport.checkAvailability()
 
         if !enabled {
+            lifecycleGeneration &+= 1
             debounceTask?.cancel()
             debounceTask = nil
+            activeSyncTask?.cancel()
+            activeSyncTask = nil
+            needsFollowUpSync = false
             if isTransportStarted {
                 await transport.stop()
                 isTransportStarted = false
@@ -195,33 +206,66 @@ actor SyncCoordinator {
         }
 
         isSyncInFlight = true
+        defer { isSyncInFlight = false }
+        let runGeneration = lifecycleGeneration
         repeat {
             needsFollowUpSync = false
+            guard lifecycleGeneration == runGeneration,
+                  ((try? database.isCloudSyncEnabled()) ?? false),
+                  isTransportStarted else {
+                break
+            }
             phase = .syncing(detail: "正在同步资料库…")
             await publishStatus()
 
-            do {
-                await transport.notifyPendingLocalChanges()
-                try await transport.syncNow()
-                let lastErr = try? database.loadLastSyncError()
-                if let lastErr {
-                    phase = .error(message: lastErr, retryable: true)
-                } else {
-                    phase = .idle
+            let transport = self.transport
+            let syncTask = Task { () -> String? in
+                do {
+                    await transport.notifyPendingLocalChanges()
+                    try Task.checkCancellation()
+                    try await transport.syncNow()
+                    return nil
+                } catch is CancellationError {
+                    return nil
+                } catch {
+                    return error.localizedDescription
                 }
-            } catch {
-                let message = error.localizedDescription
-                try? database.saveLastSyncError(message)
-                phase = .error(message: message, retryable: true)
+            }
+            activeSyncTask = syncTask
+            let runError = await syncTask.value
+            if lifecycleGeneration == runGeneration {
+                activeSyncTask = nil
+            }
+
+            guard lifecycleGeneration == runGeneration,
+                  ((try? database.isCloudSyncEnabled()) ?? false),
+                  isTransportStarted else {
+                if !((try? database.isCloudSyncEnabled()) ?? false) {
+                    phase = .disabled
+                    await publishStatus()
+                }
+                break
+            }
+
+            if let runError {
+                try? database.saveLastSyncError(runError)
+                phase = .error(message: runError, retryable: true)
+            } else if let lastErr = try? database.loadLastSyncError() {
+                phase = .error(message: lastErr, retryable: true)
+            } else {
+                phase = .idle
             }
             await publishStatus()
         } while needsFollowUpSync
-        isSyncInFlight = false
     }
 
     func resetSyncState() async {
+        lifecycleGeneration &+= 1
         debounceTask?.cancel()
         debounceTask = nil
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+        needsFollowUpSync = false
         do {
             try database.resetCloudSyncMetadataPreservingLibrary()
             try await transport.resetState()
@@ -310,6 +354,9 @@ actor SyncCoordinator {
     }
 
     private func applyRemoteBatch(_ batch: SyncRemoteBatch) async throws -> SyncApplyResult {
+        guard isTransportStarted, ((try? database.isCloudSyncEnabled()) ?? false) else {
+            return SyncApplyResult()
+        }
         let result = try mergeEngine.apply(batch: batch)
         await publishStatus()
         if result.appliedCount > 0
@@ -322,6 +369,9 @@ actor SyncCoordinator {
     }
 
     private func handleTransportStatusEvent(_ newPhase: SyncPhase) async {
+        guard isTransportStarted, ((try? database.isCloudSyncEnabled()) ?? false) else {
+            return
+        }
         phase = newPhase
         await publishStatus()
     }

@@ -75,6 +75,9 @@ extension LibraryDatabase {
                 );
                 CREATE INDEX sync_tag_aliases_canonical ON sync_tag_aliases(canonical_tag_id);
 
+                ALTER TABLE annotation_tags ADD COLUMN updated_at DATETIME;
+                UPDATE annotation_tags SET updated_at = created_at WHERE updated_at IS NULL;
+
                 UPDATE library_metadata SET value = '15' WHERE key = 'database_schema';
                 """)
 
@@ -991,12 +994,13 @@ extension LibraryDatabase {
                 let payloadData: Data = row["payload_json"]
                 let updatedAt: Date = row["updated_at"]
                 let progress = try Self.syncJSONDecoder.decode(ReadingProgress.self, from: payloadData)
+                let syncedProgress = progress.cloudSyncedProjection()
                 return SyncEnvelope(
                     key: key,
-                    updatedAt: max(updatedAt, progress.lastActiveAt),
+                    updatedAt: max(updatedAt, syncedProgress.lastActiveAt),
                     modifiedByDeviceID: deviceID,
                     payload: .readingProgress(
-                        SyncReadingProgressPayload(spaceID: key.recordID, progress: progress)
+                        SyncReadingProgressPayload(spaceID: key.recordID, progress: syncedProgress)
                     ),
                     systemFields: version?.systemFields
                 )
@@ -1047,15 +1051,18 @@ extension LibraryDatabase {
                     sql: "SELECT * FROM annotation_tags WHERE id = ?",
                     arguments: [key.recordID]
                 ) else { return nil }
+                let createdAt: Date = row["created_at"]
+                let updatedAt: Date = row["updated_at"] ?? createdAt
                 let payload = SyncAnnotationTagPayload(
                     id: row["id"],
                     name: row["name"],
                     normalizedName: row["normalized_name"],
-                    createdAt: row["created_at"]
+                    createdAt: createdAt,
+                    updatedAt: updatedAt
                 )
                 return SyncEnvelope(
                     key: key,
-                    updatedAt: payload.createdAt,
+                    updatedAt: payload.updatedAt,
                     modifiedByDeviceID: deviceID,
                     payload: .annotationTag(payload),
                     systemFields: version?.systemFields

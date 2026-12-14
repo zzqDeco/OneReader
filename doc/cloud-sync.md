@@ -59,6 +59,10 @@ Strictly local-only (never uploaded to CloudKit):
 - `source_access_bookmarks` (OS security-scoped file bookmarks);
 - `agent_runs`, transcripts, context snapshots, metrics, and artifacts;
 - `capture_jobs` and Share Extension staging payloads;
+- `reading_graphs`, `reading_plans`, and device-local graph-route activation
+  fields (`ReadingProgress.graphVersion`, `currentUnitID`, `currentPlanStepID`)
+  so generated graphs and frozen plans remain device-local and require explicit
+  local adoption;
 - `observations`, `adapter_plans`, `active_adapter_plans`, `search_documents`,
   and `Derived/` FTS5 indexes (automatically rebuilt locally after synced
   Snapshots materialize on disk).

@@ -205,6 +205,7 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
     private var lastFetchedSequence: Int64 = 0
     private var lastZoneResetVersion: Int = 0
     private var isStarted = false
+    private var activeGeneration: UInt64 = 0
 
     init(
         server: InMemoryCloudSyncServer,
@@ -231,10 +232,12 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
         }
         self.onRemoteBatch = onRemoteBatch
         self.onStatusEvent = onStatusEvent
+        self.activeGeneration &+= 1
         self.isStarted = true
     }
 
     func stop() async {
+        activeGeneration &+= 1
         isStarted = false
     }
 
@@ -252,12 +255,19 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
             throw SyncError.missingEntitlement(availabilityOverride.summary)
         }
         guard isStarted, let onRemoteBatch else { return }
+        let runGeneration = activeGeneration
+
+        func isStillActive() -> Bool {
+            isStarted && activeGeneration == runGeneration && !Task.isCancelled
+        }
 
         await onStatusEvent?(.syncing(detail: "正在拉取远端变更…"), nil, nil)
+        guard isStillActive() else { return }
         let fetched = try await server.fetchChanges(
             sinceSequence: lastFetchedSequence,
             lastZoneResetVersion: lastZoneResetVersion
         )
+        guard isStillActive() else { return }
         lastFetchedSequence = fetched.newSequence
         lastZoneResetVersion = fetched.zoneResetVersion
         var lastApplyError: String?
@@ -267,6 +277,7 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
                 lastApplyError = firstError
             }
         }
+        guard isStillActive() else { return }
 
         // Explicitly retry any immutable snapshot blobs whose previous download/install failed
         // transiently (e.g. disk full) even though the zone change sequence already advanced.
@@ -274,6 +285,7 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
         if !retryDigests.isEmpty {
             let retryKeys = retryDigests.map { SyncRecordKey(type: .snapshotBlob, recordID: $0) }
             let retryEnvelopes = try await server.fetchRecords(keys: retryKeys)
+            guard isStillActive() else { return }
             if !retryEnvelopes.isEmpty {
                 let retryResult = try await onRemoteBatch(SyncRemoteBatch(upserts: retryEnvelopes))
                 if let firstError = retryResult.errors.first {
@@ -281,8 +293,10 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
                 }
             }
         }
+        guard isStillActive() else { return }
 
         await onStatusEvent?(.syncing(detail: "正在上传本地变更…"), nil, nil)
+        guard isStillActive() else { return }
         let deviceID = try database.syncDeviceID()
 
         var tempFiles: [URL] = []
@@ -294,6 +308,7 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
         // while an upload is in flight by verifying `mutationToken` before clearing.
         var pass = 0
         while pass < 20 {
+            guard isStillActive() else { return }
             pass += 1
             let pending = try database.pendingSyncChanges(limit: 500)
             guard !pending.isEmpty else { break }
@@ -303,6 +318,7 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
             var madeProgress = false
 
             for change in orderedPending {
+                guard isStillActive() else { return }
                 switch change.changeKind {
                 case .delete:
                     let tombstone = try database.syncTombstone(for: change.key)
@@ -362,10 +378,12 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
         }
 
         // Pull again in case any server sequence advanced while we pushed.
+        guard isStillActive() else { return }
         let postPush = try await server.fetchChanges(
             sinceSequence: lastFetchedSequence,
             lastZoneResetVersion: lastZoneResetVersion
         )
+        guard isStillActive() else { return }
         lastFetchedSequence = postPush.newSequence
         lastZoneResetVersion = postPush.zoneResetVersion
         let foreignUpserts = postPush.batch.upserts.filter { $0.modifiedByDeviceID != deviceID }
@@ -383,6 +401,7 @@ actor InMemoryCloudSyncTransport: CloudSyncTransport {
             }
         }
 
+        guard isStillActive() else { return }
         let now = Date.now
         try database.saveLastSyncDate(now)
         try database.saveLastSyncError(lastApplyError)

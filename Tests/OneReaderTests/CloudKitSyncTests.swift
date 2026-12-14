@@ -1027,18 +1027,35 @@ final class CloudKitSyncTests: XCTestCase {
         await coordMac.setEnabled(true)
         await coordPhone.setEnabled(true)
 
-        // Device B had NO local reading_progress row: it MUST adopt remote progress directly
-        // without treating synthetic `.empty` (Date.now) as a newer edit, and MUST NOT re-enqueue a reset!
+        // Device B had NO local reading_progress row: it MUST adopt remote activeGoal and roles
+        // without treating synthetic `.empty` (Date.now) as a newer edit, while keeping device-local
+        // graph/plan activation fields (`graphVersion`/`currentUnitID`/`currentPlanStepID`) nil
+        // so graphs and routes always require explicit local adoption.
         let phoneInitial = try dbPhone.fetchReadingProgress(spaceID: imp.space.id)
         XCTAssertEqual(phoneInitial.activeGoal, .review)
-        XCTAssertEqual(phoneInitial.graphVersion, "graph-v4")
-        XCTAssertEqual(phoneInitial.currentUnitID, "unit-9")
-        XCTAssertEqual(phoneInitial.currentPlanStepID, "step-4")
+        XCTAssertNil(phoneInitial.graphVersion)
+        XCTAssertNil(phoneInitial.currentUnitID)
+        XCTAssertNil(phoneInitial.currentPlanStepID)
         XCTAssertEqual(phoneInitial.role(for: imp.source.id), .reference)
-        XCTAssertEqual(try dbPhone.pendingSyncChangeCount(), 0)
+
+        // Now Phone updates goal at a newer timestamp (with nil local graphVersion) and syncs
+        // back to Mac: Mac MUST adopt the newer goal while preserving its own local graph route!
+        var phoneUpdated = phoneInitial
+        phoneUpdated.activeGoal = .quickOverview
+        phoneUpdated.lastActiveAt = Date.now.addingTimeInterval(5)
+        try dbPhone.saveReadingProgress(phoneUpdated, spaceID: imp.space.id)
+
+        await coordPhone.syncNow()
+        await coordMac.syncNow()
+
+        let macAfterPhoneUpdate = try dbMac.fetchReadingProgress(spaceID: imp.space.id)
+        XCTAssertEqual(macAfterPhoneUpdate.activeGoal, .quickOverview)
+        XCTAssertEqual(macAfterPhoneUpdate.graphVersion, "graph-v4")
+        XCTAssertEqual(macAfterPhoneUpdate.currentUnitID, "unit-9")
+        XCTAssertEqual(macAfterPhoneUpdate.currentPlanStepID, "step-4")
 
         // Now Mac explicitly resets source role back to `.primary` (by removing key from `sourceRoles`).
-        var resetProgress = initialProgress
+        var resetProgress = macAfterPhoneUpdate
         resetProgress.sourceRoles[imp.source.id] = nil
         resetProgress.lastActiveAt = Date.now.addingTimeInterval(10)
         try dbMac.saveReadingProgress(resetProgress, spaceID: imp.space.id)
@@ -1270,6 +1287,232 @@ final class CloudKitSyncTests: XCTestCase {
 
         await coordMac.stop()
         await coordPhone.stop()
+    }
+
+    // MARK: - 10. PR #38 Round-2 Review Regression Tests (All 5 P2 Fixes)
+
+    func testThreeDeviceTransitiveTagAliasChainPreservedAcrossCanonicalReplacementAndCompetingRename() async throws {
+        let (dbPhone, libPhone) = try makeTestLibrary(name: "tag-chain-phone")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let mergeEngine = SyncMergeEngine(database: dbPhone, storagePolicy: policy)
+        let fixtureDir = try makeTempDir(prefix: "tag-chain-files")
+        let doc = try makeFile(in: fixtureDir, name: "TagChain.md", contents: "# Tag Chain\nBody.")
+        let imp = try await libPhone.importLocalSource(at: doc)
+        let loc = Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"])
+        let ann = Annotation(
+            id: "ann-chain",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .note,
+            locator: loc,
+            anchorState: .current,
+            selectedText: nil,
+            note: "三端标签别名测试",
+            color: nil,
+            createdAt: .now,
+            updatedAt: .now
+        )
+        try dbPhone.saveAnnotation(ann)
+
+        let tA = Date.now.addingTimeInterval(-300) // Earliest -> canonical winner A
+        let tB = Date.now.addingTimeInterval(-200) // Middle -> initially canonical B
+        let tC = Date.now.addingTimeInterval(-100) // Latest -> aliased C -> B -> A
+
+        // Step 1: Receive B (canonical) and C (aliased C -> B).
+        _ = try mergeEngine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: .init(type: .annotationTag, recordID: "tag-B"),
+                updatedAt: tB,
+                modifiedByDeviceID: "dev-b",
+                payload: .annotationTag(.init(id: "tag-B", name: "关键", normalizedName: "关键", createdAt: tB, updatedAt: tB))
+            ),
+            SyncEnvelope(
+                key: .init(type: .annotationTag, recordID: "tag-C"),
+                updatedAt: tC,
+                modifiedByDeviceID: "dev-c",
+                payload: .annotationTag(.init(id: "tag-C", name: "关键", normalizedName: "关键", createdAt: tC, updatedAt: tC))
+            ),
+        ]))
+
+        // Step 2: Receive earlier-created A -> replaces B as canonical!
+        // `C -> B` MUST redirect to `C -> A` BEFORE B is deleted (so ON DELETE CASCADE does not wipe C!).
+        _ = try mergeEngine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: .init(type: .annotationTag, recordID: "tag-A"),
+                updatedAt: tA,
+                modifiedByDeviceID: "dev-a",
+                payload: .annotationTag(.init(id: "tag-A", name: "关键", normalizedName: "关键", createdAt: tA, updatedAt: tA))
+            ),
+        ]))
+
+        // Step 3: Later batch brings a tag link referencing C -> must resolve cleanly to A!
+        _ = try mergeEngine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: .init(type: .annotationTagLink, recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: "tag-C")),
+                updatedAt: .now,
+                modifiedByDeviceID: "dev-c",
+                payload: .annotationTagLink(.init(annotationID: ann.id, tagID: "tag-C"))
+            ),
+        ]))
+        let entry = try await dbPhone.notesEntry(id: ann.id)
+        XCTAssertEqual(entry?.tags.map(\.id), ["tag-A"])
+
+        // Step 4: Competing offline rename on tag-A — local rename happens AFTER stale remote rename!
+        try dbPhone.setCloudSyncEnabled(true)
+        try await dbPhone.renameNotesTag(id: "tag-A", name: "本地最新名")
+        let staleRemoteRenameTime = Date.now.addingTimeInterval(-30)
+        _ = try mergeEngine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: .init(type: .annotationTag, recordID: "tag-A"),
+                updatedAt: staleRemoteRenameTime,
+                modifiedByDeviceID: "dev-other",
+                payload: .annotationTag(.init(id: "tag-A", name: "过期远端名", normalizedName: "过期远端名", createdAt: tA, updatedAt: staleRemoteRenameTime))
+            ),
+        ]))
+        let tagsAfterStale = try await dbPhone.notesTags()
+        XCTAssertEqual(tagsAfterStale.first(where: { $0.id == "tag-A" })?.name, "本地最新名")
+        XCTAssertNotNil(try dbPhone.pendingSyncChange(for: .init(type: .annotationTag, recordID: "tag-A")))
+    }
+
+    func testStaleSnapshotRemotePositionCannotEraseValidCurrentLocalPosition() {
+        let now = Date.now
+        let validLocalLocator = Locator(sourceID: "src-1", snapshotID: "snap-new", adapterID: "markdown", payload: ["startLine": "42"])
+        let staleRemoteLocator = Locator(sourceID: "src-1", snapshotID: "snap-old", adapterID: "markdown", payload: ["startLine": "99"])
+
+        let local = ReadingProgress(
+            graphVersion: "local-g1",
+            activeGoal: .systematic,
+            currentUnitID: "u-local",
+            currentPlanStepID: "s-local",
+            sourcePositions: [
+                "src-1": SourcePosition(
+                    sourceID: "src-1",
+                    locator: validLocalLocator,
+                    updatedAt: now.addingTimeInterval(-60),
+                    progressFraction: 0.5
+                )
+            ],
+            lastActiveAt: now.addingTimeInterval(-60)
+        )
+        let remote = ReadingProgress(
+            graphVersion: "remote-missing-g9",
+            activeGoal: .quickOverview,
+            currentUnitID: "u-remote",
+            currentPlanStepID: "s-remote",
+            sourcePositions: [
+                "src-1": SourcePosition(
+                    sourceID: "src-1",
+                    locator: staleRemoteLocator,
+                    updatedAt: now.addingTimeInterval(300), // Newer wall-clock time, but OLD snapshot!
+                    progressFraction: 0.9
+                )
+            ],
+            lastActiveAt: now.addingTimeInterval(300)
+        )
+
+        let merged = SyncMergeEngine.mergeReadingProgress(
+            local: local,
+            remote: remote,
+            localDeviceID: "dev-a",
+            remoteDeviceID: "dev-b",
+            validSnapshotBySourceID: ["src-1": "snap-new"]
+        )
+
+        // Valid current-snapshot local position MUST survive (never wiped by newer old-snapshot remote position)!
+        XCTAssertEqual(merged.sourcePositions["src-1"]?.locator.snapshotID, "snap-new")
+        XCTAssertEqual(merged.sourcePositions["src-1"]?.progressFraction, 0.5)
+        // Device-local active graph/unit/step MUST NEVER be overwritten by remote progress!
+        XCTAssertEqual(merged.graphVersion, "local-g1")
+        XCTAssertEqual(merged.currentUnitID, "u-local")
+        XCTAssertEqual(merged.currentPlanStepID, "s-local")
+        // Valid non-graph goal update still syncs cleanly!
+        XCTAssertEqual(merged.activeGoal, .quickOverview)
+    }
+
+    func testDisablingSyncMidFetchCancelsActiveSyncAndPreventsUpload() async throws {
+        let (db, lib) = try makeTestLibrary(name: "cancel-sync")
+        let fixtureDir = try makeTempDir(prefix: "cancel-files")
+        let doc = try makeFile(in: fixtureDir, name: "SecretDraft.md", contents: "# Draft\nDo not upload after disable.")
+        _ = try await lib.importLocalSource(at: doc)
+
+        let transport = BlockingFetchTestTransport()
+        let coordinator = SyncCoordinator(database: db, transport: transport)
+        await coordinator.start()
+
+        // Start enabling sync in a background task — it will suspend inside `transport.syncNow()`.
+        let enableTask = Task {
+            await coordinator.setEnabled(true)
+        }
+        await transport.waitUntilFetchStarted()
+
+        // User disables sync while fetch is suspended in flight!
+        await coordinator.setEnabled(false)
+        await transport.releaseFetch()
+        await enableTask.value
+
+        let didUploadAfterStop = await transport.didAttemptSendAfterStop
+        XCTAssertFalse(didUploadAfterStop, "Stopping/disabling sync must cancel in-flight sync before upload")
+        let status = await coordinator.currentStatus()
+        XCTAssertFalse(status.isEnabled)
+        XCTAssertEqual(status.phase, .disabled)
+        await coordinator.stop()
+    }
+}
+
+private actor BlockingFetchTestTransport: CloudSyncTransport {
+    private var started = false
+    private var fetchStartedContinuation: CheckedContinuation<Void, Never>?
+    private var fetchReleaseContinuation: CheckedContinuation<Void, Never>?
+    private var fetchHasStarted = false
+    private(set) var didAttemptSendAfterStop = false
+
+    func checkAvailability() async -> SyncAvailability {
+        .available(containerID: SyncConfiguration.defaultContainerID)
+    }
+
+    func start(
+        onRemoteBatch: @escaping @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+        onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
+    ) async throws {
+        started = true
+    }
+
+    func stop() async {
+        started = false
+    }
+
+    func notifyPendingLocalChanges() async {}
+
+    func resetState() async throws {}
+
+    func waitUntilFetchStarted() async {
+        if fetchHasStarted { return }
+        await withCheckedContinuation { continuation in
+            fetchStartedContinuation = continuation
+        }
+    }
+
+    func releaseFetch() {
+        fetchReleaseContinuation?.resume()
+        fetchReleaseContinuation = nil
+    }
+
+    func syncNow() async throws {
+        fetchHasStarted = true
+        fetchStartedContinuation?.resume()
+        fetchStartedContinuation = nil
+
+        await withCheckedContinuation { continuation in
+            fetchReleaseContinuation = continuation
+        }
+        try Task.checkCancellation()
+        guard started else { return }
+        didAttemptSendAfterStop = true
     }
 }
 

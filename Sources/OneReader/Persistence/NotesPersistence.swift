@@ -95,7 +95,7 @@ extension LibraryDatabase {
             }
             let id = UUID().uuidString.lowercased()
             let now = Date.now
-            try db.execute(sql: "INSERT INTO annotation_tags (id, name, normalized_name, created_at) VALUES (?, ?, ?, ?)", arguments: [id, normalized.name, normalized.key, now])
+            try db.execute(sql: "INSERT INTO annotation_tags (id, name, normalized_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", arguments: [id, normalized.name, normalized.key, now, now])
             try Self.recordLocalSyncUpsert(
                 in: db,
                 key: SyncRecordKey(type: .annotationTag, recordID: id),
@@ -123,6 +123,7 @@ extension LibraryDatabase {
                     arguments: [id]
                 )
                 try db.execute(sql: "INSERT OR IGNORE INTO annotation_tag_links(annotation_id, tag_id) SELECT annotation_id, ? FROM annotation_tag_links WHERE tag_id = ?", arguments: [targetID, id])
+                try Self.saveSyncTagAlias(aliasTagID: id, canonicalTagID: targetID, in: db, at: now)
                 try db.execute(sql: "DELETE FROM annotation_tags WHERE id = ?", arguments: [id])
                 for annotationID in linkedAnnotationIDs {
                     try Self.recordLocalSyncUpsert(
@@ -150,7 +151,7 @@ extension LibraryDatabase {
             } else {
                 // A stale merge confirmation must not silently rename a different target.
                 guard confirmedMergeTargetID == nil else { throw NotesError.invalidTag }
-                try db.execute(sql: "UPDATE annotation_tags SET name = ?, normalized_name = ? WHERE id = ?", arguments: [normalized.name, normalized.key, id])
+                try db.execute(sql: "UPDATE annotation_tags SET name = ?, normalized_name = ?, updated_at = ? WHERE id = ?", arguments: [normalized.name, normalized.key, now, id])
                 try Self.recordLocalSyncUpsert(
                     in: db,
                     key: SyncRecordKey(type: .annotationTag, recordID: id),

@@ -183,11 +183,63 @@ struct SyncReadingProgressPayload: Codable, Equatable, Sendable {
     let progress: ReadingProgress
 }
 
+extension ReadingProgress {
+    /// Returns the cross-device synced projection of `ReadingProgress`, stripping
+    /// device-local reading graph / frozen plan activation fields (`graphVersion`,
+    /// `currentUnitID`, `currentPlanStepID`) so every device keeps explicit local
+    /// adoption control over its own reading graphs and routes.
+    func cloudSyncedProjection() -> ReadingProgress {
+        ReadingProgress(
+            schemaVersion: schemaVersion,
+            graphVersion: nil,
+            activeGoal: activeGoal,
+            currentUnitID: nil,
+            currentPlanStepID: nil,
+            units: units,
+            sourcePositions: sourcePositions,
+            sourceRoles: sourceRoles,
+            lastActiveAt: lastActiveAt
+        )
+    }
+}
+
 struct SyncAnnotationTagPayload: Codable, Equatable, Sendable {
     let id: String
     let name: String
     let normalizedName: String
     let createdAt: Date
+    let updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case normalizedName
+        case createdAt
+        case updatedAt
+    }
+
+    init(
+        id: String,
+        name: String,
+        normalizedName: String,
+        createdAt: Date,
+        updatedAt: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.normalizedName = normalizedName
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        normalizedName = try container.decode(String.self, forKey: .normalizedName)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+    }
 }
 
 struct SyncAnnotationTagLinkPayload: Codable, Equatable, Sendable {

@@ -260,34 +260,38 @@ struct SyncMergeEngine: Sendable {
             existingDeviceID: localDeviceID
         )
 
+        func isValidCurrentPosition(_ position: SourcePosition, for sourceID: String) -> Bool {
+            position.sourceID == sourceID
+                && position.locator.sourceID == sourceID
+                && position.locator.schemaVersion == Locator.currentSchemaVersion
+                && validSnapshotBySourceID[sourceID] == position.locator.snapshotID
+        }
+
+        // Validate candidates against each source's active snapshot BEFORE comparing timestamps
+        // so an offline stale-snapshot position cannot overwrite a valid current-snapshot position.
         var mergedPositions: [String: SourcePosition] = [:]
         let allSourceIDs = Set(local.sourcePositions.keys).union(remote.sourcePositions.keys)
         for sourceID in allSourceIDs {
-            let localPos = local.sourcePositions[sourceID]
-            let remotePos = remote.sourcePositions[sourceID]
-            let chosen: SourcePosition?
+            let localPos = local.sourcePositions[sourceID].flatMap {
+                isValidCurrentPosition($0, for: sourceID) ? $0 : nil
+            }
+            let remotePos = remote.sourcePositions[sourceID].flatMap {
+                isValidCurrentPosition($0, for: sourceID) ? $0 : nil
+            }
             switch (localPos, remotePos) {
             case (let l?, let r?):
-                chosen = SyncEnvelope.isNewer(
+                mergedPositions[sourceID] = SyncEnvelope.isNewer(
                     candidateDate: r.updatedAt,
                     candidateDeviceID: remoteDeviceID,
                     than: l.updatedAt,
                     existingDeviceID: localDeviceID
                 ) ? r : l
             case (let l?, nil):
-                chosen = l
+                mergedPositions[sourceID] = l
             case (nil, let r?):
-                chosen = r
+                mergedPositions[sourceID] = r
             case (nil, nil):
-                chosen = nil
-            }
-            if let chosen,
-               chosen.sourceID == sourceID,
-               chosen.locator.sourceID == sourceID,
-               chosen.locator.schemaVersion == Locator.currentSchemaVersion,
-               let activeSnapshotID = validSnapshotBySourceID[sourceID],
-               chosen.locator.snapshotID == activeSnapshotID {
-                mergedPositions[sourceID] = chosen
+                break
             }
         }
 
@@ -327,12 +331,15 @@ struct SyncMergeEngine: Sendable {
             }
         }
 
+        // Reading graphs and frozen plans are strictly device-local and require explicit
+        // user adoption. Never let remote sync adopt an unresolvable graphVersion or clear
+        // this device's locally adopted graph route.
         return ReadingProgress(
             schemaVersion: ReadingProgress.currentSchemaVersion,
-            graphVersion: remoteIsNewer ? remote.graphVersion : local.graphVersion,
+            graphVersion: local.graphVersion,
             activeGoal: remoteIsNewer ? remote.activeGoal : local.activeGoal,
-            currentUnitID: remoteIsNewer ? remote.currentUnitID : local.currentUnitID,
-            currentPlanStepID: remoteIsNewer ? remote.currentPlanStepID : local.currentPlanStepID,
+            currentUnitID: local.currentUnitID,
+            currentPlanStepID: local.currentPlanStepID,
             units: mergedUnits,
             sourcePositions: mergedPositions,
             sourceRoles: mergedRoles,
@@ -782,10 +789,10 @@ struct SyncMergeEngine: Sendable {
                 let canonicalRoles = progressPayload.progress.sourceRoles.filter { $0.value != .primary }
                 merged = ReadingProgress(
                     schemaVersion: ReadingProgress.currentSchemaVersion,
-                    graphVersion: progressPayload.progress.graphVersion,
+                    graphVersion: nil,
                     activeGoal: progressPayload.progress.activeGoal,
-                    currentUnitID: progressPayload.progress.currentUnitID,
-                    currentPlanStepID: progressPayload.progress.currentPlanStepID,
+                    currentUnitID: nil,
+                    currentPlanStepID: nil,
                     units: progressPayload.progress.units,
                     sourcePositions: filteredPositions,
                     sourceRoles: canonicalRoles,
@@ -805,29 +812,43 @@ struct SyncMergeEngine: Sendable {
                 arguments: [progressPayload.spaceID, merged.schemaVersion, mergedData, merged.lastActiveAt]
             )
 
-            // If merging produced a combined state distinct from the remote payload, re-enqueue
-            // so the converged progress propagates back to the other device.
-            let mergedEnvelope = SyncEnvelope(
+            // Compare only the cross-device synced projections so device-local graphVersion
+            // differences never cause ping-pong re-uploads.
+            let incomingSyncedHash = try SyncEnvelope(
+                key: envelope.key,
+                updatedAt: progressPayload.progress.lastActiveAt,
+                modifiedByDeviceID: envelope.modifiedByDeviceID,
+                payload: .readingProgress(
+                    SyncReadingProgressPayload(
+                        spaceID: progressPayload.spaceID,
+                        progress: progressPayload.progress.cloudSyncedProjection()
+                    )
+                ),
+                systemFields: envelope.systemFields
+            ).contentHash()
+            let mergedSyncedHash = try SyncEnvelope(
                 key: envelope.key,
                 updatedAt: merged.lastActiveAt,
                 modifiedByDeviceID: localDeviceID,
                 payload: .readingProgress(
-                    SyncReadingProgressPayload(spaceID: progressPayload.spaceID, progress: merged)
+                    SyncReadingProgressPayload(
+                        spaceID: progressPayload.spaceID,
+                        progress: merged.cloudSyncedProjection()
+                    )
                 ),
                 systemFields: envelope.systemFields
-            )
-            let mergedHash = try mergedEnvelope.contentHash()
+            ).contentHash()
             try LibraryDatabase.saveSyncRecordVersion(
                 SyncRecordVersion(
                     key: envelope.key,
                     updatedAt: merged.lastActiveAt,
-                    deviceID: mergedHash == incomingHash ? envelope.modifiedByDeviceID : localDeviceID,
-                    contentHash: mergedHash,
+                    deviceID: mergedSyncedHash == incomingSyncedHash ? envelope.modifiedByDeviceID : localDeviceID,
+                    contentHash: mergedSyncedHash,
                     systemFields: envelope.systemFields
                 ),
                 in: db
             )
-            if mergedHash != incomingHash {
+            if mergedSyncedHash != incomingSyncedHash {
                 result.conflictsResolved += 1
                 if try LibraryDatabase.isCloudSyncEnabled(in: db) {
                     try LibraryDatabase.enqueuePendingSyncChange(
@@ -912,11 +933,37 @@ struct SyncMergeEngine: Sendable {
                 result.errors.append(SyncError.invalidRecord("AnnotationTag 无效").localizedDescription)
                 return .skipped
             }
-            // Handle offline duplicate normalized_name collision deterministically without
-            // triggering a SQLite UNIQUE constraint violation.
+            // Handle offline duplicate normalized_name collision AND competing renames on the same ID.
+            let existingByID = try Row.fetchOne(
+                db,
+                sql: "SELECT id, name, normalized_name, created_at, updated_at FROM annotation_tags WHERE id = ?",
+                arguments: [tag.id]
+            )
+            if let existingByID {
+                let localCreatedAt: Date = existingByID["created_at"]
+                let localUpdatedAt: Date = existingByID["updated_at"] ?? localCreatedAt
+                let localDevice = existingVersion?.deviceID ?? localDeviceID
+                if SyncEnvelope.isNewer(
+                    candidateDate: localUpdatedAt,
+                    candidateDeviceID: localDevice,
+                    than: max(envelope.updatedAt, tag.updatedAt),
+                    existingDeviceID: envelope.modifiedByDeviceID
+                ) {
+                    try preserveLocalWinner(
+                        key: envelope.key,
+                        localUpdatedAt: localUpdatedAt,
+                        localDeviceID: localDevice,
+                        remoteSystemFields: envelope.systemFields,
+                        in: db,
+                        result: &result
+                    )
+                    return .skipped
+                }
+            }
+
             if let existingRow = try Row.fetchOne(
                 db,
-                sql: "SELECT id, name, created_at FROM annotation_tags WHERE normalized_name = ?",
+                sql: "SELECT id, name, created_at, updated_at FROM annotation_tags WHERE normalized_name = ?",
                 arguments: [tag.normalizedName]
             ) {
                 let localID: String = existingRow["id"]
@@ -925,17 +972,22 @@ struct SyncMergeEngine: Sendable {
                     let remoteWinsCanonical = tag.createdAt < localCreatedAt
                         || (tag.createdAt == localCreatedAt && tag.id < localID)
                     if remoteWinsCanonical {
-                        // Promote remote ID as canonical and remap local links from localID -> tag.id.
+                        // Promote remote ID as canonical and redirect existing links + transitive
+                        // aliases BEFORE deleting `localID` so ON DELETE CASCADE never drops them.
                         try db.execute(
                             sql: "UPDATE annotation_tags SET normalized_name = ? WHERE id = ?",
                             arguments: ["__sync_tmp_\(localID)", localID]
                         )
                         try db.execute(
                             sql: """
-                                INSERT OR REPLACE INTO annotation_tags (id, name, normalized_name, created_at)
-                                VALUES (?, ?, ?, ?)
+                                INSERT INTO annotation_tags (id, name, normalized_name, created_at, updated_at)
+                                VALUES (?, ?, ?, ?, ?)
+                                ON CONFLICT(id) DO UPDATE SET
+                                    name = excluded.name,
+                                    normalized_name = excluded.normalized_name,
+                                    updated_at = excluded.updated_at
                                 """,
-                            arguments: [tag.id, tag.name, tag.normalizedName, tag.createdAt]
+                            arguments: [tag.id, tag.name, tag.normalizedName, tag.createdAt, tag.updatedAt]
                         )
                         try db.execute(
                             sql: """
@@ -944,22 +996,36 @@ struct SyncMergeEngine: Sendable {
                                 """,
                             arguments: [tag.id, localID]
                         )
-                        try db.execute(sql: "DELETE FROM annotation_tags WHERE id = ?", arguments: [localID])
                         try LibraryDatabase.saveSyncTagAlias(
                             aliasTagID: localID,
                             canonicalTagID: tag.id,
                             in: db
                         )
+                        try db.execute(sql: "DELETE FROM annotation_tags WHERE id = ?", arguments: [localID])
                         tagIDRemap[localID] = tag.id
                         result.conflictsResolved += 1
                     } else {
-                        // Local tag remains canonical; persist alias so links arriving in later
-                        // fetch batches also converge to `localID`.
+                        // Local tag remains canonical; if `tag.id` also existed locally under an
+                        // older name, migrate its links and remove the superseded row before aliasing.
+                        if existingByID != nil {
+                            try db.execute(
+                                sql: """
+                                    INSERT OR IGNORE INTO annotation_tag_links (annotation_id, tag_id)
+                                    SELECT annotation_id, ? FROM annotation_tag_links WHERE tag_id = ?
+                                    """,
+                                arguments: [localID, tag.id]
+                            )
+                        }
+                        // Persist alias BEFORE deleting any superseded local row so ON DELETE CASCADE
+                        // never drops transitive aliases.
                         try LibraryDatabase.saveSyncTagAlias(
                             aliasTagID: tag.id,
                             canonicalTagID: localID,
                             in: db
                         )
+                        if existingByID != nil {
+                            try db.execute(sql: "DELETE FROM annotation_tags WHERE id = ?", arguments: [tag.id])
+                        }
                         tagIDRemap[tag.id] = localID
                         result.conflictsResolved += 1
                     }
@@ -967,19 +1033,20 @@ struct SyncMergeEngine: Sendable {
                     return .applied
                 }
                 try db.execute(
-                    sql: "UPDATE annotation_tags SET name = ?, normalized_name = ? WHERE id = ?",
-                    arguments: [tag.name, tag.normalizedName, tag.id]
+                    sql: "UPDATE annotation_tags SET name = ?, normalized_name = ?, updated_at = ? WHERE id = ?",
+                    arguments: [tag.name, tag.normalizedName, tag.updatedAt, tag.id]
                 )
             } else {
                 try db.execute(
                     sql: """
-                        INSERT INTO annotation_tags (id, name, normalized_name, created_at)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO annotation_tags (id, name, normalized_name, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             name = excluded.name,
-                            normalized_name = excluded.normalized_name
+                            normalized_name = excluded.normalized_name,
+                            updated_at = excluded.updated_at
                         """,
-                    arguments: [tag.id, tag.name, tag.normalizedName, tag.createdAt]
+                    arguments: [tag.id, tag.name, tag.normalizedName, tag.createdAt, tag.updatedAt]
                 )
             }
             try finishSyncedVersion(envelope: envelope, contentHash: incomingHash, in: db)
