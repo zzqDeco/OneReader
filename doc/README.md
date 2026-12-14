@@ -19,6 +19,7 @@ implementation sequencing belongs in `plan/`.
 | [Quick capture and reading inbox](capture-inbox.md) | Durable receipts, Space organization, Share Extension and recovery boundaries |
 | [CloudKit cross-device sync](cloud-sync.md) | Native `CKSyncEngine` sync, Schema v15, SHA-256 blob verification, conflict merge, and paid-team activation |
 | [Acceptance](acceptance.md) | Automated/native acceptance and scoped frame-profile evidence |
+| [v0.5.0 release notes](release-v0.5.0.md) | Native CloudKit `CKSyncEngine` cross-device sync (Schema v15), trunk-based release archive pipeline, and distribution limits |
 | [v0.4.0 release notes](release-v0.4.0.md) | Progressive Evidence Desk, local OCR, capture inbox, notes center, native UI polish, and distribution limits |
 | [v0.3.3 release notes](release-v0.3.3.md) | Full-text search, file import/native zoom, PDF order/viewport repairs and distribution limits |
 | [v0.3.2 release notes](release-v0.3.2.md) | Reading recovery maintenance release, validation provenance, and distribution limits |

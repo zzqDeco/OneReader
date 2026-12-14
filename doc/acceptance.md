@@ -21,6 +21,37 @@ including the shared dependency-lock digest before and after both native builds.
 Provider tests use fake models and injected URL protocols; CI receives no real
 model secret.
 
+## v0.5.0 integrated macOS & physical iPhone acceptance
+
+On 2026-12-15, trunk `main` (carrying PR #38 native CloudKit `CKSyncEngine`
+cross-device sync / Schema v15 and PR #39 trunk-based `main` + immutable
+`release/vX.Y.Z` release workflow) completed native macOS and physical iPhone
+validation at candidate version `0.5.0 (8)`:
+
+- **macOS & shared validation**: Hosted Xcode 26.6
+  [CI 49285821284](https://github.com/zzqDeco/OneReader/actions/runs/49285821284)
+  / [CI 49310558365](https://github.com/zzqDeco/OneReader/actions/runs/49310558365)
+  and local `scripts/validate-native.sh` pass all **455 shared tests** (zero
+  failures/skips, including **28 / 28 `CloudKitSyncTests`** covering Schema v15
+  migration, multi-device conflict resolution, microsecond LWW ordering,
+  transitive tag-alias convergence, SHA-256 single-file/ZIP blob security,
+  in-flight mutation/cancellation fencing, open-source snapshot reload/pinning,
+  and entitlement-safe offline degradation), release compilation, Sandboxed app
+  packaging, strict ad-hoc signature and entitlement verification, updated
+  `release/v0.5.0` release-gate fixtures, and generic iPhone/iPad Simulator SDK
+  compilation.
+- **Physical iPhone (`iPhone 18 Pro Max`)**: Executed `OneReader-iOSLayoutTests`
+  at version `0.5.0 (8)` using isolated preview identity
+  `io.github.zzqDeco.OneReader.ImportZoomAcceptance` (Personal Team signing with
+  empty-dict entitlements, `ONEREADER_CLOUDKIT_ENABLED=NO`; production app and
+  Library untouched): **35 / 35 passed** (0 failures, including
+  `CloudSyncDeviceTests` 2/2 confirming crash-free entitlement checks,
+  deterministic two-device iOS sync convergence, and Light/Dark Sync settings
+  layout).
+- Live Apple iCloud CloudKit server sync and signed App Group Share Extension
+  distribution require a paid Apple Developer Program Team; physical iPad
+  hardware acceptance remains deferred.
+
 ## v0.4.0 integrated macOS & physical iPhone acceptance
 
 On 2026-12-13, integrated `dev` (`09973ee`, combining PR #33 local OCR / Capture

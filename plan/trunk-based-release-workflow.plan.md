@@ -1,6 +1,6 @@
 # Trunk-Based Main & Immutable Release Archive Workflow Plan
 
-Status: Active — Branch `chore/trunk-based-main-workflow` from `main` (`a82506e`).
+Status: Delivered — PR #39 squash-merged to `main` (`ab559d5`), `origin/dev` retired, linear history & `release/v*` rulesets active.
 
 ## Goal
 
