@@ -21,6 +21,27 @@ including the shared dependency-lock digest before and after both native builds.
 Provider tests use fake models and injected URL protocols; CI receives no real
 model secret.
 
+## v0.5.1 maintenance macOS & simulator acceptance
+
+On 2026-12-18, trunk `main` (`fb1d8b1`, carrying PR #41 P0 audit remediation
+and Schema v16 `v16-ocr-foreign-key-cascade`) completed native validation at
+candidate version `0.5.1 (9)`:
+
+- **macOS & shared validation**: Hosted PR #41 Xcode 26.6
+  [CI 50143508753](https://github.com/zzqDeco/OneReader/actions/runs/50143508753)
+  (and 2 rounds of Codex review with 0 remaining findings) plus candidate local
+  `scripts/validate-native.sh` pass all **494 shared tests** (including
+  **38 / 38 `CloudKitSyncTests`** covering soft-delete `systemFields`
+  preservation and newer pending-upsert conflict reconciliation), release
+  compilation, Sandboxed app packaging with expanded CloudKit keys (zero
+  unexpanded `$(` in `Contents/Info.plist`), strict ad-hoc signature and
+  entitlement verification, `release/v0.5.1` release-gate fixtures, and generic
+  iPhone/iPad Simulator SDK compilation (`OneReader-iOS` and `OneReader-Share`).
+- **Hardware baseline**: Physical iPhone hardware tests were not re-executed
+  for this patch release; the last full physical iPhone baseline remains
+  `0.5.0 (8)` (`35 / 35` `OneReader-iOSLayoutTests`, recorded below). Physical
+  iPad acceptance and live paid-team CloudKit server sync remain deferred.
+
 ## v0.5.0 integrated macOS & physical iPhone acceptance
 
 On 2026-12-15, trunk `main` (carrying PR #38 native CloudKit `CKSyncEngine`
