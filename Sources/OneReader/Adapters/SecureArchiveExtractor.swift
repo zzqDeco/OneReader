@@ -4,16 +4,28 @@ import ZIPFoundation
 struct ArchiveExtractionPolicy: Sendable {
     static let epub = ArchiveExtractionPolicy(
         maximumExpandedBytes: 4 * 1_024 * 1_024 * 1_024,
-        expansionRatio: 10
+        expansionRatio: 100
     )
 
     static let github = ArchiveExtractionPolicy(
         maximumExpandedBytes: 4 * 1_024 * 1_024 * 1_024,
-        expansionRatio: 100
+        expansionRatio: 100,
+        skipSymlinks: true
     )
 
     let maximumExpandedBytes: UInt64
     let expansionRatio: UInt64
+    let skipSymlinks: Bool
+
+    init(
+        maximumExpandedBytes: UInt64,
+        expansionRatio: UInt64,
+        skipSymlinks: Bool = false
+    ) {
+        self.maximumExpandedBytes = maximumExpandedBytes
+        self.expansionRatio = expansionRatio
+        self.skipSymlinks = skipSymlinks
+    }
 }
 
 enum SecureArchiveExtractor {
@@ -39,12 +51,13 @@ enum SecureArchiveExtractor {
         for entry in archive {
             try Task.checkCancellation()
             let safePath = try validatedPath(entry.path)
+            if entry.type == .symlink {
+                if policy.skipSymlinks { continue }
+                throw AdapterError.archiveSymlink(safePath)
+            }
             let collisionKey = safePath.precomposedStringWithCanonicalMapping.lowercased()
             guard normalizedPaths.insert(collisionKey).inserted else {
                 throw AdapterError.unsafeArchivePath("重复或大小写冲突路径：\(safePath)")
-            }
-            guard entry.type != .symlink else {
-                throw AdapterError.archiveSymlink(safePath)
             }
             let added = declaredTotal.addingReportingOverflow(entry.uncompressedSize)
             declaredTotal = added.overflow ? .max : added.partialValue
@@ -62,6 +75,10 @@ enum SecureArchiveExtractor {
         for entry in archive {
             try Task.checkCancellation()
             let safePath = try validatedPath(entry.path)
+            if entry.type == .symlink {
+                if policy.skipSymlinks { continue }
+                throw AdapterError.archiveSymlink(safePath)
+            }
             let destination = root.appendingPathComponent(safePath).standardizedFileURL
             guard destination.pathComponents.starts(with: root.pathComponents) else {
                 throw AdapterError.unsafeArchivePath(entry.path)
@@ -138,14 +155,16 @@ enum SecureArchiveExtractor {
     }
 
     static func validatedPath(_ rawPath: String) throws -> String {
-        let decoded = rawPath.removingPercentEncoding ?? rawPath
-        guard !decoded.isEmpty,
-              !decoded.hasPrefix("/"),
-              !decoded.contains("\\"),
-              !decoded.unicodeScalars.contains(where: { $0.value == 0 }) else {
+        guard !rawPath.isEmpty,
+              !rawPath.hasPrefix("/"),
+              !rawPath.contains("\\"),
+              !rawPath.unicodeScalars.contains(where: { $0.value == 0 }) else {
             throw AdapterError.unsafeArchivePath(rawPath)
         }
-        let components = decoded.split(separator: "/", omittingEmptySubsequences: true)
+        var components = rawPath.split(separator: "/", omittingEmptySubsequences: true)
+        while components.first == "." {
+            components.removeFirst()
+        }
         guard !components.isEmpty,
               components.allSatisfy({ $0 != "." && $0 != ".." }) else {
             throw AdapterError.unsafeArchivePath(rawPath)

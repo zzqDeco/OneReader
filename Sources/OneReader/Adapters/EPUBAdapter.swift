@@ -5,7 +5,7 @@ import ZIPFoundation
 struct EPUBExtractionPolicy: Sendable {
     static let production = EPUBExtractionPolicy(
         maximumExpandedBytes: 4 * 1_024 * 1_024 * 1_024,
-        expansionRatio: 10
+        expansionRatio: 100
     )
 
     let maximumExpandedBytes: UInt64

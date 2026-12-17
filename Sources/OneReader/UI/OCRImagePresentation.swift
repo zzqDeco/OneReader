@@ -70,7 +70,7 @@ enum ImageViewportAnchor {
 /// A changed selection-mode flag never schedules another scroll. Superseded queued anchors cannot
 /// apply after a newer locator or after the native view has been dismantled.
 @MainActor
-private final class ImageAnchorApplication {
+final class ImageAnchorApplication {
     private(set) var appliedSignature: String?
     private var pendingSignature: String?
     private var task: Task<Void, Never>?
@@ -82,7 +82,7 @@ private final class ImageAnchorApplication {
     }
 
     func request(signature: String, ready: @escaping () -> Bool,
-                 apply: @escaping () -> Void, completion: @escaping () -> Void) {
+                 apply: @escaping () -> Void, completion: @escaping (Bool) -> Void) {
         guard signature != appliedSignature, signature != pendingSignature else { return }
         task?.cancel()
         pendingSignature = signature; isApplying = true
@@ -92,12 +92,13 @@ private final class ImageAnchorApplication {
                 do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
             }
             guard !Task.isCancelled, let self, pendingSignature == signature else { return }
-            if ready() {
+            let applied = ready()
+            if applied {
                 apply()
                 appliedSignature = signature
             }
             pendingSignature = nil; isApplying = false; task = nil
-            completion()
+            completion(applied)
         }
     }
 }
@@ -178,10 +179,10 @@ private struct NativeZoomImage: NSViewRepresentable {
                     canvas.scroll(CGPoint(x: min(max(0, x), max(0, canvas.bounds.width - visible.width)),
                         y: min(max(0, y), max(0, canvas.bounds.height - visible.height))))
                 }
-            }, completion: { [weak self] in self?.capture() })
+            }, completion: { [weak self] applied in if applied { self?.capture() } })
         }
         private func update() -> ReadingPositionUpdate? {
-            guard !restoring, let scroll, let canvas = scroll.documentView, canvas.bounds.width > 0, canvas.bounds.height > 0 else { return nil }
+            guard !restoring, let scroll, scroll.contentSize.width > 0, scroll.contentSize.height > 0, let canvas = scroll.documentView, canvas.bounds.width > 0, canvas.bounds.height > 0 else { return nil }
             let visible = canvas.visibleRect
             return ReadingPositionUpdate(locator: ImageViewportAnchor.locator(base: parent.locator, scale: scroll.magnification,
                 x: visible.minX / canvas.bounds.width, y: visible.minY / canvas.bounds.height,
@@ -352,14 +353,14 @@ private struct NativeZoomImage: UIViewRepresentable {
                         x: min(max(-inset.left, x), max(-inset.left, scroll.contentSize.width - scroll.bounds.width + inset.right)),
                         y: min(max(-inset.top, y), max(-inset.top, scroll.contentSize.height - scroll.bounds.height + inset.bottom)))
                 }
-            }, completion: { [weak self] in self?.capture() })
+            }, completion: { [weak self] applied in if applied { self?.capture() } })
         }
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { canvas }
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { capture() }
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) { if !decelerate { capture() } }
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) { capture() }
         private func update() -> ReadingPositionUpdate? {
-            guard !restoring, let scroll, canvas.frame.width > 0, canvas.frame.height > 0 else { return nil }
+            guard !restoring, let scroll, scroll.bounds.width > 0, scroll.bounds.height > 0, canvas.frame.width > 0, canvas.frame.height > 0 else { return nil }
             return ReadingPositionUpdate(locator: ImageViewportAnchor.locator(base: parent.locator, scale: scroll.zoomScale,
                 x: scroll.contentOffset.x / canvas.frame.width, y: scroll.contentOffset.y / canvas.frame.height,
                 readingPoint: CGPoint(x: scroll.contentOffset.x / canvas.frame.width,

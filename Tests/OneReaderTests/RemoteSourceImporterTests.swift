@@ -379,6 +379,256 @@ final class RemoteSourceImporterTests: XCTestCase {
         }
         XCTAssertNoThrow(try RemoteHostValidator.validate("93.184.216.34"))
     }
+
+    func testHostValidatorAllowsPublicNAT64AndFakeIPAndDistinguishesDNSFailure() throws {
+        XCTAssertNoThrow(try RemoteHostValidator.validate("64:ff9b::0101:0101"))
+        XCTAssertNoThrow(try RemoteHostValidator.validate("198.18.0.1"))
+        XCTAssertNoThrow(try RemoteHostValidator.validate("198.19.255.254"))
+
+        for host in ["64:ff9b::a00:1", "64:ff9b:1::0101:0101", "198.51.100.1", "100.64.0.1"] {
+            XCTAssertThrowsError(try RemoteHostValidator.validate(host), host) { error in
+                XCTAssertEqual(error as? RemoteSourceError, .unsafeHost(host), host)
+            }
+        }
+
+        XCTAssertThrowsError(try RemoteHostValidator.validate("a..b")) { error in
+            XCTAssertEqual(error as? RemoteSourceError, .dnsResolutionFailed("a..b"))
+        }
+    }
+
+    func testGitHubURLParsingRestrictsToRepoRootsAndTreeRefs() throws {
+        for valid in [
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo/",
+            "https://github.com/owner/repo.git",
+            "https://github.com/owner/repo/tree/main",
+            "https://github.com/owner/repo/tree/release/1.0",
+        ] {
+            let url = try XCTUnwrap(URL(string: valid))
+            XCTAssertTrue(RemoteSourceImporter.isGitHubRepositoryURL(url), valid)
+            XCTAssertEqual(try RemoteSourceImporter.parseGitHubCoordinate(from: url).slug, "owner/repo", valid)
+        }
+
+        for rejected in [
+            "https://github.com/owner/repo/issues/1",
+            "https://github.com/owner/repo/pull/2",
+            "https://github.com/owner/repo/blob/main/README.md",
+            "https://github.com/owner/repo/releases/tag/v1.0",
+            "https://github.com/owner/repo/tree",
+            "https://github.com/topics/swift",
+            "https://github.com/owner/.git",
+        ] {
+            let url = try XCTUnwrap(URL(string: rejected))
+            XCTAssertFalse(RemoteSourceImporter.isGitHubRepositoryURL(url), rejected)
+            XCTAssertThrowsError(try RemoteSourceImporter.parseGitHubCoordinate(from: url), rejected)
+        }
+    }
+
+    func testGitHubImportWithPercentEncodedSpacesEncodesWithoutCrashing() async throws {
+        let root = try remoteTestRoot("GitHubSpaces")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archiveData = try githubArchiveData(root: root)
+        let commit = String(repeating: "b", count: 40)
+        let session = makeRemoteSession()
+        defer { session.invalidateAndCancel() }
+        let recorded = RecordedRequests()
+        RemoteURLProtocol.setHandler { request in
+            guard let url = request.url else {
+                return RemoteStub(status: 400, headers: [:], body: Data())
+            }
+            recorded.append(url.absoluteString)
+            if url.host == "api.github.com", url.absoluteString.hasSuffix("/repos/my%20org/my%20repo") {
+                return RemoteStub(
+                    status: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"name":"my repo","default_branch":"release/1.0"}"#.utf8)
+                )
+            }
+            if url.host == "api.github.com", url.absoluteString.hasSuffix("/commits/release%2F1.0") {
+                return RemoteStub(
+                    status: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data("{\"sha\":\"\(commit)\"}".utf8)
+                )
+            }
+            if url.host == "codeload.github.com",
+               url.absoluteString.hasSuffix("/my%20org/my%20repo/zip/\(commit)") {
+                return RemoteStub(
+                    status: 200,
+                    headers: ["Content-Type": "application/zip"],
+                    body: archiveData
+                )
+            }
+            return RemoteStub(status: 404, headers: [:], body: Data())
+        }
+
+        let database = try LibraryDatabase(rootURL: root.appendingPathComponent("Library"))
+        let library = try ManagedLibrary(database: database, storagePolicy: remoteStoragePolicy)
+        let importer = RemoteSourceImporter(library: library, session: session, hostValidator: { _ in })
+        let imported = try await importer.importSource(
+            from: try XCTUnwrap(URL(string: "https://github.com/my%20org/my%20repo"))
+        )
+        XCTAssertEqual(imported.source.originKind, .githubRepository)
+        XCTAssertFalse(recorded.values.contains { $0.contains("%2520") || $0.contains("%252F") })
+    }
+
+    func testRedirectDelegateWithHostValidatorAllowsPublicHTTPSAndEnforcesLimit() throws {
+        let delegate = OriginBoundRedirectDelegate(
+            allowedHosts: nil,
+            maximumRedirects: 2,
+            hostValidator: { host in
+                if host == "127.0.0.1" { throw RemoteSourceError.unsafeHost(host) }
+            }
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let startURL = try XCTUnwrap(URL(string: "https://example.com/start"))
+        let task = session.dataTask(with: startURL)
+        let response = try XCTUnwrap(
+            HTTPURLResponse(url: startURL, statusCode: 302, httpVersion: nil, headerFields: nil)
+        )
+
+        var first: URLRequest?
+        delegate.urlSession(
+            session, task: task, willPerformHTTPRedirection: response,
+            newRequest: URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.other.example/a"))),
+            completionHandler: { first = $0 }
+        )
+        XCTAssertEqual(first?.url?.host, "cdn.other.example")
+
+        var unsafe: URLRequest?
+        delegate.urlSession(
+            session, task: task, willPerformHTTPRedirection: response,
+            newRequest: URLRequest(url: try XCTUnwrap(URL(string: "https://127.0.0.1/secret"))),
+            completionHandler: { unsafe = $0 }
+        )
+        XCTAssertNil(unsafe)
+        XCTAssertEqual(delegate.rejectedURL?.host, "127.0.0.1")
+
+        var overLimit: URLRequest?
+        delegate.urlSession(
+            session, task: task, willPerformHTTPRedirection: response,
+            newRequest: URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.other.example/b"))),
+            completionHandler: { overLimit = $0 }
+        )
+        XCTAssertNil(overLimit)
+
+        let plainHTTPDelegate = OriginBoundRedirectDelegate(allowedHosts: nil, hostValidator: { _ in })
+        var downgrade: URLRequest?
+        plainHTTPDelegate.urlSession(
+            session, task: task, willPerformHTTPRedirection: response,
+            newRequest: URLRequest(url: try XCTUnwrap(URL(string: "http://cdn.other.example/a"))),
+            completionHandler: { downgrade = $0 }
+        )
+        XCTAssertNil(downgrade)
+        XCTAssertEqual(plainHTTPDelegate.rejectedURL?.scheme, "http")
+    }
+
+    func testWebImportFollowsCrossHostHTTPSRedirectAndCachesPublicCDNImages() async throws {
+        let root = try remoteTestRoot("CrossHostWeb")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = makeRemoteSession()
+        defer { session.invalidateAndCancel() }
+        let recorded = RecordedRequests()
+        RemoteURLProtocol.setHandler { request in
+            guard let url = request.url else {
+                return RemoteStub(status: 400, headers: [:], body: Data())
+            }
+            recorded.append(url.absoluteString)
+            switch url.absoluteString {
+            case "https://example.com/start":
+                return RemoteStub(
+                    status: 302,
+                    headers: ["Location": "https://www.example.com/article"],
+                    body: Data()
+                )
+            case "https://www.example.com/article":
+                return RemoteStub(
+                    status: 200,
+                    headers: ["Content-Type": "text/html; charset=utf-8"],
+                    body: Data("""
+                        <html><head><title>Redirected</title></head><body>
+                        <img src="https://cdn.example.org/ok.png">
+                        <img src="http://cdn.example.org/insecure.png">
+                        <img src="https://127.0.0.1/private.png">
+                        </body></html>
+                        """.utf8)
+                )
+            case "https://cdn.example.org/ok.png":
+                return RemoteStub(
+                    status: 200,
+                    headers: ["Content-Type": "image/png"],
+                    body: Data([0x89, 0x50, 0x4e, 0x47])
+                )
+            default:
+                return RemoteStub(status: 404, headers: [:], body: Data())
+            }
+        }
+
+        let database = try LibraryDatabase(rootURL: root.appendingPathComponent("Library"))
+        let library = try ManagedLibrary(database: database, storagePolicy: remoteStoragePolicy)
+        let importer = RemoteSourceImporter(
+            library: library,
+            session: session,
+            hostValidator: { host in
+                if host == "127.0.0.1" { throw RemoteSourceError.unsafeHost(host) }
+            }
+        )
+        let imported = try await importer.importWebPage(
+            from: try XCTUnwrap(URL(string: "https://example.com/start"))
+        )
+        let manifestData = try Data(
+            contentsOf: imported.managedURL.appendingPathComponent(WebSnapshotManifest.filename)
+        )
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let manifest = try decoder.decode(WebSnapshotManifest.self, from: manifestData)
+        XCTAssertEqual(manifest.finalURL.absoluteString, "https://www.example.com/article")
+        XCTAssertEqual(manifest.cachedResources.count, 1)
+        XCTAssertEqual(manifest.cachedResources.values.first?.absoluteString, "https://cdn.example.org/ok.png")
+        XCTAssertFalse(recorded.values.contains { $0.contains("insecure.png") || $0.contains("private.png") })
+    }
+
+    func testDecodeHTMLSupportsHeaderAndMetaDeclaredNonUTF8Charsets() throws {
+        let cfGB18030 = CFStringConvertIANACharSetNameToEncoding("gb18030" as CFString)
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfGB18030))
+        let gbHeaderData = try XCTUnwrap("<html><body>中文标题</body></html>".data(using: gb18030))
+        XCTAssertTrue(
+            try XCTUnwrap(RemoteSourceImporter.decodeHTML(gbHeaderData, textEncodingName: "gbk"))
+                .contains("中文标题")
+        )
+        let gbMetaData = try XCTUnwrap(
+            "<html><head><meta charset=\"gb2312\"></head><body>元数据中文</body></html>".data(using: gb18030)
+        )
+        XCTAssertTrue(
+            try XCTUnwrap(RemoteSourceImporter.decodeHTML(gbMetaData, textEncodingName: nil))
+                .contains("元数据中文")
+        )
+        let gbHttpEquivData = try XCTUnwrap(
+            "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=gb18030\"></head><body>旧式声明</body></html>".data(using: gb18030)
+        )
+        XCTAssertTrue(
+            try XCTUnwrap(RemoteSourceImporter.decodeHTML(gbHttpEquivData, textEncodingName: nil))
+                .contains("旧式声明")
+        )
+        let latin1Data = try XCTUnwrap("<p>café</p>".data(using: .isoLatin1))
+        XCTAssertEqual(
+            RemoteSourceImporter.decodeHTML(latin1Data, textEncodingName: "iso-8859-1"),
+            "<p>café</p>"
+        )
+        XCTAssertNil(RemoteSourceImporter.decodeHTML(Data([0xff, 0xfe, 0x80]), textEncodingName: nil))
+    }
+}
+
+private final class RecordedRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+
+    var values: [String] { lock.withLock { stored } }
+
+    func append(_ value: String) {
+        lock.withLock { stored.append(value) }
+    }
 }
 
 private struct RemoteStub {
@@ -403,14 +653,25 @@ private final class RemoteURLProtocol: URLProtocol, @unchecked Sendable {
         do {
             let responseProvider = try XCTUnwrap(Self.lock.withLock { Self.handler })
             let stub = try responseProvider(request)
+            let requestURL = try XCTUnwrap(request.url)
             let response = try XCTUnwrap(
                 HTTPURLResponse(
-                    url: try XCTUnwrap(request.url),
+                    url: requestURL,
                     statusCode: stub.status,
                     httpVersion: "HTTP/1.1",
                     headerFields: stub.headers
                 )
             )
+            if (300..<400).contains(stub.status),
+               let location = stub.headers["Location"] ?? stub.headers["location"],
+               let nextURL = URL(string: location, relativeTo: requestURL)?.absoluteURL {
+                client?.urlProtocol(
+                    self,
+                    wasRedirectedTo: URLRequest(url: nextURL),
+                    redirectResponse: response
+                )
+                return
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: stub.body)
             client?.urlProtocolDidFinishLoading(self)

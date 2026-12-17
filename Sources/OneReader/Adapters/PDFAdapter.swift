@@ -198,32 +198,69 @@ struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
                 reason: "Snapshot 与 Locator 一致"
             )
         }
-        let document = try loadDocument(context)
-        guard let pageIndex = locator.pdfPageIndex,
-              pageIndex >= 0,
-              pageIndex < document.pageCount else {
+        guard let quote = locator.textQuote?.exact, !quote.isEmpty else {
             return LocatorResolution(
                 state: .orphaned,
                 requested: locator,
                 resolved: nil,
-                reason: "新 Snapshot 中页码不存在"
+                reason: "新 Snapshot 缺少可验证的精确 quote"
             )
         }
-        if let quote = locator.textQuote?.exact,
-           document.page(at: pageIndex)?.string?.contains(quote) != true {
+        let document = try loadDocument(context)
+        let originalPageIndex = locator.pdfPageIndex
+        if let pageIndex = originalPageIndex,
+           pageIndex >= 0,
+           pageIndex < document.pageCount,
+           document.page(at: pageIndex)?.string?.contains(quote) == true {
+            let relocated = Locator(
+                sourceID: context.source.id,
+                snapshotID: context.snapshot.id,
+                adapterID: descriptor.id,
+                payload: locator.payload,
+                structuralPath: locator.structuralPath,
+                textQuote: locator.textQuote,
+                fingerprint: locator.fingerprint
+            )
+            return LocatorResolution(
+                state: .relocated,
+                requested: locator,
+                resolved: relocated,
+                reason: "页码与 quote 在新 Snapshot 中仍有效"
+            )
+        }
+        var matchingPages: [Int] = []
+        for candidateIndex in 0..<document.pageCount where candidateIndex != originalPageIndex {
+            try Task.checkCancellation()
+            if document.page(at: candidateIndex)?.string?.contains(quote) == true {
+                matchingPages.append(candidateIndex)
+                if matchingPages.count > 1 { break }
+            }
+        }
+        guard matchingPages.count == 1, let relocatedPageIndex = matchingPages.first else {
             return LocatorResolution(
                 state: .orphaned,
                 requested: locator,
                 resolved: nil,
-                reason: "页码仍存在，但精确 quote 不匹配"
+                reason: matchingPages.isEmpty
+                    ? "新 Snapshot 中未找到匹配的精确 quote"
+                    : "新 Snapshot 中存在多个匹配页，无法唯一重定位"
             )
+        }
+        var payload = locator.payload
+        payload["pageIndex"] = String(relocatedPageIndex)
+        for key in [
+            "rect", "rects", "positionKind",
+            "viewportX", "viewportY", "viewportScreenX", "viewportScreenY",
+            "pageTextStartUTF16", "pageTextEndUTF16", "startUTF16", "endUTF16",
+        ] {
+            payload.removeValue(forKey: key)
         }
         let relocated = Locator(
             sourceID: context.source.id,
             snapshotID: context.snapshot.id,
             adapterID: descriptor.id,
-            payload: locator.payload,
-            structuralPath: locator.structuralPath,
+            payload: payload,
+            structuralPath: "page/\(relocatedPageIndex)",
             textQuote: locator.textQuote,
             fingerprint: locator.fingerprint
         )
@@ -231,7 +268,7 @@ struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
             state: .relocated,
             requested: locator,
             resolved: relocated,
-            reason: "页码与 quote 在新 Snapshot 中仍有效"
+            reason: "精确 quote 已在新 Snapshot 的第 \(relocatedPageIndex + 1) 页重新定位"
         )
     }
 

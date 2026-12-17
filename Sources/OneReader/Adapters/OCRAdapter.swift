@@ -102,7 +102,8 @@ struct OCRAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
         let requested: Locator
         if let locator { requested = locator }
         else if let page = revision.pages.first(where: { !$0.usesNativeText }) { requested = revision.locator(page: page) }
-        else { return try await PDFAdapter().presentation(in: context, at: nil) }
+        else if context.filenameExtension == "pdf" { return try await PDFAdapter().presentation(in: context, at: nil) }
+        else { return try await ImageAdapter().presentation(in: context, at: nil) }
         try context.validate(requested, adapterID: Self.id)
         _ = try await readFragment(in: context, at: requested, maxCharacters: 1_048_576)
         guard let page = revision.pages.first(where: { $0.pageIndex == requested.pdfPageIndex }) else { throw OCRError.missingRevision }
@@ -124,6 +125,7 @@ struct OCRAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
             return LocatorResolution(state: .current, requested: locator,
                 resolved: try enrichedLocator(locator, page: page), reason: "原始快照及不可变识别版本一致")
         } catch {
+            if error is CancellationError { throw error }
             return LocatorResolution(state: .orphaned, requested: locator, resolved: nil, reason: "原识别版本或区域不可用")
         }
     }

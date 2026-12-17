@@ -201,32 +201,42 @@ struct WebSnapshotAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Read
             )
         }
         let page = try sanitized(context)
-        let quoteMatches = locator.textQuote.map { page.plainText.contains($0.exact) } ?? false
-        let domMatches: Bool
-        if let domPath = locator.payload["domPath"] {
-            let document = try SwiftSoup.parse(page.documentHTML)
-            domMatches = try !document.select(domPath).isEmpty()
-        } else {
-            domMatches = false
-        }
-        guard domMatches || quoteMatches || locator.textQuote == nil else {
+        guard let exact = locator.textQuote?.exact, !exact.isEmpty else {
             return LocatorResolution(
                 state: .orphaned,
                 requested: locator,
                 resolved: nil,
-                reason: "新网页快照中 DOM path 与 quote 均不可用"
+                reason: "新网页快照缺少可验证的精确 quote"
             )
+        }
+        guard page.plainText.contains(exact) else {
+            return LocatorResolution(
+                state: .orphaned,
+                requested: locator,
+                resolved: nil,
+                reason: "新网页快照中精确 quote 不匹配"
+            )
+        }
+        let domPath = locator.payload["domPath"]
+        let domMatches: Bool
+        if let domPath, !domPath.isEmpty {
+            let document = try SwiftSoup.parse(page.documentHTML)
+            domMatches = (try? document.select(domPath).array())?.contains {
+                (try? $0.text())?.contains(exact) == true
+            } ?? false
+        } else {
+            domMatches = false
         }
         return LocatorResolution(
             state: .relocated,
             requested: locator,
             resolved: makeLocator(
                 context,
-                domPath: locator.payload["domPath"],
+                domPath: domMatches ? domPath : nil,
                 quote: locator.textQuote,
                 fingerprint: locator.fingerprint
             ),
-            reason: domMatches ? "DOM path 仍存在" : "精确 quote 或文档根仍可定位"
+            reason: domMatches ? "DOM path 与精确 quote 均匹配" : "精确 quote 仍存在"
         )
     }
 

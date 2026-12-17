@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import CryptoKit
 import Foundation
 import GRDB
@@ -963,6 +964,198 @@ final class AdapterContractTests: XCTestCase {
                 .supportsStructuredHighlight
         )
     }
+
+    func testDirectoryAdapterSkipsSymlinksWithoutAbortingEnumeration() async throws {
+        let root = try makeTemporaryRoot(prefix: "OneReader-DirectorySymlinkSkip")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = root.appendingPathComponent("Outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let outsideFile = outside.appendingPathComponent("secret.md")
+        try Data("secret".utf8).write(to: outsideFile)
+
+        let folder = root.appendingPathComponent("Book", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("first".utf8).write(to: folder.appendingPathComponent("a.md"))
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("link-file.md"),
+            withDestinationURL: outsideFile
+        )
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("link-dir"),
+            withDestinationURL: outside
+        )
+        try Data("last".utf8).write(to: folder.appendingPathComponent("z.md"))
+
+        let source = Source(
+            id: "dir-sym", displayName: "Book", originKind: .localDirectory,
+            originURL: folder, managedState: .ready, latestSnapshotID: "snap-1"
+        )
+        let snapshot = SourceSnapshot(
+            id: "snap-1", sourceID: source.id, revision: "tree",
+            revisionKind: .directoryTreeDigest, digest: "tree",
+            observedAt: .now, origin: folder, managedRelativePath: nil, byteCount: 0
+        )
+        let context = AdapterContext(
+            source: source, snapshot: snapshot, managedURL: folder,
+            derivedRootURL: root.appendingPathComponent("Derived")
+        )
+        let nodes = try await DirectoryAdapter().listContent(in: context, under: nil, limit: 20)
+        let paths = nodes.compactMap(\.locator.relativePath)
+        XCTAssertEqual(paths, ["a.md", "z.md"])
+    }
+
+    func testAdapterRegistryRethrowsCancellationDuringProbe() async throws {
+        let fixture = try makeFileFixture(name: "cancel.txt", content: "hello")
+        defer { fixture.remove() }
+        let registry = try AdapterRegistry(adapters: [CancellingProbeAdapter(), QuickLookAdapter()])
+        do {
+            _ = try await registry.deterministicPlan(for: fixture.context)
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+    }
+
+    func testHTMLSanitizerPreservesSafeIDDirLangAndFragmentLinks() throws {
+        let sanitized = try HTMLSanitizer.sanitize(
+            """
+            <html><body>
+            <h2 id="sec-1" dir="rtl" lang="ar" onclick="evil()">Heading</h2>
+            <a href="#sec-1">Jump</a>
+            <a href="javascript:evil()">Bad</a>
+            </body></html>
+            """,
+            baseURL: URL(fileURLWithPath: "/tmp/local.html")
+        )
+        XCTAssertTrue(sanitized.documentHTML.contains("id=\"sec-1\""), sanitized.documentHTML)
+        XCTAssertTrue(sanitized.documentHTML.contains("dir=\"rtl\""), sanitized.documentHTML)
+        XCTAssertTrue(sanitized.documentHTML.contains("lang=\"ar\""), sanitized.documentHTML)
+        XCTAssertTrue(sanitized.documentHTML.contains("href=\"#sec-1\""), sanitized.documentHTML)
+        XCTAssertFalse(sanitized.documentHTML.contains("onclick"))
+        XCTAssertFalse(sanitized.documentHTML.contains("javascript:"))
+    }
+
+    func testHTMLWebSnapshotPDFAndImageResolveChangedSnapshotsSafely() async throws {
+        let htmlFixture = try makeFileFixture(
+            name: "doc.html",
+            content: "<html><body><h1>Replaced</h1><p>Moved quote</p></body></html>"
+        )
+        defer { htmlFixture.remove() }
+        let htmlAdapter = HTMLAdapter()
+        let staleQuote = Locator(
+            sourceID: htmlFixture.context.source.id, snapshotID: "old",
+            adapterID: HTMLAdapter.id, payload: ["path": "doc.html", "domPath": "body > h1:nth-of-type(1)"],
+            structuralPath: "body > h1:nth-of-type(1)",
+            textQuote: TextQuote(prefix: nil, exact: "Deleted heading", suffix: nil)
+        )
+        let staleQuoteState = try await htmlAdapter.resolve(staleQuote, in: htmlFixture.context).state
+        XCTAssertEqual(staleQuoteState, .orphaned)
+        let nilQuote = Locator(
+            sourceID: htmlFixture.context.source.id, snapshotID: "old",
+            adapterID: HTMLAdapter.id, payload: ["path": "doc.html", "domPath": "body > h1:nth-of-type(1)"]
+        )
+        let nilQuoteState = try await htmlAdapter.resolve(nilQuote, in: htmlFixture.context).state
+        XCTAssertEqual(nilQuoteState, .orphaned)
+        let movedQuote = Locator(
+            sourceID: htmlFixture.context.source.id, snapshotID: "old",
+            adapterID: HTMLAdapter.id, payload: ["path": "doc.html", "domPath": "body > h1:nth-of-type(1)"],
+            textQuote: TextQuote(prefix: nil, exact: "Moved quote", suffix: nil)
+        )
+        let movedResolution = try await htmlAdapter.resolve(movedQuote, in: htmlFixture.context)
+        XCTAssertEqual(movedResolution.state, .relocated)
+        XCTAssertNil(movedResolution.resolved?.payload["domPath"])
+
+        let webRoot = try makeTemporaryRoot(prefix: "OneReader-WebResolve")
+        defer { try? FileManager.default.removeItem(at: webRoot) }
+        try Data("<html><body><h1>New Title</h1></body></html>".utf8)
+            .write(to: webRoot.appendingPathComponent("index.html"))
+        let manifest = WebSnapshotManifest(
+            schemaVersion: WebSnapshotManifest.schemaVersion,
+            requestedURL: try XCTUnwrap(URL(string: "https://example.com")),
+            finalURL: try XCTUnwrap(URL(string: "https://example.com")),
+            canonicalURL: nil, title: "New Title", fetchedAt: .now, cachedResources: [:]
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(manifest).write(
+            to: webRoot.appendingPathComponent(WebSnapshotManifest.filename)
+        )
+        let webSource = Source(
+            id: "web-src", displayName: "New Title", originKind: .remoteURL,
+            originURL: URL(string: "https://example.com"), managedState: .ready, latestSnapshotID: "web-2"
+        )
+        let webSnapshot = SourceSnapshot(
+            id: "web-2", sourceID: "web-src", revision: "rev-2", revisionKind: .webSnapshot,
+            digest: "rev-2", observedAt: .now, origin: URL(string: "https://example.com")!,
+            managedRelativePath: nil, byteCount: 0
+        )
+        let webContext = AdapterContext(
+            source: webSource, snapshot: webSnapshot, managedURL: webRoot,
+            derivedRootURL: webRoot.appendingPathComponent("Derived")
+        )
+        let webStale = Locator(
+            sourceID: "web-src", snapshotID: "web-1", adapterID: WebSnapshotAdapter.id,
+            payload: ["path": "index.html", "domPath": "body > h1:nth-of-type(1)"],
+            textQuote: TextQuote(prefix: nil, exact: "Old Title", suffix: nil)
+        )
+        let webStaleState = try await WebSnapshotAdapter().resolve(webStale, in: webContext).state
+        XCTAssertEqual(webStaleState, .orphaned)
+        let webNilQuote = Locator(
+            sourceID: "web-src", snapshotID: "web-1", adapterID: WebSnapshotAdapter.id,
+            payload: ["path": "index.html", "domPath": "body > h1:nth-of-type(1)"]
+        )
+        let webNilQuoteState = try await WebSnapshotAdapter().resolve(webNilQuote, in: webContext).state
+        XCTAssertEqual(webNilQuoteState, .orphaned)
+
+        let pdfRoot = try makeTemporaryRoot(prefix: "OneReader-PDFResolve")
+        defer { try? FileManager.default.removeItem(at: pdfRoot) }
+        let pdfURL = pdfRoot.appendingPathComponent("text.pdf")
+        try createTextPDF(at: pdfURL, pages: ["Alpha page one", "Unique target quote"])
+        let pdfContext = try makeContext(url: pdfURL, displayName: "text.pdf")
+        let pdfAdapter = PDFAdapter()
+        let pdfNoQuote = Locator(
+            sourceID: pdfContext.source.id, snapshotID: "old", adapterID: PDFAdapter.id,
+            payload: ["pageIndex": "0"], structuralPath: "page/0"
+        )
+        let pdfNoQuoteState = try await pdfAdapter.resolve(pdfNoQuote, in: pdfContext).state
+        XCTAssertEqual(pdfNoQuoteState, .orphaned)
+        let pdfShifted = Locator(
+            sourceID: pdfContext.source.id, snapshotID: "old", adapterID: PDFAdapter.id,
+            payload: ["pageIndex": "0", "rect": "10,10,50,20"], structuralPath: "page/0",
+            textQuote: TextQuote(prefix: nil, exact: "Unique target quote", suffix: nil)
+        )
+        let pdfRelocated = try await pdfAdapter.resolve(pdfShifted, in: pdfContext)
+        XCTAssertEqual(pdfRelocated.state, .relocated)
+        XCTAssertEqual(pdfRelocated.resolved?.pdfPageIndex, 1)
+        XCTAssertNil(pdfRelocated.resolved?.payload["rect"])
+        let pdfMissing = Locator(
+            sourceID: pdfContext.source.id, snapshotID: "old", adapterID: PDFAdapter.id,
+            payload: ["pageIndex": "0"], structuralPath: "page/0",
+            textQuote: TextQuote(prefix: nil, exact: "Absent phrase", suffix: nil)
+        )
+        let pdfMissingState = try await pdfAdapter.resolve(pdfMissing, in: pdfContext).state
+        XCTAssertEqual(pdfMissingState, .orphaned)
+
+        let imageFixture = try makeFileFixture(name: "photo.png", data: Data([0x89, 0x50, 0x4e, 0x47]))
+        defer { imageFixture.remove() }
+        let imageAdapter = ImageAdapter()
+        let imageOld = Locator(
+            sourceID: imageFixture.context.source.id, snapshotID: "old",
+            adapterID: ImageAdapter.id, payload: ["pageIndex": "0"]
+        )
+        let imageOldState = try await imageAdapter.resolve(imageOld, in: imageFixture.context).state
+        XCTAssertEqual(imageOldState, .orphaned)
+        let imageWrongSource = Locator(
+            sourceID: "other-source", snapshotID: imageFixture.context.snapshot.id,
+            adapterID: ImageAdapter.id, payload: ["pageIndex": "0"]
+        )
+        do {
+            _ = try await imageAdapter.resolve(imageWrongSource, in: imageFixture.context)
+            XCTFail("Expected invalidLocator for mismatched sourceID")
+        } catch is AdapterError {
+            // Expected.
+        }
+    }
 }
 
 private struct AdapterFileFixture {
@@ -1165,6 +1358,39 @@ private actor IndexConcurrencyCounter {
     var completed = 0
     func begin() { active += 1; maximum = max(maximum, active) }
     func end() { active -= 1; completed += 1 }
+}
+
+private struct CancellingProbeAdapter: ProbingAdapter {
+    let descriptor = AdapterDescriptor(
+        id: "test.cancelling-probe",
+        version: "1.0.0",
+        displayName: "Cancelling",
+        probeRule: AdapterProbeRule(filenameExtensions: [], mediaTypes: [], sourceOrigins: []),
+        capabilities: [.probe],
+        limitations: []
+    )
+
+    func probe(_ context: AdapterContext) async throws -> AdapterProbeMatch? {
+        throw CancellationError()
+    }
+}
+
+private func createTextPDF(at url: URL, pages: [String]) throws {
+    var mediaBox = CGRect(x: 0, y: 0, width: 400, height: 300)
+    guard let consumer = CGDataConsumer(url: url as CFURL),
+          let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+        throw CocoaError(.fileWriteUnknown)
+    }
+    for text in pages {
+        context.beginPDFPage(nil)
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 16)])
+        )
+        context.textPosition = CGPoint(x: 24, y: 200)
+        CTLineDraw(line, context)
+        context.endPDFPage()
+    }
+    context.closePDF()
 }
 
 private let unlimitedStoragePolicy = LibraryStoragePolicy(

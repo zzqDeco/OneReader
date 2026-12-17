@@ -189,6 +189,64 @@ final class EPUBAdapterSecurityTests: XCTestCase {
             }
         }
     }
+
+    func testSecureExtractorSkipsSymlinksForGitHubPolicy() throws {
+        let root = try makeRoot("OneReader-GitHub-Symlink")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archiveURL = root.appendingPathComponent("repo.zip")
+        let output = root.appendingPathComponent("out", isDirectory: true)
+        try createArchive(
+            at: archiveURL,
+            entries: [
+                ("repo-sha/README.md", .file, Data("# Hello".utf8), .deflate),
+                ("repo-sha/link", .symlink, Data("../outside".utf8), .none),
+            ]
+        )
+
+        try SecureArchiveExtractor.extract(
+            archiveURL: archiveURL,
+            to: output,
+            policy: .github
+        )
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: output.appendingPathComponent("repo-sha/README.md").path
+            )
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: output.appendingPathComponent("repo-sha/link").path
+            )
+        )
+        XCTAssertNil(
+            try? FileManager.default.attributesOfItem(
+                atPath: output.appendingPathComponent("repo-sha/link").path
+            )
+        )
+    }
+
+    func testSecureExtractorPreservesPercentEncodingAndNormalizesLeadingDotSlash() throws {
+        XCTAssertEqual(
+            try SecureArchiveExtractor.validatedPath("./OEBPS/100%20done%2Fraw.xhtml"),
+            "OEBPS/100%20done%2Fraw.xhtml"
+        )
+        XCTAssertEqual(
+            try SecureArchiveExtractor.validatedPath("././docs/file.md"),
+            "docs/file.md"
+        )
+        for bad in ["./../escape.txt", "a/./b.txt", "./", "/abs.txt", "a\\b.txt", "a\0b.txt"] {
+            XCTAssertThrowsError(try SecureArchiveExtractor.validatedPath(bad), bad) { error in
+                guard case AdapterError.unsafeArchivePath = error else {
+                    return XCTFail("Unexpected error for \(bad): \(error)")
+                }
+            }
+        }
+        XCTAssertEqual(EPUBExtractionPolicy.production.expansionRatio, 100)
+        XCTAssertEqual(ArchiveExtractionPolicy.epub.expansionRatio, 100)
+        XCTAssertFalse(ArchiveExtractionPolicy.epub.skipSymlinks)
+        XCTAssertTrue(ArchiveExtractionPolicy.github.skipSymlinks)
+    }
 }
 
 private struct EPUBFixture {

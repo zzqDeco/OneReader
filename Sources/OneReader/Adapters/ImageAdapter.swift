@@ -39,6 +39,19 @@ struct ImageAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, RenderingA
     }
 
     func resolve(_ locator: Locator, in context: AdapterContext) async throws -> LocatorResolution {
+        guard locator.sourceID == context.source.id,
+              locator.adapterID == Self.id,
+              locator.schemaVersion == Locator.currentSchemaVersion else {
+            throw AdapterError.invalidLocator("图像 Source、Adapter 或 schema 不匹配")
+        }
+        guard locator.snapshotID == context.snapshot.id else {
+            return LocatorResolution(
+                state: .orphaned,
+                requested: locator,
+                resolved: nil,
+                reason: "原始图像快照已变更，几何位置不能自动迁移"
+            )
+        }
         try context.validate(locator, adapterID: Self.id)
         return LocatorResolution(state: .current, requested: locator, resolved: locator, reason: "原始图像快照一致")
     }

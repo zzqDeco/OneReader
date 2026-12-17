@@ -300,7 +300,8 @@ enum InlineHighlightSupport {
         return """
             (() => {
               const highlights = \(safeJSON);
-              const previousApplying = Boolean(window.__oneReaderApplyingAnchor);
+              const nextAnchorDepth = (typeof window.__oneReaderAnchorDepth === 'number' ? window.__oneReaderAnchorDepth : 0) + 1;
+              window.__oneReaderAnchorDepth = nextAnchorDepth;
               window.__oneReaderApplyingAnchor = true;
               try {
                 const existing = document.querySelectorAll('mark[data-onereader-highlight]');
@@ -411,7 +412,9 @@ enum InlineHighlightSupport {
                 return appliedCount;
               } finally {
                 requestAnimationFrame(() => {
-                  window.__oneReaderApplyingAnchor = previousApplying;
+                  const remainingAnchorDepth = Math.max(0, (typeof window.__oneReaderAnchorDepth === 'number' ? window.__oneReaderAnchorDepth : 1) - 1);
+                  window.__oneReaderAnchorDepth = remainingAnchorDepth;
+                  window.__oneReaderApplyingAnchor = remainingAnchorDepth > 0;
                 });
               }
             })();
