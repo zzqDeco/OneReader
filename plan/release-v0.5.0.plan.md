@@ -1,6 +1,6 @@
 # v0.5.0 Native CloudKit Sync & Immutable Archive Release
 
-Status: Active
+Status: Delivered
 
 Branch: `chore/prepare-release-v0.5.0` → `main` → immutable archive `release/v0.5.0`
 
@@ -34,7 +34,7 @@ pipeline.
   - PR #38 (`a82506e`) passed hosted `main` push CI [Run #49285821284](https://github.com/zzqDeco/OneReader/actions/runs/49285821284) and 5 rounds of review (0 remaining findings).
   - PR #39 (`ab559d5`) passed hosted `main` push CI [Run #49310558365](https://github.com/zzqDeco/OneReader/actions/runs/49310558365) (0 findings).
 - **Candidate `0.5.0 (8)` validation**:
-  - Physical **iPhone 18 Pro Max** (`00008160-0006456A0CD0000A`, isolated bundle `io.github.zzqDeco.OneReader.ImportZoomAcceptance`, Personal Team `92ULR275Z5`, `ONEREADER_CLOUDKIT_ENABLED=NO`):
+  - Physical **iPhone 18 Pro Max** (UDID redacted, isolated bundle `io.github.zzqDeco.OneReader.ImportZoomAcceptance`, Personal Team (redacted), `ONEREADER_CLOUDKIT_ENABLED=NO`):
     - `OneReader-iOSLayoutTests`: **35 / 35 passed** (0 failures, including `CloudSyncDeviceTests` 2/2).
   - Local `scripts/validate-native.sh && git diff --check` (455/455 shared tests, release build, Sandbox packaging/codesign/entitlements, release-gate fixtures for `release/v0.5.0`, universal iOS Simulator build).
   - Hosted PR `CI / Native validation` on `chore/prepare-release-v0.5.0 -> main`, squash-merge to `main`, `main` push CI, immutable `release/v0.5.0` branch push triggering `.github/workflows/release.yml`, automatic annotated `v0.5.0` tag + GitHub Release creation, and post-publication downloaded DMG/ZIP checksum/codesign/Sandbox/version verification.
@@ -45,5 +45,5 @@ pipeline.
 - [x] Version `0.5.0 (8)`, `OneReader.xcodeproj`, release notes, acceptance, and indexes synchronized
 - [x] Physical iPhone `0.5.0 (8)` `OneReader-iOSLayoutTests` 35/35 passed
 - [x] Local `scripts/validate-native.sh && git diff --check` passed
-- [ ] Release prep PR squash-merged to `main` with green hosted CI and review
-- [ ] Immutable `release/v0.5.0` pushed from verified `main` tip; Release pipeline published annotated `v0.5.0` tag & GitHub Release; downloaded DMG/ZIP assets verified
+- [x] Release prep PR (#40) squash-merged to `main` (`e95795a`) with green hosted CI ([PR Run #49336741489](https://github.com/zzqDeco/OneReader/actions/runs/49336741489), [`main` Run #49340507842](https://github.com/zzqDeco/OneReader/actions/runs/49340507842)) and review (0 findings)
+- [x] Immutable `release/v0.5.0` pushed from verified `main` tip (`e95795a`); Release pipeline ([Run #49347217313](https://github.com/zzqDeco/OneReader/actions/runs/49347217313)) published annotated `v0.5.0` tag & GitHub Release; all 6 downloaded assets verified

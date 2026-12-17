@@ -455,6 +455,113 @@ final class ProviderConnectionTesterTests: XCTestCase {
         XCTAssertEqual(result.category, "provider-unavailable")
     }
 
+    func testCapabilityProbeAcceptsNormalizedOKStreamingAck() async throws {
+        let fixture = try ProviderTestFixture()
+        defer { fixture.remove() }
+        let profile = fixture.profile(timeout: 1)
+        try fixture.database.saveProviderProfile(profile)
+        let tester = ProviderConnectionTester(
+            database: fixture.database,
+            factory: StubProviderLanguageModelFactory(
+                model: ProbeLanguageModel(behavior: .normalizedOKStream)
+            )
+        )
+
+        let result = await tester.test(profile: profile, secret: nil)
+
+        XCTAssertTrue(result.succeeded)
+        XCTAssertEqual(
+            result.capabilities,
+            [.connection, .structuredGeneration, .toolCalling, .streaming]
+        )
+        XCTAssertEqual(result.category, "ok")
+
+        for accepted in ["ok", "OK", "Ok", " ok \n", "ok.", "OK!\n", "ok..."] {
+            XCTAssertTrue(
+                ProviderConnectionTester.matchesStreamProbeAck(accepted),
+                "Expected \(accepted.debugDescription) to be accepted"
+            )
+        }
+        for rejected in [nil, "", "   ", "okay", "ok?", "ok sure", ".ok", "!ok", "not ok"] {
+            XCTAssertFalse(
+                ProviderConnectionTester.matchesStreamProbeAck(rejected),
+                "Expected \(String(describing: rejected)) to be rejected"
+            )
+        }
+    }
+
+    func testRedactorPreservesSafeReasonCodesAndRedactsUnsafeStrings() {
+        XCTAssertEqual(
+            AgentRedactor.category(for: ReadingAgentError.providerUnavailable("timeout")),
+            "provider-unavailable"
+        )
+        XCTAssertEqual(
+            AgentRedactor.safeReasonCode(
+                for: ReadingAgentError.validationRejected("citation-not-grounded")
+            ),
+            "citation-not-grounded"
+        )
+        XCTAssertEqual(
+            AgentRedactor.safeReasonCode(for: ReadingAgentError.providerUnavailable("timeout")),
+            "timeout"
+        )
+        XCTAssertEqual(
+            AgentRedactor.safeReasonCode(
+                for: ReadingAgentError.invalidProviderEndpoint("loopback-required")
+            ),
+            "loopback-required"
+        )
+        XCTAssertEqual(
+            AgentRedactor.safeReasonCode(for: ReadingAgentError.unknownTool("bash")),
+            "unregistered"
+        )
+        for unsafe in [
+            "",
+            "-leading-dash",
+            "UPPERCASE",
+            "HTTP 500: Bearer sk-secret /Users/private",
+            "has_underscore",
+            String(repeating: "a", count: 65),
+        ] {
+            XCTAssertEqual(
+                AgentRedactor.safeReasonCode(for: ReadingAgentError.validationRejected(unsafe)),
+                "validation-rejected"
+            )
+            XCTAssertEqual(
+                AgentRedactor.publicError(for: ReadingAgentError.providerUnavailable(unsafe))
+                    as? ReadingAgentError,
+                .providerUnavailable("provider-unavailable")
+            )
+        }
+        XCTAssertEqual(
+            AgentRedactor.publicError(for: ReadingAgentError.providerUnavailable("timeout"))
+                as? ReadingAgentError,
+            .providerUnavailable("timeout")
+        )
+        XCTAssertEqual(
+            AgentRedactor.publicError(
+                for: ReadingAgentError.validationRejected("citation-not-grounded")
+            ) as? ReadingAgentError,
+            .validationRejected("citation-not-grounded")
+        )
+        XCTAssertEqual(
+            AgentRedactor.publicError(
+                for: ReadingAgentError.invalidStructuredOutput("missing-key-citations")
+            ) as? ReadingAgentError,
+            .invalidStructuredOutput("missing-key-citations")
+        )
+        XCTAssertEqual(
+            AgentRedactor.publicError(for: ReadingAgentError.unknownTool("bash"))
+                as? ReadingAgentError,
+            .unknownTool("unregistered")
+        )
+        XCTAssertEqual(
+            AgentRedactor.publicError(for: NSError(domain: "test", code: 1))
+                as? ReadingAgentError,
+            .providerUnavailable("runtime-error")
+        )
+    }
+
     func testCapabilityProbeRejectsRepeatedAndConcurrentToolCallsWithinBound() async throws {
         for behavior in [ProbeBehavior.repeatedToolLoop, .concurrentToolCalls] {
             let fixture = try ProviderTestFixture()
@@ -760,6 +867,7 @@ private struct CumulativeTransportProbeFactory: ProviderLanguageModelFactory {
 private enum ProbeBehavior: Sendable {
     case success
     case cumulativeStream
+    case normalizedOKStream
     case wrongStreamContent
     case slowGenerate
     case slowStream
@@ -898,6 +1006,8 @@ private final class ProbeLanguageModel: LanguageModel, @unchecked Sendable {
                     contents = [String(repeating: "x", count: 8_192)]
                 case .cumulativeStream:
                     contents = ["o", "ok"]
+                case .normalizedOKStream:
+                    contents = ["  OK.\n"]
                 case .wrongStreamContent:
                     contents = ["okay"]
                 default:

@@ -148,7 +148,8 @@ probe share one cumulative raw-response budget rather than resetting it per
 request. Anthropic 0.5.5 cumulative text prefixes are compared as exact UTF-8
 bytes and normalized into deltas before SwiftAgent aggregation; canonically
 equivalent but byte-distinct prefixes fail closed. The streaming probe succeeds
-only when its final content is exactly `ok`. An unsaved Provider draft can be
+only when its final content normalizes (trimming surrounding whitespace and
+trailing `.`/`!`, case-insensitively) to `ok`. An unsaved Provider draft can be
 tested with its explicit in-memory secret before a Keychain reference exists.
 Draft probes receive no persistence authority, and replacing the secret always
 makes the result non-persistable. Saved-profile tests capture the Provider

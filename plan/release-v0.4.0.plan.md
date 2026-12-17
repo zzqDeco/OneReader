@@ -34,7 +34,7 @@ Preview release.
 
 - **Integrated `dev` baseline (`09973ee`)**:
   - PR #34 final head `3b8f66d` passed hosted CI [Run #48998783984](https://github.com/zzqDeco/OneReader/actions/runs/48998783984) (`Native validation`, Xcode 26.6, 427 shared tests, release build, Sandbox package/codesign/entitlements, universal iOS Simulator build).
-  - Physical **iPhone 18 Pro Max** (`iOS 27.2.1`, isolated bundle `io.github.zzqDeco.OneReader.ImportZoomAcceptance`, Personal Team `92ULR275Z5` with empty-dict entitlements):
+  - Physical **iPhone 18 Pro Max** (`iOS 27.2.1`, isolated bundle `io.github.zzqDeco.OneReader.ImportZoomAcceptance`, Personal Team (redacted) with empty-dict entitlements):
     - `OneReader-iOSLayoutTests`: **33 / 33 passed** (0 failures)
     - `OneReader-iOSUITests`: **18 / 18 passed** (0 failures; 1 opt-in unbundled public-PDF case skipped with `ONEREADER_IOS_PUBLIC_PDF_TEST=NO`).
     - Caught and fixed compact `LibraryHomeView` header wrapping (`12pt` compact spacing), bottom-search-bar occlusion when tapping row-2 shelf cards, and Capture Inbox default flow alignment in `FileImportAndPDFZoomUITests`.

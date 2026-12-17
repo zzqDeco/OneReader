@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 enum RemoteSourceError: LocalizedError, Equatable {
     case unsupportedScheme(String)
     case unsafeHost(String)
+    case dnsResolutionFailed(String)
+    case invalidURL(String)
     case invalidResponse
     case httpStatus(Int)
     case redirectRejected(String)
@@ -21,6 +23,10 @@ enum RemoteSourceError: LocalizedError, Equatable {
             "不支持的 URL scheme：\(scheme)。"
         case let .unsafeHost(host):
             "为防止读取本机或私网服务，已拒绝远程主机：\(host)。"
+        case let .dnsResolutionFailed(host):
+            "无法解析远程主机：\(host)。"
+        case let .invalidURL(url):
+            "远程 URL 无效：\(url)。"
         case .invalidResponse:
             "远程来源返回了无法识别的响应。"
         case let .httpStatus(status):
@@ -151,7 +157,7 @@ actor RemoteSourceImporter {
         guard let requestedHost = requestedURL.host else {
             throw RemoteSourceError.invalidResponse
         }
-        try hostValidator(requestedHost)
+        try await validateHostOffPool(requestedHost)
         let temporaryRoot = fileManager.temporaryDirectory.appendingPathComponent(
             "OneReader-Remote-Refresh-\(UUID().uuidString.lowercased())",
             isDirectory: true
@@ -163,7 +169,7 @@ actor RemoteSourceImporter {
         let response = try await download(
             requestedURL,
             to: downloadedURL,
-            allowedHosts: Set([requestedURL.host?.lowercased()].compactMap { $0 }),
+            allowedHosts: nil,
             maximumBytes: 4 * 1_024 * 1_024 * 1_024,
             accept: "text/html,application/xhtml+xml;q=0.9,application/pdf,application/epub+zip,text/markdown,text/plain,*/*;q=0.1"
         )
@@ -185,7 +191,10 @@ actor RemoteSourceImporter {
                 actual: Int64(htmlData.count)
             )
         }
-        guard let html = String(data: htmlData, encoding: .utf8) else {
+        guard let html = Self.decodeHTML(
+            htmlData,
+            textEncodingName: response.textEncodingName
+        ) else {
             throw RemoteSourceError.invalidResponse
         }
         let finalURL = response.url ?? requestedURL
@@ -216,7 +225,7 @@ actor RemoteSourceImporter {
         guard let requestedHost = requestedURL.host else {
             throw RemoteSourceError.invalidResponse
         }
-        try hostValidator(requestedHost)
+        try await validateHostOffPool(requestedHost)
         let temporaryRoot = fileManager.temporaryDirectory.appendingPathComponent(
             "OneReader-Remote-\(UUID().uuidString.lowercased())",
             isDirectory: true
@@ -228,7 +237,7 @@ actor RemoteSourceImporter {
         let response = try await download(
             requestedURL,
             to: downloadedURL,
-            allowedHosts: Set([requestedURL.host?.lowercased()].compactMap { $0 }),
+            allowedHosts: nil,
             maximumBytes: 4 * 1_024 * 1_024 * 1_024,
             accept: "text/html,application/xhtml+xml;q=0.9,application/pdf,application/epub+zip,text/markdown,text/plain,*/*;q=0.1"
         )
@@ -262,7 +271,10 @@ actor RemoteSourceImporter {
                 actual: Int64(htmlData.count)
             )
         }
-        guard let html = String(data: htmlData, encoding: .utf8) else {
+        guard let html = Self.decodeHTML(
+            htmlData,
+            textEncodingName: response.textEncodingName
+        ) else {
             throw RemoteSourceError.invalidResponse
         }
         let finalURL = response.url ?? requestedURL
@@ -296,7 +308,7 @@ actor RemoteSourceImporter {
         let coordinate = try Self.parseGitHubCoordinate(from: repositoryURL)
         let allowedAPIHosts: Set<String> = ["api.github.com"]
         let metadataPayload = try await fetchData(
-            Self.githubAPIURL(["repos", coordinate.owner, coordinate.repository]),
+            try Self.githubAPIURL(["repos", coordinate.owner, coordinate.repository]),
             allowedHosts: allowedAPIHosts,
             maximumBytes: 2 * 1_024 * 1_024,
             accept: "application/vnd.github+json"
@@ -308,7 +320,7 @@ actor RemoteSourceImporter {
             throw RemoteSourceError.invalidGitHubMetadata
         }
         let commitPayload = try await fetchData(
-            Self.githubAPIURL([
+            try Self.githubAPIURL([
                 "repos", coordinate.owner, coordinate.repository,
                 "commits", metadata.defaultBranch,
             ]),
@@ -332,7 +344,7 @@ actor RemoteSourceImporter {
         try fileManager.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: temporaryRoot) }
 
-        let codeloadURL = Self.githubArchiveURL(coordinate: coordinate, revision: commit.sha)
+        let codeloadURL = try Self.githubArchiveURL(coordinate: coordinate, revision: commit.sha)
         try await download(
             codeloadURL,
             to: archiveURL,
@@ -368,7 +380,7 @@ actor RemoteSourceImporter {
         let coordinate = try Self.parseGitHubCoordinate(from: repositoryURL)
         let allowedAPIHosts: Set<String> = ["api.github.com"]
         let metadataPayload = try await fetchData(
-            Self.githubAPIURL(["repos", coordinate.owner, coordinate.repository]),
+            try Self.githubAPIURL(["repos", coordinate.owner, coordinate.repository]),
             allowedHosts: allowedAPIHosts,
             maximumBytes: 2 * 1_024 * 1_024,
             accept: "application/vnd.github+json"
@@ -380,7 +392,7 @@ actor RemoteSourceImporter {
             throw RemoteSourceError.invalidGitHubMetadata
         }
         let commitPayload = try await fetchData(
-            Self.githubAPIURL([
+            try Self.githubAPIURL([
                 "repos", coordinate.owner, coordinate.repository,
                 "commits", metadata.defaultBranch,
             ]),
@@ -404,7 +416,7 @@ actor RemoteSourceImporter {
         try fileManager.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: temporaryRoot) }
         try await download(
-            Self.githubArchiveURL(coordinate: coordinate, revision: commit.sha),
+            try Self.githubArchiveURL(coordinate: coordinate, revision: commit.sha),
             to: archiveURL,
             allowedHosts: ["codeload.github.com"],
             maximumBytes: 1 * 1_024 * 1_024 * 1_024,
@@ -455,18 +467,22 @@ actor RemoteSourceImporter {
         for image in images.prefix(64) {
             try Task.checkCancellation()
             let rawSource = try image.attr("src")
-            guard !rawSource.lowercased().hasPrefix("data:"),
+            let isDataURL = rawSource.lowercased().hasPrefix("data:")
+            guard !isDataURL,
                   let resourceURL = URL(string: rawSource, relativeTo: finalURL)?.absoluteURL,
-                  Self.sameOrigin(resourceURL, finalURL) else {
-                if !rawSource.lowercased().hasPrefix("data:") {
+                  resourceURL.scheme?.lowercased() == "https",
+                  let resourceHost = resourceURL.host,
+                  !resourceHost.isEmpty else {
+                if !isDataURL {
                     try image.removeAttr("src")
                 }
                 continue
             }
             do {
+                try await validateHostOffPool(resourceHost)
                 let payload = try await fetchData(
                     resourceURL,
-                    allowedHosts: Set([finalURL.host?.lowercased()].compactMap { $0 }),
+                    allowedHosts: nil,
                     maximumBytes: 5 * 1_024 * 1_024,
                     accept: "image/*"
                 )
@@ -474,11 +490,11 @@ actor RemoteSourceImporter {
                     try image.removeAttr("src")
                     continue
                 }
-                totalResourceBytes += payload.data.count
-                guard totalResourceBytes <= 50 * 1_024 * 1_024 else {
+                guard totalResourceBytes + payload.data.count <= 50 * 1_024 * 1_024 else {
                     try image.removeAttr("src")
                     continue
                 }
+                totalResourceBytes += payload.data.count
                 let digest = AdapterUtilities.sha256(payload.data)
                 let fileExtension = Self.resourceExtension(
                     url: resourceURL,
@@ -523,9 +539,23 @@ actor RemoteSourceImporter {
         return manifest
     }
 
+    private func validateHostOffPool(_ host: String) async throws {
+        let validator = hostValidator
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    try validator(host)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private func fetchData(
         _ url: URL,
-        allowedHosts: Set<String>,
+        allowedHosts: Set<String>?,
         maximumBytes: Int64,
         accept: String
     ) async throws -> (data: Data, response: HTTPURLResponse) {
@@ -552,7 +582,7 @@ actor RemoteSourceImporter {
     private func download(
         _ url: URL,
         to destination: URL,
-        allowedHosts: Set<String>,
+        allowedHosts: Set<String>?,
         maximumBytes: Int64,
         accept: String,
         timeout: TimeInterval = 120
@@ -563,7 +593,8 @@ actor RemoteSourceImporter {
         request.setValue("OneReader/0.2", forHTTPHeaderField: "User-Agent")
         let redirectDelegate = OriginBoundRedirectDelegate(
             allowedHosts: allowedHosts,
-            maximumBytes: maximumBytes
+            maximumBytes: maximumBytes,
+            hostValidator: allowedHosts == nil ? hostValidator : nil
         )
         let temporaryURL: URL
         let response: URLResponse
@@ -620,11 +651,16 @@ actor RemoteSourceImporter {
         return root
     }
 
+    private static let reservedGitHubOwners: Set<String> = [
+        "about", "codespaces", "collections", "contact", "discussions", "enterprise",
+        "events", "explore", "features", "issues", "join", "login", "marketplace",
+        "new", "notifications", "organizations", "orgs", "pricing", "pulls",
+        "search", "security", "sessions", "settings", "signup", "site", "sponsors",
+        "stars", "topics", "trending", "watching",
+    ]
+
     static func isGitHubRepositoryURL(_ url: URL) -> Bool {
-        let host = url.host?.lowercased()
-        guard host == "github.com" || host == "www.github.com" else { return false }
-        let components = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
-        return components.count >= 2
+        (try? parseGitHubCoordinate(from: url)) != nil
     }
 
     static func parseGitHubCoordinate(from url: URL) throws -> GitHubRepositoryCoordinate {
@@ -634,16 +670,23 @@ actor RemoteSourceImporter {
             throw RemoteSourceError.invalidGitHubMetadata
         }
         let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
-        guard parts.count >= 2 else {
+        let isRepositoryRoot = parts.count == 2
+        let isTreeRef = parts.count >= 4 && parts[2] == "tree"
+        guard isRepositoryRoot || isTreeRef else {
+            throw RemoteSourceError.invalidGitHubMetadata
+        }
+        let owner = parts[0]
+        guard !reservedGitHubOwners.contains(owner.lowercased()) else {
             throw RemoteSourceError.invalidGitHubMetadata
         }
         let repository = parts[1].hasSuffix(".git")
             ? String(parts[1].dropLast(4))
             : parts[1]
-        guard !parts[0].isEmpty, !repository.isEmpty else {
+        guard !owner.isEmpty, owner != ".", owner != "..",
+              !repository.isEmpty, repository != ".", repository != ".." else {
             throw RemoteSourceError.invalidGitHubMetadata
         }
-        return GitHubRepositoryCoordinate(owner: parts[0], repository: repository)
+        return GitHubRepositoryCoordinate(owner: owner, repository: repository)
     }
 
     private static func validateWebURL(_ url: URL) throws {
@@ -714,25 +757,100 @@ actor RemoteSourceImporter {
         return candidate
     }
 
-    private static func githubAPIURL(_ path: [String]) -> URL {
+    static func decodeHTML(_ data: Data, textEncodingName: String?) -> String? {
+        if let textEncodingName,
+           let encoding = stringEncoding(fromIANAName: textEncodingName),
+           let decoded = String(data: data, encoding: encoding) {
+            return decoded
+        }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        if let declared = declaredMetaCharset(in: data),
+           let encoding = stringEncoding(fromIANAName: declared),
+           let decoded = String(data: data, encoding: encoding) {
+            return decoded
+        }
+        return nil
+    }
+
+    private static func stringEncoding(fromIANAName rawName: String) -> String.Encoding? {
+        let normalized = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        let canonical: String
+        switch normalized {
+        case "gb2312", "gb_2312", "gb_2312-80", "csgb2312", "gbk", "x-gbk", "gb18030":
+            canonical = "gb18030"
+        case "latin1", "latin-1", "iso-8859-1", "iso_8859-1":
+            return .isoLatin1
+        default:
+            canonical = normalized
+        }
+        let cfEncoding = CFStringConvertIANACharSetNameToEncoding(canonical as CFString)
+        guard cfEncoding != kCFStringEncodingInvalidId else { return nil }
+        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
+        guard nsEncoding != 0 else { return nil }
+        return String.Encoding(rawValue: nsEncoding)
+    }
+
+    private static func declaredMetaCharset(in data: Data) -> String? {
+        guard let head = String(data: data.prefix(4_096), encoding: .isoLatin1) else {
+            return nil
+        }
+        let pattern = #"<meta\b[^>]{0,512}\bcharset\s*=\s*["']?([A-Za-z0-9._-]+)"#
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+        let range = NSRange(head.startIndex..<head.endIndex, in: head)
+        guard let match = regex.firstMatch(in: head, options: [], range: range),
+              match.numberOfRanges > 1,
+              let captureRange = Range(match.range(at: 1), in: head) else {
+            return nil
+        }
+        return String(head[captureRange])
+    }
+
+    private static func githubURL(host: String, pathSegments: [String]) throws -> URL {
         var components = URLComponents()
         components.scheme = "https"
-        components.host = "api.github.com"
+        components.host = host
         var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "/?#")
-        components.path = "/" + path.map {
-            $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? $0
-        }.joined(separator: "/")
-        return components.url!
+        allowed.remove(charactersIn: "/?#%")
+        var encodedSegments: [String] = []
+        encodedSegments.reserveCapacity(pathSegments.count)
+        for segment in pathSegments {
+            guard !segment.isEmpty,
+                  let encoded = segment.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                throw RemoteSourceError.invalidURL(
+                    "https://\(host)/\(pathSegments.joined(separator: "/"))"
+                )
+            }
+            encodedSegments.append(encoded)
+        }
+        components.percentEncodedPath = "/" + encodedSegments.joined(separator: "/")
+        guard let url = components.url else {
+            throw RemoteSourceError.invalidURL(
+                "https://\(host)/\(pathSegments.joined(separator: "/"))"
+            )
+        }
+        return url
+    }
+
+    private static func githubAPIURL(_ path: [String]) throws -> URL {
+        try githubURL(host: "api.github.com", pathSegments: path)
     }
 
     private static func githubArchiveURL(
         coordinate: GitHubRepositoryCoordinate,
         revision: String
-    ) -> URL {
-        URL(
-            string: "https://codeload.github.com/\(coordinate.owner)/\(coordinate.repository)/zip/\(revision)"
-        )!
+    ) throws -> URL {
+        try githubURL(
+            host: "codeload.github.com",
+            pathSegments: [coordinate.owner, coordinate.repository, "zip", revision]
+        )
     }
 
     private static func isFullGitSHA(_ value: String) -> Bool {
@@ -743,7 +861,9 @@ actor RemoteSourceImporter {
 enum RemoteHostValidator {
     static func validate(_ host: String) throws {
         let normalized = host.lowercased()
-        guard normalized != "localhost", !normalized.hasSuffix(".localhost") else {
+        guard !normalized.isEmpty,
+              normalized != "localhost",
+              !normalized.hasSuffix(".localhost") else {
             throw RemoteSourceError.unsafeHost(host)
         }
 
@@ -755,7 +875,7 @@ enum RemoteHostValidator {
         var result: UnsafeMutablePointer<addrinfo>?
         let status = getaddrinfo(host, nil, &hints, &result)
         guard status == 0, let first = result else {
-            throw RemoteSourceError.unsafeHost(host)
+            throw RemoteSourceError.dnsResolutionFailed(host)
         }
         defer { freeaddrinfo(first) }
 
@@ -790,7 +910,7 @@ enum RemoteHostValidator {
             }
         }
         guard foundAddress else {
-            throw RemoteSourceError.unsafeHost(host)
+            throw RemoteSourceError.dnsResolutionFailed(host)
         }
     }
 
@@ -811,8 +931,9 @@ enum RemoteHostValidator {
             || (second == 0 && (bytes[2] == 0 || bytes[2] == 2))
             || (second == 88 && bytes[2] == 99):
             return false
-        case 198 where second == 18 || second == 19
-            || (second == 51 && bytes[2] == 100):
+        // Allow 198.18.0.0/15, used by consumer macOS/iOS TUN Fake-IP proxies
+        // (Clash/Mihomo/Surge/Shadowrocket) for remote domains.
+        case 198 where second == 51 && bytes[2] == 100:
             return false
         case 203 where second == 0 && bytes[2] == 113:
             return false
@@ -837,11 +958,14 @@ enum RemoteHostValidator {
             return false
         }
         if bytes[0] == 0x20, bytes[1] == 0x02 { return false }
-        let isNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64
-            && bytes[2] == 0xff && bytes[3] == 0x9b
-            && (bytes[4..<12].allSatisfy({ $0 == 0 })
-                || (bytes[4] == 0 && bytes[5] == 1))
-        if isNAT64 { return false }
+        if bytes[0] == 0x00, bytes[1] == 0x64, bytes[2] == 0xff, bytes[3] == 0x9b {
+            if bytes[4..<12].allSatisfy({ $0 == 0 }) {
+                return isPublicIPv4(Array(bytes[12..<16]))
+            }
+            if bytes[4] == 0, bytes[5] == 1 {
+                return false
+            }
+        }
         let mappedPrefix = bytes.prefix(10).allSatisfy({ $0 == 0 })
             && bytes[10] == 0xff && bytes[11] == 0xff
         if mappedPrefix {
@@ -869,15 +993,27 @@ private struct GitHubSnapshotCommit: Decodable {
 final class OriginBoundRedirectDelegate: NSObject, URLSessionDownloadDelegate,
     @unchecked Sendable
 {
-    private let allowedHosts: Set<String>
+    static let defaultMaximumRedirects = 10
+
+    private let allowedHosts: Set<String>?
+    private let hostValidator: (@Sendable (String) throws -> Void)?
     private let maximumBytes: Int64
+    private let maximumRedirects: Int
     private let lock = NSLock()
+    private var redirectCount = 0
     private var storedRejectedURL: URL?
     private var storedLimitViolation: Int64?
 
-    init(allowedHosts: Set<String>, maximumBytes: Int64 = .max) {
-        self.allowedHosts = Set(allowedHosts.map { $0.lowercased() })
+    init(
+        allowedHosts: Set<String>? = nil,
+        maximumBytes: Int64 = .max,
+        maximumRedirects: Int = defaultMaximumRedirects,
+        hostValidator: (@Sendable (String) throws -> Void)? = nil
+    ) {
+        self.allowedHosts = allowedHosts.map { Set($0.map { $0.lowercased() }) }
         self.maximumBytes = maximumBytes
+        self.maximumRedirects = maximumRedirects
+        self.hostValidator = hostValidator
     }
 
     var rejectedURL: URL? {
@@ -895,15 +1031,49 @@ final class OriginBoundRedirectDelegate: NSObject, URLSessionDownloadDelegate,
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let url = request.url,
+        let withinLimit = lock.withLock { () -> Bool in
+            redirectCount += 1
+            return redirectCount <= maximumRedirects
+        }
+        guard withinLimit,
+              let url = request.url,
               url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
-              allowedHosts.contains(host) else {
+              !host.isEmpty else {
             lock.withLock { storedRejectedURL = request.url }
             completionHandler(nil)
             return
         }
-        completionHandler(request)
+        if let allowedHosts {
+            guard allowedHosts.contains(host) else {
+                lock.withLock { storedRejectedURL = url }
+                completionHandler(nil)
+                return
+            }
+            if let hostValidator {
+                do {
+                    try hostValidator(host)
+                } catch {
+                    lock.withLock { storedRejectedURL = url }
+                    completionHandler(nil)
+                    return
+                }
+            }
+            completionHandler(request)
+            return
+        }
+        guard let hostValidator else {
+            lock.withLock { storedRejectedURL = url }
+            completionHandler(nil)
+            return
+        }
+        do {
+            try hostValidator(host)
+            completionHandler(request)
+        } catch {
+            lock.withLock { storedRejectedURL = url }
+            completionHandler(nil)
+        }
     }
 
     func urlSession(

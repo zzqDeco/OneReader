@@ -266,6 +266,45 @@ enum AgentRedactor {
         }
     }
 
+    static func safeReasonCode(for error: Error) -> String {
+        let fallback = category(for: error)
+        guard let runtime = error as? ReadingAgentError else {
+            return fallback
+        }
+        switch runtime {
+        case .providerUnavailable(let reason),
+             .invalidProviderEndpoint(let reason),
+             .invalidToolArguments(let reason),
+             .invalidStructuredOutput(let reason),
+             .validationRejected(let reason),
+             .toolExecutionFailed(let reason):
+            return isSafeReasonCode(reason) ? reason : fallback
+        case .unknownTool:
+            return "unregistered"
+        case .noProvider, .secretMissing, .disclosureRequired, .runNotCurrent,
+             .modelRoundBudgetExceeded, .toolCallBudgetExceeded,
+             .contextBudgetExceeded, .responseBudgetExceeded, .interrupted:
+            return fallback
+        }
+    }
+
+    static func isSafeReasonCode(_ value: String) -> Bool {
+        let bytes = value.utf8
+        guard (1...64).contains(bytes.count),
+              let first = bytes.first,
+              isLowercaseASCIIAlphanumeric(first) else {
+            return false
+        }
+        return bytes.allSatisfy {
+            isLowercaseASCIIAlphanumeric($0) || $0 == UInt8(ascii: "-")
+        }
+    }
+
+    private static func isLowercaseASCIIAlphanumeric(_ byte: UInt8) -> Bool {
+        (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+            || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+    }
+
     static func publicError(for error: Error) -> Error {
         guard let runtime = error as? ReadingAgentError else {
             return ReadingAgentError.providerUnavailable("runtime-error")
@@ -276,19 +315,19 @@ enum AgentRedactor {
              .contextBudgetExceeded, .responseBudgetExceeded, .interrupted:
             return runtime
         case .providerUnavailable:
-            return ReadingAgentError.providerUnavailable(category(for: runtime))
+            return ReadingAgentError.providerUnavailable(safeReasonCode(for: runtime))
         case .invalidProviderEndpoint:
-            return ReadingAgentError.invalidProviderEndpoint(category(for: runtime))
+            return ReadingAgentError.invalidProviderEndpoint(safeReasonCode(for: runtime))
         case .unknownTool:
             return ReadingAgentError.unknownTool("unregistered")
         case .invalidToolArguments:
-            return ReadingAgentError.invalidToolArguments(category(for: runtime))
+            return ReadingAgentError.invalidToolArguments(safeReasonCode(for: runtime))
         case .invalidStructuredOutput:
-            return ReadingAgentError.invalidStructuredOutput(category(for: runtime))
+            return ReadingAgentError.invalidStructuredOutput(safeReasonCode(for: runtime))
         case .validationRejected:
-            return ReadingAgentError.validationRejected(category(for: runtime))
+            return ReadingAgentError.validationRejected(safeReasonCode(for: runtime))
         case .toolExecutionFailed:
-            return ReadingAgentError.toolExecutionFailed(category(for: runtime))
+            return ReadingAgentError.toolExecutionFailed(safeReasonCode(for: runtime))
         }
     }
 }

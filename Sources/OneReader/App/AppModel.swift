@@ -5,6 +5,7 @@ import UIKit
 #endif
 import Combine
 import Foundation
+import OSLog
 import UniformTypeIdentifiers
 
 struct AppNotice: Identifiable, Equatable {
@@ -96,6 +97,11 @@ enum ReaderSettingsTab: String, Hashable, Sendable {
 
 @MainActor
 final class AppModel: ObservableObject {
+    private static let logger = Logger(
+        subsystem: "io.github.zzqDeco.OneReader",
+        category: "AppModel"
+    )
+
     let ocrController = OCRReaderController()
     @Published var isOCRPanelPresented = false
     @Published var ocrTextSelectionEnabled = false
@@ -1395,7 +1401,7 @@ final class AppModel: ObservableObject {
                 revisionLease = try await agentRuntime.beginSourceRevisionRefresh(
                     sourceID: sourceID
                 )
-                let migrations = await sourceRevisionMigrations(
+                let migrations = try await sourceRevisionMigrations(
                     candidate: candidate,
                     coordinator: coordinator,
                     database: database
@@ -2745,21 +2751,22 @@ final class AppModel: ObservableObject {
         candidate: ManagedRefreshCandidate,
         coordinator: AdapterCoordinator,
         database: LibraryDatabase
-    ) async -> SourceRevisionMigrationBatch {
-        let spaceIDs = (try? database.spaceIDs(containing: candidate.source.id)) ?? []
+    ) async throws -> SourceRevisionMigrationBatch {
+        try Task.checkCancellation()
+        let spaceIDs = try database.spaceIDs(containing: candidate.source.id)
         var annotationMigrations: [AnnotationRevisionMigration] = []
         var positionMigrations: [SourcePositionRevisionMigration] = []
         for spaceID in spaceIDs {
-            let sourceAnnotations = (try? database.fetchAnnotations(
+            try Task.checkCancellation()
+            let sourceAnnotations = try database.fetchAnnotations(
                 spaceID: spaceID,
                 sourceID: candidate.source.id
-            )) ?? []
+            )
             for annotation in sourceAnnotations {
-                let resolution = try? await coordinator.resolveStaged(
+                let resolution = try await resolveStagedForRevisionMigration(
                     annotation.locator,
-                    source: candidate.source,
-                    snapshot: candidate.snapshot,
-                    managedURL: candidate.managedURL
+                    candidate: candidate,
+                    coordinator: coordinator
                 )
                 let state: AnnotationAnchorState = resolution?.resolved == nil
                     ? .orphaned
@@ -2771,13 +2778,12 @@ final class AppModel: ObservableObject {
                     )
                 )
             }
-            guard let progress = try? database.fetchReadingProgress(spaceID: spaceID),
-                  let position = progress.sourcePositions[candidate.source.id] else { continue }
-            let resolution = try? await coordinator.resolveStaged(
+            let progress = try database.fetchReadingProgress(spaceID: spaceID)
+            guard let position = progress.sourcePositions[candidate.source.id] else { continue }
+            let resolution = try await resolveStagedForRevisionMigration(
                 position.locator,
-                source: candidate.source,
-                snapshot: candidate.snapshot,
-                managedURL: candidate.managedURL
+                candidate: candidate,
+                coordinator: coordinator
             )
             positionMigrations.append(
                 SourcePositionRevisionMigration(
@@ -2791,6 +2797,40 @@ final class AppModel: ObservableObject {
             annotations: annotationMigrations,
             positions: positionMigrations
         )
+    }
+
+    private func resolveStagedForRevisionMigration(
+        _ locator: Locator,
+        candidate: ManagedRefreshCandidate,
+        coordinator: AdapterCoordinator
+    ) async throws -> LocatorResolution? {
+        try Task.checkCancellation()
+        do {
+            return try await coordinator.resolveStaged(
+                locator,
+                source: candidate.source,
+                snapshot: candidate.snapshot,
+                managedURL: candidate.managedURL
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as AdapterError {
+            switch error {
+            case .resourceOutsideSource,
+                 .adapterNotRegistered,
+                 .capabilityUnavailable,
+                 .unsupportedContent,
+                 .invalidLocator,
+                 .locatorSourceMismatch,
+                 .locatorSnapshotMismatch,
+                 .locatorAdapterMismatch,
+                 .unsupportedLocatorSchema,
+                 .unreadableText:
+                return nil
+            default:
+                throw error
+            }
+        }
     }
 
     private func capabilityAvailable(
@@ -2922,7 +2962,14 @@ final class AppModel: ObservableObject {
         providerProfiles = try database.fetchProviderProfiles()
         notesCenter?.invalidate()
         for space in spaces {
-            setReadingProgress(try? database.fetchReadingProgress(spaceID: space.id), for: space.id)
+            do {
+                let progress = try database.fetchReadingProgress(spaceID: space.id)
+                setReadingProgress(progress, for: space.id)
+            } catch {
+                Self.logger.error(
+                    "Failed to reload reading progress for space \(space.id, privacy: .public); preserving cached value: \(error.localizedDescription, privacy: .public)"
+                )
+            }
             try? refreshReadingStructureState(spaceID: space.id)
         }
         let allRuns = try database.fetchAgentRuns()

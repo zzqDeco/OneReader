@@ -167,6 +167,37 @@ final class OCRImageNavigationTests: XCTestCase {
         XCTAssertEqual(canvas.visibleRect.minY, userVisible.minY, accuracy: 0.5)
     }
 
+    func testImageAnchorApplicationDoesNotReportAppliedWhenLayoutNeverBecomesReady() async throws {
+        let application = ImageAnchorApplication()
+        var isReady = false
+        var applyCount = 0
+        var completions: [Bool] = []
+
+        application.request(
+            signature: "anchor-1",
+            ready: { isReady },
+            apply: { applyCount += 1 },
+            completion: { completions.append($0) }
+        )
+        try await waitUntil { completions.count == 1 }
+        XCTAssertEqual(completions, [false])
+        XCTAssertEqual(applyCount, 0)
+        XCTAssertNil(application.appliedSignature)
+        XCTAssertFalse(application.isApplying)
+
+        isReady = true
+        application.request(
+            signature: "anchor-1",
+            ready: { isReady },
+            apply: { applyCount += 1 },
+            completion: { completions.append($0) }
+        )
+        try await waitUntil { completions.count == 2 }
+        XCTAssertEqual(completions, [false, true])
+        XCTAssertEqual(applyCount, 1)
+        XCTAssertEqual(application.appliedSignature, "anchor-1")
+    }
+
     private func update(_ fixture: Fixture, locator: Locator, revision: OCRRevision?,
                         selectable: Bool, log: PositionLog) {
         let document = PresentationDocument(id: fixture.document.id, surface: .nativeImage, locator: locator,

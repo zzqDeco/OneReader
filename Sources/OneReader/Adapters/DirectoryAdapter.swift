@@ -337,7 +337,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
                 .isSymbolicLinkKey,
             ])
             guard values.isSymbolicLink != true else {
-                throw LibraryStorageError.symbolicLinkNotAllowed(relativePath)
+                continue
             }
             guard values.isDirectory == true || values.isRegularFile == true else { continue }
             entries.append(

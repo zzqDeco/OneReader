@@ -2172,6 +2172,105 @@ final class AppModelLibraryTests: XCTestCase {
         )
     }
 
+    func testReloadLibraryStatePreservesCachedProgressOnReadError() async throws {
+        let root = temporaryRoot("ReloadProgressPreserve")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let sourceURL = root.appendingPathComponent("note.txt")
+        try Data("line one\nline two\n".utf8).write(to: sourceURL)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "OneReaderTests.\(UUID().uuidString)"))
+        let model = AppModel(
+            libraryRootURL: root.appendingPathComponent("Library"),
+            defaults: defaults,
+            secretStore: InMemoryProviderSecretStore()
+        )
+        try await waitUntil { model.isBootstrapComplete }
+        model.importLocalURLs([sourceURL])
+        try await waitUntil(timeout: .seconds(5)) {
+            model.presentationDocument != nil && model.activePendingImportCount == 0
+        }
+        let database = try XCTUnwrap(model.database)
+        let spaceID = try XCTUnwrap(model.selectedSpaceID)
+        let sourceID = try XCTUnwrap(model.selectedSourceID)
+        let locator = try XCTUnwrap(model.presentationDocument?.locator)
+
+        var progress = ReadingProgress.empty
+        progress.sourcePositions[sourceID] = SourcePosition(
+            sourceID: sourceID,
+            locator: locator,
+            updatedAt: .now,
+            progressFraction: 0.42
+        )
+        try database.saveReadingProgress(progress, spaceID: spaceID)
+        try model.reloadLibraryState(preservingSelection: true)
+        XCTAssertEqual(
+            try XCTUnwrap(model.progressBySpace[spaceID]?.sourcePositions[sourceID]?.progressFraction),
+            0.42,
+            accuracy: 0.000_001
+        )
+
+        try await database.pool.write { db in
+            try db.execute(
+                sql: "UPDATE reading_progress SET payload_json = ? WHERE space_id = ?",
+                arguments: [Data("corrupt".utf8), spaceID]
+            )
+        }
+        try model.reloadLibraryState(preservingSelection: true)
+        XCTAssertEqual(
+            try XCTUnwrap(model.progressBySpace[spaceID]?.sourcePositions[sourceID]?.progressFraction),
+            0.42,
+            accuracy: 0.000_001
+        )
+    }
+
+    func testRefreshSourceAbortsBeforeCommitWhenMigrationReadFails() async throws {
+        let root = temporaryRoot("RefreshMigrationReadFail")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let sourceURL = root.appendingPathComponent("refresh.txt")
+        let initial = "Initial stable quote for migration test.\n"
+        try Data(initial.utf8).write(to: sourceURL)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "OneReaderTests.\(UUID().uuidString)"))
+        let model = AppModel(
+            libraryRootURL: root.appendingPathComponent("Library"),
+            defaults: defaults,
+            secretStore: InMemoryProviderSecretStore()
+        )
+        try await waitUntil { model.isBootstrapComplete }
+        model.importLocalURLs([sourceURL])
+        try await waitUntil(timeout: .seconds(5)) {
+            model.presentationDocument != nil && model.activePendingImportCount == 0
+        }
+        let database = try XCTUnwrap(model.database)
+        let spaceID = try XCTUnwrap(model.selectedSpaceID)
+        let sourceID = try XCTUnwrap(model.selectedSourceID)
+        let oldSnapshotID = try XCTUnwrap(model.selectedSnapshot?.id)
+        let document = try XCTUnwrap(model.presentationDocument)
+        let quoteLocator = anchoredLocator(document.locator, body: initial, exact: "stable quote")
+        model.currentSelection = ReaderSelection(text: "stable quote", locator: quoteLocator)
+        model.addHighlight()
+        XCTAssertEqual(try database.fetchAnnotations(spaceID: spaceID).first?.anchorState, .current)
+
+        try await database.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT OR REPLACE INTO reading_progress (space_id, schema_version, payload_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                arguments: [spaceID, ReadingProgress.currentSchemaVersion, Data("corrupt".utf8), Date.now]
+            )
+        }
+        try Data("Updated content that must not commit.\n".utf8).write(to: sourceURL, options: .atomic)
+        model.refreshSource(sourceID)
+        try await waitUntil(timeout: .seconds(8)) {
+            !model.refreshingSourceIDs.contains(sourceID)
+        }
+
+        XCTAssertEqual(model.selectedSnapshot?.id, oldSnapshotID)
+        XCTAssertEqual(try database.fetchSnapshots().count, 1)
+        XCTAssertEqual(try database.fetchAnnotations(spaceID: spaceID).first?.anchorState, .current)
+    }
+
     private func readingUnit(id: String, locator: Locator) -> ReadingUnit {
         ReadingUnit(
             id: id,

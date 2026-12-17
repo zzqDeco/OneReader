@@ -62,6 +62,7 @@ extension AppModel {
 
     func triggerManualSync() {
         guard let syncCoordinator else { return }
+        syncLifecycleTask?.cancel()
         syncLifecycleTask = Task { [weak self] in
             await syncCoordinator.syncNow()
             await self?.registerForCloudKitRemoteNotificationsIfNeeded()
@@ -70,6 +71,7 @@ extension AppModel {
 
     func resetCloudSyncState() {
         guard let syncCoordinator else { return }
+        syncLifecycleTask?.cancel()
         syncLifecycleTask = Task {
             await syncCoordinator.resetSyncState()
         }
@@ -77,6 +79,7 @@ extension AppModel {
 
     func handleForegroundSync() {
         guard let syncCoordinator else { return }
+        syncLifecycleTask?.cancel()
         syncLifecycleTask = Task { [weak self] in
             await syncCoordinator.handleSceneBecameActive()
             await self?.registerForCloudKitRemoteNotificationsIfNeeded()

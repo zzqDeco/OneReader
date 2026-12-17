@@ -49,10 +49,12 @@ actor AdapterRegistry {
         for id in adapters.keys.sorted() {
             guard let adapter = adapters[id] as? any ProbingAdapter else { continue }
             do {
+                try Task.checkCancellation()
                 if let match = try await adapter.probe(context) {
                     matches.append(match)
                 }
             } catch {
+                if error is CancellationError { throw error }
                 probeFailures.append(
                     ProbeEvidence(
                         id: "\(id):probe-failed",

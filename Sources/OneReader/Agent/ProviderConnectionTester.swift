@@ -146,6 +146,15 @@ struct ProviderConnectionTester: Sendable {
         self.limits = limits
     }
 
+    static func matchesStreamProbeAck(_ content: String?) -> Bool {
+        guard let content else { return false }
+        var normalized = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = normalized.last, last == "." || last == "!" {
+            normalized.removeLast()
+        }
+        return normalized.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "ok"
+    }
+
     static func shouldPersistResult(
         draft: ProviderProfile,
         saved: ProviderProfile?,
@@ -239,7 +248,7 @@ struct ProviderConnectionTester: Sendable {
                 }
                 return finalContent
             }
-            guard finalStreamContent == "ok" else {
+            guard Self.matchesStreamProbeAck(finalStreamContent) else {
                 throw ReadingAgentError.providerUnavailable("stream-probe-mismatch")
             }
             capabilities.insert(.streaming)

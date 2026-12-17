@@ -1139,14 +1139,20 @@ private struct ManagedPDFPresentation: NSViewRepresentable {
 private struct ManagedQuickLookPresentation: NSViewRepresentable {
     let url: URL
 
-    func makeNSView(context: Context) -> QLPreviewView {
-        let view = QLPreviewView(frame: .zero, style: .normal)
-        view?.autostarts = true
-        return view ?? QLPreviewView(frame: .zero, style: .compact)!
+    func makeNSView(context: Context) -> NSView {
+        if let view = QLPreviewView(frame: .zero, style: .normal) {
+            view.autostarts = true
+            return view
+        }
+        if let view = QLPreviewView(frame: .zero, style: .compact) {
+            view.autostarts = true
+            return view
+        }
+        return NSView(frame: .zero)
     }
 
-    func updateNSView(_ view: QLPreviewView, context: Context) {
-        view.previewItem = url as NSURL
+    func updateNSView(_ view: NSView, context: Context) {
+        (view as? QLPreviewView)?.previewItem = url as NSURL
     }
 }
 
@@ -1177,6 +1183,13 @@ struct ControlledWebPresentation: NSViewRepresentable {
         )
         configuration.userContentController.addUserScript(
             WKUserScript(
+                source: Coordinator.initialAnchorSuppressionScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        configuration.userContentController.addUserScript(
+            WKUserScript(
                 source: Coordinator.selectionBridge,
                 injectionTime: .atDocumentEnd,
                 forMainFrameOnly: true
@@ -1189,12 +1202,12 @@ struct ControlledWebPresentation: NSViewRepresentable {
                 forMainFrameOnly: true
             )
         )
-        if let root = document.baseURL {
-            configuration.setURLSchemeHandler(
-                ReadOnlyContentSchemeHandler(rootURL: root),
-                forURLScheme: "onereader-content"
-            )
-        }
+        let schemeHandler = ReadOnlyContentSchemeHandler(rootURL: document.baseURL)
+        context.coordinator.schemeHandler = schemeHandler
+        configuration.setURLSchemeHandler(
+            schemeHandler,
+            forURLScheme: "onereader-content"
+        )
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
         view.underPageBackgroundColor = .clear
@@ -1204,6 +1217,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
 
     func updateNSView(_ view: WKWebView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.schemeHandler?.updateRootURL(document.baseURL)
         let renderID = [
             document.id,
             String(describing: preferences),
@@ -1293,61 +1307,73 @@ struct ControlledWebPresentation: NSViewRepresentable {
               const rawFraction = \(javaScriptLiteral(scrollFraction));
               const fraction = rawFraction === null ? null : Number(rawFraction);
               const selection = window.getSelection();
-              function restoreFraction() {
-                if (!Number.isFinite(fraction)) return false;
-                const root = document.scrollingElement || document.documentElement;
-                const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
-                window.__oneReaderApplyingAnchor = true;
-                if (selection) selection.removeAllRanges();
-                window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
-                requestAnimationFrame(() => { window.__oneReaderApplyingAnchor = false; });
-                return true;
-              }
-              if (!selector && !quote) {
-                if (restoreFraction()) return true;
-                window.__oneReaderApplyingAnchor = true;
-                if (selection) selection.removeAllRanges();
-                window.scrollTo({ top: 0, behavior: 'auto' });
-                requestAnimationFrame(() => { window.__oneReaderApplyingAnchor = false; });
-                return true;
-              }
-              let target = null;
-              if (selector) {
-                try { target = document.querySelector(selector); } catch (_) {}
-              }
-              function matchingTextNode(root, needle) {
-                if (!root || !needle) return null;
-                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                let node;
-                while ((node = walker.nextNode())) {
-                  if ((node.nodeValue || '').includes(needle)) return node;
-                }
-                return null;
-              }
-              let textNode = matchingTextNode(target || document.body, quote);
-              if (!textNode && target) textNode = matchingTextNode(document.body, quote);
-              if (textNode) target = textNode.parentElement;
-              if (!target) return restoreFraction();
+              const wasInitialPending = window.__oneReaderInitialAnchorPending === true;
+              const nextDepth = (typeof window.__oneReaderAnchorDepth === 'number' ? window.__oneReaderAnchorDepth : 0) + 1;
+              window.__oneReaderAnchorDepth = nextDepth;
               window.__oneReaderApplyingAnchor = true;
-              if (selection) selection.removeAllRanges();
-              if (selection && textNode && quote) {
-                const offset = (textNode.nodeValue || '').indexOf(quote);
-                if (offset >= 0) {
-                  const range = document.createRange();
-                  range.setStart(textNode, offset);
-                  range.setEnd(textNode, offset + quote.length);
-                  selection.addRange(range);
+              try {
+                function restoreFraction() {
+                  if (!Number.isFinite(fraction)) return false;
+                  const root = document.scrollingElement || document.documentElement;
+                  const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
+                  if (selection) selection.removeAllRanges();
+                  window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
+                  return true;
                 }
+                if (!selector && !quote) {
+                  if (restoreFraction()) return true;
+                  if (selection) selection.removeAllRanges();
+                  window.scrollTo({ top: 0, behavior: 'auto' });
+                  return true;
+                }
+                let target = null;
+                if (selector) {
+                  try { target = document.querySelector(selector); } catch (_) {}
+                }
+                function matchingTextNode(root, needle) {
+                  if (!root || !needle) return null;
+                  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                  let node;
+                  while ((node = walker.nextNode())) {
+                    if ((node.nodeValue || '').includes(needle)) return node;
+                  }
+                  return null;
+                }
+                let textNode = matchingTextNode(target || document.body, quote);
+                if (!textNode && target) textNode = matchingTextNode(document.body, quote);
+                if (textNode) target = textNode.parentElement;
+                if (!target) return restoreFraction();
+                if (selection) selection.removeAllRanges();
+                if (selection && textNode && quote) {
+                  const offset = (textNode.nodeValue || '').indexOf(quote);
+                  if (offset >= 0) {
+                    const range = document.createRange();
+                    range.setStart(textNode, offset);
+                    range.setEnd(textNode, offset + quote.length);
+                    selection.addRange(range);
+                  }
+                }
+                if (Number.isFinite(fraction)) {
+                  const root = document.scrollingElement || document.documentElement;
+                  const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
+                  window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
+                } else {
+                  target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+                }
+                return true;
+              } finally {
+                requestAnimationFrame(() => {
+                  const remaining = Math.max(0, (typeof window.__oneReaderAnchorDepth === 'number' ? window.__oneReaderAnchorDepth : 1) - 1);
+                  window.__oneReaderAnchorDepth = remaining;
+                  window.__oneReaderApplyingAnchor = remaining > 0;
+                  if (wasInitialPending) {
+                    window.__oneReaderInitialAnchorPending = false;
+                    if (remaining === 0 && typeof window.__oneReaderPublishPosition === 'function' && window.innerWidth > 0 && window.innerHeight > 0) {
+                      window.__oneReaderPublishPosition();
+                    }
+                  }
+                });
               }
-              if (Number.isFinite(fraction)) {
-                const root = document.scrollingElement || document.documentElement;
-                const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
-                window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
-              } else {
-                target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
-              }
-              requestAnimationFrame(() => { window.__oneReaderApplyingAnchor = false; });
-              return true;
             })();
             """
     }
@@ -1362,6 +1388,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         static let selectionHandlerName = "oneReaderSelection"
         static let positionHandlerName = "oneReaderPosition"
+        static let initialAnchorSuppressionScript = "window.__oneReaderInitialAnchorPending = true;"
         // This host-owned bridge observes selection only. Source JavaScript stays disabled.
         static let selectionBridge = """
             (() => {
@@ -1378,7 +1405,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
                 return parts.length ? 'body > ' + parts.join(' > ') : 'body';
               }
               document.addEventListener('selectionchange', () => {
-                if (window.__oneReaderApplyingAnchor) return;
+                if ((typeof window.__oneReaderAnchorDepth === 'number' && window.__oneReaderAnchorDepth > 0) || window.__oneReaderApplyingAnchor === true) return;
                 const selection = window.getSelection();
                 const text = selection ? selection.toString() : '';
                 const path = selection && selection.rangeCount ? pathFor(selection.getRangeAt(0).startContainer) : '';
@@ -1429,12 +1456,18 @@ struct ControlledWebPresentation: NSViewRepresentable {
                 };
               }
               window.__oneReaderCapturePosition = capturePosition;
+              function isApplyingAnchor() {
+                return (typeof window.__oneReaderAnchorDepth === 'number' && window.__oneReaderAnchorDepth > 0)
+                  || window.__oneReaderApplyingAnchor === true;
+              }
               function publish() {
-                if (window.__oneReaderApplyingAnchor) return;
+                if (isApplyingAnchor() || window.__oneReaderInitialAnchorPending === true) return;
                 window.webkit.messageHandlers.oneReaderPosition.postMessage(capturePosition());
               }
+              window.__oneReaderPublishPosition = publish;
               let timer = 0;
               document.addEventListener('scroll', () => {
+                if (isApplyingAnchor() || window.__oneReaderInitialAnchorPending === true) return;
                 clearTimeout(timer);
                 timer = setTimeout(publish, 180);
               }, { passive: true, capture: true });
@@ -1443,6 +1476,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
             """
 
         var parent: ControlledWebPresentation
+        var schemeHandler: ReadOnlyContentSchemeHandler?
         var loadedDocumentID: String?
         var pendingAnchorID: String?
         var appliedAnchorID: String?
@@ -1601,10 +1635,16 @@ struct ControlledWebPresentation: NSViewRepresentable {
             pendingAnchorID = anchorID
             guard !webView.isLoading else { return }
             appliedAnchorID = anchorID
-            pendingAnchorID = nil
-            webView.evaluateJavaScript(
-                ControlledWebPresentation.anchorScript(for: parent.document.locator)
-            )
+            let renderID = loadedDocumentID
+            let script = ControlledWebPresentation.anchorScript(for: parent.document.locator)
+            Task { @MainActor [weak self, weak webView] in
+                guard let webView else { return }
+                _ = try? await webView.evaluateJavaScript(script)
+                guard let self,
+                      self.loadedDocumentID == renderID,
+                      self.pendingAnchorID == anchorID else { return }
+                self.pendingAnchorID = nil
+            }
         }
 
         @MainActor
@@ -1625,9 +1665,21 @@ struct ControlledWebPresentation: NSViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if navigationAction.navigationType == .linkActivated,
-               url.scheme == "https" || url.scheme == "http" {
-                NSWorkspace.shared.open(url)
+            if navigationAction.navigationType == .linkActivated {
+                let scheme = url.scheme?.lowercased()
+                if scheme == "https" || scheme == "http" {
+                    NSWorkspace.shared.open(url)
+                    decisionHandler(.cancel)
+                    return
+                }
+                if ControlledWebNavigationPolicy.isSameDocumentFragmentLink(
+                    url,
+                    currentURL: webView.url,
+                    snapshotID: parent.document.locator.snapshotID
+                ) {
+                    decisionHandler(.allow)
+                    return
+                }
                 decisionHandler(.cancel)
                 return
             }
@@ -1643,6 +1695,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
         ) {
             guard let body = message.body as? [String: Any] else { return }
             if message.name == Self.positionHandlerName {
+                guard pendingAnchorID == nil, appliedAnchorID != nil else { return }
                 let path = body["path"] as? String
                 let outlinePath = body["outlinePath"] as? String
                 let quote = (body["quote"] as? String)?
@@ -1692,6 +1745,30 @@ struct ControlledWebPresentation: NSViewRepresentable {
 }
 
 #endif
+
+enum ControlledWebNavigationPolicy {
+    static func isSameDocumentFragmentLink(
+        _ url: URL,
+        currentURL: URL?,
+        snapshotID: String
+    ) -> Bool {
+        guard url.scheme?.lowercased() == "onereader-content",
+              let expectedHost = URL(string: "onereader-content://\(snapshotID)/")?.host?.lowercased(),
+              !expectedHost.isEmpty,
+              url.host?.lowercased() == expectedHost,
+              url.fragment != nil else {
+            return false
+        }
+        if let currentURL,
+           currentURL.scheme?.lowercased() == "onereader-content",
+           currentURL.host?.lowercased() != expectedHost {
+            return false
+        }
+        let targetPath = url.path.isEmpty ? "/" : url.path
+        let activePath = (currentURL?.path.isEmpty ?? true) ? "/" : (currentURL?.path ?? "/")
+        return targetPath == activePath && url.query == currentURL?.query
+    }
+}
 
 enum ReadOnlyContentResourceError: Error, Equatable {
     case invalidPath
@@ -1881,7 +1958,28 @@ final class ReadOnlyContentSchemeHandler: NSObject, WKURLSchemeHandler,
         }
     }
 
-    private let loader: ReadOnlyContentResourceLoader
+    private final class LoaderStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var loader: ReadOnlyContentResourceLoader?
+
+        init(rootURL: URL?) {
+            loader = rootURL.map { ReadOnlyContentResourceLoader(rootURL: $0) }
+        }
+
+        var current: ReadOnlyContentResourceLoader? {
+            lock.withLock { loader }
+        }
+
+        func update(rootURL: URL?) {
+            let normalized = rootURL?.standardizedFileURL.resolvingSymlinksInPath()
+            lock.withLock {
+                if loader?.rootURL == normalized { return }
+                loader = normalized.map { ReadOnlyContentResourceLoader(rootURL: $0) }
+            }
+        }
+    }
+
+    private let loaderStore: LoaderStore
     private let queue = DispatchQueue(
         label: "com.onereader.read-only-content",
         qos: .userInitiated,
@@ -1889,13 +1987,25 @@ final class ReadOnlyContentSchemeHandler: NSObject, WKURLSchemeHandler,
     )
     private let tokenStore = TokenStore()
 
-    init(rootURL: URL) {
-        loader = ReadOnlyContentResourceLoader(rootURL: rootURL)
+    init(rootURL: URL?) {
+        loaderStore = LoaderStore(rootURL: rootURL)
+    }
+
+    func updateRootURL(_ rootURL: URL?) {
+        loaderStore.update(rootURL: rootURL)
+    }
+
+    var currentRootURL: URL? {
+        loaderStore.current?.rootURL
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let requestURL = urlSchemeTask.request.url else {
             Self.fail(urlSchemeTask, code: 400)
+            return
+        }
+        guard let loader = loaderStore.current else {
+            Self.fail(urlSchemeTask, code: 404)
             return
         }
         let key = ObjectIdentifier(urlSchemeTask as AnyObject)

@@ -863,6 +863,81 @@ final class InlineHighlightRenderingTests: XCTestCase {
         )
     }
 
+    func testWebHighlightAndAnchorScriptsUseRefCountedSuppressionAndSuppressInitialPublish() async throws {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        let sink = HighlightPositionSink()
+        configuration.userContentController.add(
+            sink,
+            name: ControlledWebPresentation.Coordinator.positionHandlerName
+        )
+        defer {
+            configuration.userContentController.removeScriptMessageHandler(
+                forName: ControlledWebPresentation.Coordinator.positionHandlerName
+            )
+        }
+        configuration.userContentController.addUserScript(
+            WKUserScript(
+                source: ControlledWebPresentation.Coordinator.initialAnchorSuppressionScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        configuration.userContentController.addUserScript(
+            WKUserScript(
+                source: ControlledWebPresentation.Coordinator.positionBridge,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            )
+        )
+        let webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 640, height: 420),
+            configuration: configuration
+        )
+        let navigation = HighlightNavigationProbe()
+        webView.navigationDelegate = navigation
+        webView.loadHTMLString(
+            "<!doctype html><html><body style=\"margin:0\"><div style=\"height:2000px\">body</div></body></html>",
+            baseURL: nil
+        )
+        try await waitUntil { navigation.finished }
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(sink.fractions.isEmpty, "Initial setTimeout publish must wait for anchor application")
+
+        _ = try await webView.evaluateJavaScript(
+            "window.__raf = []; window.requestAnimationFrame = cb => { window.__raf.push(cb); return window.__raf.length; }; true;"
+        )
+        let locator = Locator(
+            sourceID: "s", snapshotID: "snap", adapterID: HTMLAdapter.id,
+            payload: ["path": "index.html", "scrollFraction": "0.8"]
+        )
+        _ = try await webView.evaluateJavaScript(
+            InlineHighlightSupport.webHighlightJavaScript(for: [], documentLocator: locator)
+        )
+        let depthAfterHighlight = (try await webView.evaluateJavaScript("window.__oneReaderAnchorDepth") as? NSNumber)?.intValue
+        XCTAssertEqual(depthAfterHighlight, 1)
+        _ = try await webView.evaluateJavaScript(
+            ControlledWebPresentation.anchorScript(for: locator)
+        )
+        let depthAfterAnchor = (try await webView.evaluateJavaScript("window.__oneReaderAnchorDepth") as? NSNumber)?.intValue
+        XCTAssertEqual(depthAfterAnchor, 2)
+        _ = try await webView.evaluateJavaScript("window.__raf[0](); true;")
+        let depthAfterFirstRAF = (try await webView.evaluateJavaScript("window.__oneReaderAnchorDepth") as? NSNumber)?.intValue
+        let applyingAfterFirstRAF = (try await webView.evaluateJavaScript("window.__oneReaderApplyingAnchor") as? NSNumber)?.boolValue
+        XCTAssertEqual(depthAfterFirstRAF, 1)
+        XCTAssertEqual(applyingAfterFirstRAF, true)
+        _ = try await webView.evaluateJavaScript("window.__raf[1](); true;")
+        let depthAfterSecondRAF = (try await webView.evaluateJavaScript("window.__oneReaderAnchorDepth") as? NSNumber)?.intValue
+        let applyingAfterSecondRAF = (try await webView.evaluateJavaScript("window.__oneReaderApplyingAnchor") as? NSNumber)?.boolValue
+        let pendingAfterSecondRAF = (try await webView.evaluateJavaScript("window.__oneReaderInitialAnchorPending") as? NSNumber)?.boolValue
+        XCTAssertEqual(depthAfterSecondRAF, 0)
+        XCTAssertEqual(applyingAfterSecondRAF, false)
+        XCTAssertEqual(pendingAfterSecondRAF, false)
+        try await waitUntil { !sink.fractions.isEmpty }
+        XCTAssertEqual(try XCTUnwrap(sink.fractions.last), 0.8, accuracy: 0.05)
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(3),
         condition: () -> Bool
@@ -882,4 +957,18 @@ final class InlineHighlightRenderingTests: XCTestCase {
 private final class HighlightNavigationProbe: NSObject, WKNavigationDelegate {
     var finished = false
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished = true }
+}
+
+@MainActor
+private final class HighlightPositionSink: NSObject, WKScriptMessageHandler {
+    private(set) var fractions: [Double] = []
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        if let body = message.body as? [String: Any],
+           let fraction = (body["fraction"] as? NSNumber)?.doubleValue {
+            fractions.append(fraction)
+        }
+    }
 }

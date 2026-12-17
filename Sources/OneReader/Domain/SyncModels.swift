@@ -386,17 +386,17 @@ struct SyncEnvelope: Codable, Equatable, Sendable {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Deterministic LWW ordering: newer `updatedAt` wins, breaking sub-millisecond ties
-    /// by lexicographically higher `deviceID`.
+    /// Strict total LWW ordering on exact integer microseconds `(micros, deviceID)`,
+    /// matching `SyncDateCoding` precision without a non-transitive epsilon window.
     static func isNewer(
         candidateDate: Date,
         candidateDeviceID: String,
         than existingDate: Date,
         existingDeviceID: String
     ) -> Bool {
-        let lhs = candidateDate.timeIntervalSince1970
-        let rhs = existingDate.timeIntervalSince1970
-        if abs(lhs - rhs) > 0.0005 {
+        let lhs = SyncDateCoding.microseconds(from: candidateDate)
+        let rhs = SyncDateCoding.microseconds(from: existingDate)
+        if lhs != rhs {
             return lhs > rhs
         }
         return candidateDeviceID > existingDeviceID
@@ -609,8 +609,15 @@ enum SyncError: LocalizedError, Equatable, Sendable {
 /// backward-compatible with legacy whole-second ISO-8601 payloads. Prevents sub-second
 /// timestamp truncation from reversing LWW conflict ordering across sync and persistence.
 enum SyncDateCoding {
+    static func microseconds(from date: Date) -> Int64 {
+        let scaled = (date.timeIntervalSince1970 * 1_000_000).rounded()
+        if scaled >= Double(Int64.max) { return Int64.max }
+        if scaled <= Double(Int64.min) { return Int64.min }
+        return Int64(scaled)
+    }
+
     static func format(_ date: Date) -> String {
-        let totalMicros = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+        let totalMicros = microseconds(from: date)
         var wholeSeconds = totalMicros / 1_000_000
         var micros = totalMicros % 1_000_000
         if micros < 0 {

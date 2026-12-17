@@ -38,12 +38,20 @@ enum HTMLSanitizer {
                 "script,style,iframe,frame,object,embed,form,input,button,textarea,select,video,audio,svg,math,link,meta,base"
             ).remove()
             let whitelist = try Whitelist.relaxed()
+                .addAttributes(":all", "id", "dir", "lang")
+                .addProtocols("a", "href", "#")
                 .addProtocols("img", "src", "onereader-content", "data")
                 .preserveRelativeLinks(true)
+            let cleanBaseURI: String
+            if let scheme = baseURL?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                cleanBaseURI = baseURL?.absoluteString ?? ""
+            } else {
+                cleanBaseURI = ""
+            }
             let bodyHTML = try document.body()?.html() ?? ""
             let cleanedBody = try SwiftSoup.clean(
                 bodyHTML,
-                baseURL?.absoluteString ?? "",
+                cleanBaseURI,
                 whitelist
             ) ?? ""
             let cleanedDocument = try SwiftSoup.parseBodyFragment(
@@ -352,31 +360,42 @@ struct HTMLAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
             )
         }
         let sanitized = try sanitized(context)
-        let quoteMatches = locator.textQuote.map {
-            sanitized.plainText.contains($0.exact)
-        } ?? false
-        let domPath = locator.payload["domPath"]
-        let domMatches: Bool
-        if let domPath {
-            let document = try SwiftSoup.parse(sanitized.documentHTML)
-            domMatches = try !document.select(domPath).isEmpty()
-        } else {
-            domMatches = false
-        }
-        guard domMatches || quoteMatches else {
+        guard let exact = locator.textQuote?.exact, !exact.isEmpty else {
             return LocatorResolution(
                 state: .orphaned,
                 requested: locator,
                 resolved: nil,
-                reason: "新 Snapshot 中 DOM path 与 quote 均不可用"
+                reason: "新 Snapshot 缺少可验证的精确 quote"
             )
+        }
+        guard sanitized.plainText.contains(exact) else {
+            return LocatorResolution(
+                state: .orphaned,
+                requested: locator,
+                resolved: nil,
+                reason: "新 Snapshot 中精确 quote 不匹配"
+            )
+        }
+        let domPath = locator.payload["domPath"]
+        let domMatches: Bool
+        if let domPath, !domPath.isEmpty {
+            let document = try SwiftSoup.parse(sanitized.documentHTML)
+            domMatches = (try? document.select(domPath).array())?.contains {
+                (try? $0.text())?.contains(exact) == true
+            } ?? false
+        } else {
+            domMatches = false
+        }
+        var payload = locator.payload
+        if !domMatches {
+            payload.removeValue(forKey: "domPath")
         }
         let relocated = Locator(
             sourceID: context.source.id,
             snapshotID: context.snapshot.id,
             adapterID: descriptor.id,
-            payload: locator.payload,
-            structuralPath: locator.structuralPath,
+            payload: payload,
+            structuralPath: domMatches ? locator.structuralPath : TextAdapterCore.locatorPath(context),
             textQuote: locator.textQuote,
             fingerprint: locator.fingerprint
         )
@@ -384,7 +403,7 @@ struct HTMLAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
             state: .relocated,
             requested: locator,
             resolved: relocated,
-            reason: domMatches ? "DOM path 仍存在" : "精确 quote 仍存在"
+            reason: domMatches ? "DOM path 与精确 quote 均匹配" : "精确 quote 仍存在"
         )
     }
 

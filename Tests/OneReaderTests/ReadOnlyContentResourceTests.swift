@@ -130,6 +130,51 @@ final class ReadOnlyContentResourceTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSchemeHandlerUpdatesRootURLAndAcceptsNilRoot() throws {
+        let first = try makeFixture()
+        let second = try makeFixture()
+        defer {
+            first.remove()
+            second.remove()
+        }
+        let handler = ReadOnlyContentSchemeHandler(rootURL: nil)
+        XCTAssertNil(handler.currentRootURL)
+        handler.updateRootURL(first.root)
+        XCTAssertEqual(handler.currentRootURL, first.root.standardizedFileURL.resolvingSymlinksInPath())
+        handler.updateRootURL(second.root)
+        XCTAssertEqual(handler.currentRootURL, second.root.standardizedFileURL.resolvingSymlinksInPath())
+        handler.updateRootURL(nil)
+        XCTAssertNil(handler.currentRootURL)
+    }
+
+    func testSameDocumentFragmentLinkPolicyAllowsOnlyMatchingDocumentFragments() throws {
+        let current = try XCTUnwrap(URL(string: "onereader-content://snap-1/"))
+        XCTAssertTrue(
+            ControlledWebNavigationPolicy.isSameDocumentFragmentLink(
+                try XCTUnwrap(URL(string: "onereader-content://snap-1/#section-2")),
+                currentURL: current,
+                snapshotID: "snap-1"
+            )
+        )
+        for blocked in [
+            "onereader-content://snap-2/#section-2",
+            "onereader-content://snap-1/other.html#section-2",
+            "onereader-content://snap-1/",
+            "onereader-content://snap-1/?q=1#section-2",
+            "https://example.com/#section-2",
+        ] {
+            XCTAssertFalse(
+                ControlledWebNavigationPolicy.isSameDocumentFragmentLink(
+                    try XCTUnwrap(URL(string: blocked)),
+                    currentURL: current,
+                    snapshotID: "snap-1"
+                ),
+                blocked
+            )
+        }
+    }
+
     private func makeFixture() throws -> ResourceFixture {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(
             "OneReaderResourceTests-\(UUID().uuidString)",

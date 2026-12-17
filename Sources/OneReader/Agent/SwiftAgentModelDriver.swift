@@ -237,7 +237,7 @@ final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable 
         ReadingAgentPrompt.prompt(for: request)
     }
 
-    private static func decode(
+    static func decode(
         _ envelope: GeneratedAgentEnvelope,
         expectedTask: AgentTaskKind
     ) throws -> AgentStructuredOutput {
@@ -279,9 +279,92 @@ final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable 
             case .translateFragments:
                 return .translation(try decoder.decode(TranslationDraft.self, from: data))
             }
+        } catch let error as DecodingError {
+            throw ReadingAgentError.invalidStructuredOutput(Self.decodingReasonCode(for: error))
         } catch {
             throw ReadingAgentError.invalidStructuredOutput("payload-schema")
         }
+    }
+
+    static func decodingReasonCode(for error: DecodingError) -> String {
+        switch error {
+        case .keyNotFound(let key, _):
+            return formatDecodingReason(prefix: "missing-key", key: key)
+        case .typeMismatch(_, let context):
+            return formatDecodingReason(
+                prefix: "type-mismatch",
+                key: context.codingPath.last(where: { $0.intValue == nil })
+            )
+        case .valueNotFound(_, let context):
+            return formatDecodingReason(
+                prefix: "missing-value",
+                key: context.codingPath.last(where: { $0.intValue == nil })
+            )
+        case .dataCorrupted(let context):
+            guard let key = context.codingPath.last(where: { $0.intValue == nil }) else {
+                return "invalid-json"
+            }
+            return formatDecodingReason(prefix: "data-corrupted", key: key)
+        @unknown default:
+            return "payload-schema"
+        }
+    }
+
+    private static func formatDecodingReason(
+        prefix: String,
+        key: (any CodingKey)?
+    ) -> String {
+        guard let key else { return prefix }
+        let sanitized = sanitizedCodingKey(key)
+        guard !sanitized.isEmpty else { return prefix }
+        let maxSuffixLength = 64 - prefix.utf8.count - 1
+        guard maxSuffixLength > 0 else { return prefix }
+        var suffix = String(sanitized.prefix(maxSuffixLength))
+        while suffix.last == "-" {
+            suffix.removeLast()
+        }
+        guard !suffix.isEmpty else { return prefix }
+        let combined = "\(prefix)-\(suffix)"
+        return AgentRedactor.isSafeReasonCode(combined) ? combined : prefix
+    }
+
+    private static func sanitizedCodingKey(_ key: any CodingKey) -> String {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(min(key.stringValue.utf8.count, 64))
+        var previousWasDash = true
+        var previousWasLowerOrDigit = false
+        for scalar in key.stringValue.unicodeScalars {
+            guard scalar.isASCII else {
+                if !previousWasDash {
+                    bytes.append(UInt8(ascii: "-"))
+                    previousWasDash = true
+                    previousWasLowerOrDigit = false
+                }
+                continue
+            }
+            let value = UInt8(scalar.value)
+            if value >= UInt8(ascii: "A"), value <= UInt8(ascii: "Z") {
+                if previousWasLowerOrDigit, !previousWasDash {
+                    bytes.append(UInt8(ascii: "-"))
+                }
+                bytes.append(value + 32)
+                previousWasDash = false
+                previousWasLowerOrDigit = false
+            } else if (value >= UInt8(ascii: "a") && value <= UInt8(ascii: "z"))
+                || (value >= UInt8(ascii: "0") && value <= UInt8(ascii: "9")) {
+                bytes.append(value)
+                previousWasDash = false
+                previousWasLowerOrDigit = true
+            } else if !previousWasDash {
+                bytes.append(UInt8(ascii: "-"))
+                previousWasDash = true
+                previousWasLowerOrDigit = false
+            }
+        }
+        while bytes.last == UInt8(ascii: "-") {
+            bytes.removeLast()
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 
@@ -1142,15 +1225,16 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
             }
             let inputBytes = try Self.encoder.encode(transcript).count
             let started = ContinuousClock.now
+            let requestedTokens = min(
+                perChunkOutput,
+                limits.responseTokenBudget(contextWindow: profile?.contextWindow)
+            )
             let entry: Transcript.Entry
             do {
                 entry = try await model.generate(
                     transcript: transcript,
                     options: GenerationOptions(
-                        maximumResponseTokens: min(
-                            perChunkOutput,
-                            limits.responseTokenBudget(contextWindow: profile?.contextWindow)
-                        )
+                        maximumResponseTokens: requestedTokens
                     )
                 )
             } catch is CancellationError {
@@ -1221,14 +1305,16 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                 case .reasoning, .image: nil
                 }
             }.joined()
-            guard content.utf8.count <= perChunkOutput,
-                  outputBytes <= limits.responseByteBudget(
-                    contextWindow: profile?.contextWindow
-                  ) else {
-                let limit = min(
-                    perChunkOutput,
-                    limits.responseByteBudget(contextWindow: profile?.contextWindow)
-                )
+            // Match AgentRuntimeLimits.responseByteBudget: a provider obeying
+            // maximumResponseTokens = N can legitimately emit up to 4*N UTF-8 bytes
+            // (for example, CJK or multibyte text).
+            let maxOutputBytes = requestedTokens > .max / 4 ? .max : requestedTokens * 4
+            let responseByteBudget = limits.responseByteBudget(
+                contextWindow: profile?.contextWindow
+            )
+            guard content.utf8.count <= maxOutputBytes,
+                  outputBytes <= responseByteBudget else {
+                let limit = min(maxOutputBytes, responseByteBudget)
                 try await auditSummaryCall(
                     round: round,
                     outcome: .failed,
@@ -1446,7 +1532,7 @@ enum ReadingAgentPrompt {
         case .projectRoute:
             taskRule = "Return kind readingPlan and payloadJSON encoding ReadingPlanDraft schema v1 with an exact frozen graph ID/version and existing unit IDs."
         case .answerWithEvidence:
-            taskRule = "Return kind evidenceAnswer and payloadJSON encoding EvidenceAnswer schema v1. Include exact current citations and quote evidence for substantive claims."
+            taskRule = "Return kind evidenceAnswer and payloadJSON encoding EvidenceAnswer schema v1. Include exact current citations and quote evidence for substantive claims; if the inspected sources do not contain evidence to answer, leave citations empty and explain the gap in limitations."
         case .translateFragments:
             return TranslationPrompt.prompt(for: modelRequest)
         }

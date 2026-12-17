@@ -87,8 +87,8 @@ and [pending acceptance](plan/local-ocr.plan.md) before treating the feature as 
 ### Native CloudKit sync
 
 OneReader supports opt-in cross-device synchronization between macOS and iPhone/iPad
-via Apple's native `CKSyncEngine` in the user's private iCloud database (Database
-Schema v15), syncing Spaces, Sources, SHA-256 deduplicated immutable Snapshots,
+via Apple's native `CKSyncEngine` in the user's private iCloud database (introduced in
+Database Schema v15; current schema is v16), syncing Spaces, Sources, SHA-256 deduplicated immutable Snapshots,
 reading progress/history, and annotations/tags while keeping API keys, local file
 bookmarks, and FTS search indexes strictly device-local. Default ad-hoc macOS and
 Personal Team iOS builds degrade safely to offline mode until signed with a paid

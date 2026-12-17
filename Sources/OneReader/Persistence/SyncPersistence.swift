@@ -1,7 +1,13 @@
 import Foundation
 import GRDB
+import OSLog
 
 extension LibraryDatabase {
+    private static let syncLogger = Logger(
+        subsystem: "io.github.zzqDeco.OneReader",
+        category: "SyncPersistence"
+    )
+
     static let syncMetadataDeviceIDKey = "device_id"
     static let syncMetadataEnabledKey = "sync_enabled"
     static let syncMetadataEngineStateKey = "engine_state_serialization"
@@ -96,20 +102,32 @@ extension LibraryDatabase {
     // MARK: - Sync Metadata
 
     func syncDeviceID() throws -> String {
-        try pool.read { db in
+        if let existing = try pool.read({ db in
+            try Self.existingSyncDeviceID(in: db)
+        }) {
+            return existing
+        }
+        return try pool.write { db in
             try Self.syncDeviceID(in: db)
         }
     }
 
-    static func syncDeviceID(in db: Database) throws -> String {
-        if let data = try Data.fetchOne(
+    static func existingSyncDeviceID(in db: Database) throws -> String? {
+        guard let data = try Data.fetchOne(
             db,
             sql: "SELECT value FROM sync_metadata WHERE key = ?",
             arguments: [syncMetadataDeviceIDKey]
         ),
-           let id = String(data: data, encoding: .utf8),
-           !id.isEmpty {
-            return id
+              let id = String(data: data, encoding: .utf8),
+              !id.isEmpty else {
+            return nil
+        }
+        return id
+    }
+
+    static func syncDeviceID(in db: Database) throws -> String {
+        if let existing = try existingSyncDeviceID(in: db) {
+            return existing
         }
         let generated = UUID().uuidString.lowercased()
         try db.execute(
@@ -366,14 +384,100 @@ extension LibraryDatabase {
 
     func pendingSyncChange(for key: SyncRecordKey) throws -> SyncPendingChange? {
         try pool.read { db in
-            guard let row = try Row.fetchOne(
+            try Self.pendingSyncChange(for: key, in: db)
+        }
+    }
+
+    static func pendingSyncChange(for key: SyncRecordKey, in db: Database) throws -> SyncPendingChange? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT * FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
+            arguments: [key.type.rawValue, key.recordID]
+        ) else {
+            return nil
+        }
+        return Self.decodePendingSyncChange(row)
+    }
+
+    /// Returns the canonical local record timestamp matching `buildOutgoingSyncEnvelope(for:)`,
+    /// or `nil` when the record does not exist locally (or is removed / a content-addressed blob).
+    static func localRecordUpdatedAt(for key: SyncRecordKey, in db: Database) throws -> Date? {
+        switch key.type {
+        case .readingSpace:
+            return try Date.fetchOne(
                 db,
-                sql: "SELECT * FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
-                arguments: [key.type.rawValue, key.recordID]
-            ) else {
+                sql: "SELECT updated_at FROM reading_spaces WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .source:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM sources WHERE id = ? AND managed_state != 'removed'",
+                arguments: [key.recordID]
+            )
+        case .snapshot:
+            return try Date.fetchOne(
+                db,
+                sql: """
+                    SELECT sn.observed_at FROM snapshots sn
+                    JOIN sources s ON s.id = sn.source_id
+                    WHERE sn.id = ? AND s.managed_state != 'removed'
+                    """,
+                arguments: [key.recordID]
+            )
+        case .snapshotBlob:
+            return nil
+        case .spaceSource:
+            guard let (spaceID, sourceID) = SyncRecordKey.parseSpaceSourceID(key.recordID) else {
                 return nil
             }
-            return Self.decodePendingSyncChange(row)
+            return try Date.fetchOne(
+                db,
+                sql: """
+                    SELECT ss.added_at FROM space_sources ss
+                    JOIN sources s ON s.id = ss.source_id
+                    WHERE ss.space_id = ? AND ss.source_id = ? AND s.managed_state != 'removed'
+                    """,
+                arguments: [spaceID, sourceID]
+            )
+        case .readingProgress:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM reading_progress WHERE space_id = ?",
+                arguments: [key.recordID]
+            )
+        case .readingHistory:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT opened_at FROM reading_history WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .annotation:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM annotations WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .annotationTag:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT COALESCE(updated_at, created_at) FROM annotation_tags WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .annotationTagLink:
+            guard let (annotationID, tagID) = SyncRecordKey.parseTagLinkID(key.recordID),
+                  try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?)",
+                    arguments: [annotationID, tagID]
+                  ) == true else {
+                return nil
+            }
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM annotations WHERE id = ?",
+                arguments: [annotationID]
+            )
         }
     }
 
@@ -677,11 +781,25 @@ extension LibraryDatabase {
         try pool.read { db in
             let rows = try Row.fetchAll(
                 db,
-                sql: "SELECT payload_json FROM sync_deferred_records ORDER BY received_at ASC"
+                sql: "SELECT record_type, record_id, payload_json FROM sync_deferred_records ORDER BY received_at ASC"
             )
-            return rows.compactMap { row in
+            return try rows.map { row in
+                let recordType: String = row["record_type"]
+                let recordID: String = row["record_id"]
                 let data: Data = row["payload_json"]
-                return try? Self.syncJSONDecoder.decode(SyncEnvelope.self, from: data)
+                do {
+                    return try Self.syncJSONDecoder.decode(SyncEnvelope.self, from: data)
+                } catch {
+                    let identifier = "\(recordType):\(recordID)"
+                    Self.syncLogger.error(
+                        "Failed to decode deferred sync envelope \(identifier, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                    throw LibraryDatabaseError.corruptValue(
+                        table: "sync_deferred_records",
+                        column: "payload_json",
+                        value: identifier
+                    )
+                }
             }
         }
     }
@@ -880,8 +998,41 @@ extension LibraryDatabase {
         for key: SyncRecordKey,
         blobProvider: ((SourceSnapshot) throws -> SyncSnapshotBlobPayload)? = nil
     ) throws -> SyncEnvelope? {
-        try pool.read { db in
-            let deviceID = try Self.syncDeviceID(in: db)
+        let deviceID = try syncDeviceID()
+
+        if key.type == .snapshotBlob {
+            let pendingBlob: (snapshot: SourceSnapshot, systemFields: Data?)? = try pool.read { db in
+                guard let row = try Row.fetchOne(
+                    db,
+                    sql: """
+                        SELECT sn.* FROM snapshots sn
+                        JOIN sources s ON s.id = sn.source_id
+                        WHERE sn.digest = ? AND s.managed_state != 'removed'
+                          AND sn.managed_relative_path IS NOT NULL
+                        ORDER BY sn.created_at ASC, sn.id ASC
+                        LIMIT 1
+                        """,
+                    arguments: [key.recordID]
+                ) else { return nil }
+                let snapshot = try Self.decodeSnapshotForSync(row)
+                let version = try Self.syncRecordVersion(for: key, in: db)
+                return (snapshot, version?.systemFields)
+            }
+            guard let (snapshot, systemFields) = pendingBlob else { return nil }
+            guard let blobProvider else {
+                throw SyncError.missingManagedContent("未提供快照打包器：\(snapshot.digest)")
+            }
+            let blobPayload = try blobProvider(snapshot)
+            return SyncEnvelope(
+                key: key,
+                updatedAt: snapshot.observedAt,
+                modifiedByDeviceID: deviceID,
+                payload: .snapshotBlob(blobPayload),
+                systemFields: systemFields
+            )
+        }
+
+        return try pool.read { db in
             let version = try Self.syncRecordVersion(for: key, in: db)
 
             switch key.type {
@@ -935,30 +1086,7 @@ extension LibraryDatabase {
                 )
 
             case .snapshotBlob:
-                guard let row = try Row.fetchOne(
-                    db,
-                    sql: """
-                        SELECT sn.* FROM snapshots sn
-                        JOIN sources s ON s.id = sn.source_id
-                        WHERE sn.digest = ? AND s.managed_state != 'removed'
-                          AND sn.managed_relative_path IS NOT NULL
-                        ORDER BY sn.created_at ASC, sn.id ASC
-                        LIMIT 1
-                        """,
-                    arguments: [key.recordID]
-                ) else { return nil }
-                let snapshot = try Self.decodeSnapshotForSync(row)
-                guard let blobProvider else {
-                    throw SyncError.missingManagedContent("未提供快照打包器：\(snapshot.digest)")
-                }
-                let blobPayload = try blobProvider(snapshot)
-                return SyncEnvelope(
-                    key: key,
-                    updatedAt: snapshot.observedAt,
-                    modifiedByDeviceID: deviceID,
-                    payload: .snapshotBlob(blobPayload),
-                    systemFields: version?.systemFields
-                )
+                return nil
 
             case .spaceSource:
                 guard let (spaceID, sourceID) = SyncRecordKey.parseSpaceSourceID(key.recordID),

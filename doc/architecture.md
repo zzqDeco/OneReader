@@ -241,5 +241,7 @@ Schema v15 adds opt-in native CloudKit (`CKSyncEngine`) cross-device sync over
 the local GRDB Library and SHA-256 content-addressed snapshots while keeping
 Provider secrets, local file access bookmarks, capture staging, Agent runs, and
 rebuildable FTS indexes strictly device-local; see [CloudKit sync](cloud-sync.md).
+Schema v16 (`v16-ocr-foreign-key-cascade`) rebuilds the `ocr_*` tables with
+`ON DELETE CASCADE` so hard source/snapshot deletions remain referentially clean.
 Collaboration, third-party plugins, model-controlled file writes, mobile store
 distribution, and notarization remain outside this milestone.

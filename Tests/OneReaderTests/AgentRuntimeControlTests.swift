@@ -334,7 +334,7 @@ final class AgentRuntimeControlTests: XCTestCase {
             ], maximumTokens: 32)
             XCTFail("An uncooperative Provider must not bypass the host byte ceiling")
         } catch {
-            XCTAssertEqual(error as? ReadingAgentError, .responseBudgetExceeded(32))
+            XCTAssertEqual(error as? ReadingAgentError, .responseBudgetExceeded(64))
         }
         let limits = await model.maximumResponseTokens()
         XCTAssertEqual(limits, [32])

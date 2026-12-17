@@ -104,8 +104,8 @@ struct SnapshotBlobArchiver: Sendable {
                     actual: fileDigest.digest
                 )
             }
-            guard fileDigest.byteCount <= SyncConfiguration.maximumArchiveBytes else {
-                throw SyncError.blobArchiveLimitExceeded("单文件体积超过 512 MiB 上限")
+            guard fileDigest.byteCount <= maximumArchiveBytes else {
+                throw SyncError.blobArchiveLimitExceeded("单文件体积超过 \(maximumArchiveBytes) 字节上限")
             }
             let assetURL = stageRoot.appendingPathComponent(
                 "blob-\(snapshot.digest.prefix(16))-\(UUID().uuidString.lowercased()).bin"
@@ -165,6 +165,12 @@ struct SnapshotBlobArchiver: Sendable {
         let zipURL = stageRoot.appendingPathComponent(
             "blob-\(snapshot.digest.prefix(16))-\(UUID().uuidString.lowercased()).zip"
         )
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? fileManager.removeItem(at: zipURL)
+            }
+        }
         let archive = try Archive(url: zipURL, accessMode: .create)
         var totalUncompressedBytes: Int64 = 0
 
@@ -173,7 +179,6 @@ struct SnapshotBlobArchiver: Sendable {
                 .dropFirst(containerComponents.count)
                 .joined(separator: "/")
             guard Self.isSafeArchiveEntryPath(relPath) else {
-                try? fileManager.removeItem(at: zipURL)
                 throw SyncError.unsafeBlobPath(relPath)
             }
             let values = try entryURL.resourceValues(forKeys: [
@@ -183,14 +188,12 @@ struct SnapshotBlobArchiver: Sendable {
                 .fileSizeKey,
             ])
             if values.isSymbolicLink == true {
-                try? fileManager.removeItem(at: zipURL)
                 throw SyncError.unsafeBlobPath(relPath)
             }
             if values.isRegularFile == true {
                 totalUncompressedBytes += Int64(values.fileSize ?? 0)
-                guard totalUncompressedBytes <= SyncConfiguration.maximumArchiveBytes else {
-                    try? fileManager.removeItem(at: zipURL)
-                    throw SyncError.blobArchiveLimitExceeded("解压体积超过 512 MiB 上限")
+                guard totalUncompressedBytes <= maximumArchiveBytes else {
+                    throw SyncError.blobArchiveLimitExceeded("解压体积超过 \(maximumArchiveBytes) 字节上限")
                 }
             }
             if values.isDirectory == true || values.isRegularFile == true {
@@ -203,6 +206,7 @@ struct SnapshotBlobArchiver: Sendable {
         }
 
         let zipDigest = try LocalSourceInspector.digestFile(zipURL)
+        succeeded = true
         return SyncSnapshotBlobPayload(
             digest: snapshot.digest,
             revisionKind: snapshot.revisionKind,

@@ -1254,6 +1254,13 @@ struct ControlledWebPresentation: UIViewRepresentable {
         )
         configuration.userContentController.addUserScript(
             WKUserScript(
+                source: Coordinator.initialAnchorSuppressionScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        configuration.userContentController.addUserScript(
+            WKUserScript(
                 source: Coordinator.selectionBridge,
                 injectionTime: .atDocumentEnd,
                 forMainFrameOnly: true
@@ -1266,12 +1273,12 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 forMainFrameOnly: true
             )
         )
-        if let root = document.baseURL {
-            configuration.setURLSchemeHandler(
-                ReadOnlyContentSchemeHandler(rootURL: root),
-                forURLScheme: "onereader-content"
-            )
-        }
+        let schemeHandler = ReadOnlyContentSchemeHandler(rootURL: document.baseURL)
+        context.coordinator.schemeHandler = schemeHandler
+        configuration.setURLSchemeHandler(
+            schemeHandler,
+            forURLScheme: "onereader-content"
+        )
         let view = RecoveryObservableWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
         view.isOpaque = false
@@ -1283,6 +1290,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
 
     func updateUIView(_ view: WKWebView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.schemeHandler?.updateRootURL(document.baseURL)
         let renderID = [
             document.id,
             String(describing: preferences),
@@ -1378,59 +1386,71 @@ struct ControlledWebPresentation: UIViewRepresentable {
               const rawFraction = \(javaScriptLiteral(scrollFraction));
               const fraction = rawFraction === null ? null : Number(rawFraction);
               const selection = window.getSelection();
-              function restoreFraction() {
-                if (!Number.isFinite(fraction)) return false;
-                const root = document.scrollingElement || document.documentElement;
-                const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
-                window.__oneReaderApplyingAnchor = true;
-                if (selection) selection.removeAllRanges();
-                window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
-                requestAnimationFrame(() => { window.__oneReaderApplyingAnchor = false; });
-                return true;
-              }
-              if (!selector && !quote) {
-                if (restoreFraction()) return true;
-                window.__oneReaderApplyingAnchor = true;
-                if (selection) selection.removeAllRanges();
-                window.scrollTo({ top: 0, behavior: 'auto' });
-                requestAnimationFrame(() => { window.__oneReaderApplyingAnchor = false; });
-                return true;
-              }
-              let target = null;
-              if (selector) { try { target = document.querySelector(selector); } catch (_) {} }
-              function matchingTextNode(root, needle) {
-                if (!root || !needle) return null;
-                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                let node;
-                while ((node = walker.nextNode())) {
-                  if ((node.nodeValue || '').includes(needle)) return node;
-                }
-                return null;
-              }
-              let textNode = matchingTextNode(target || document.body, quote);
-              if (!textNode && target) textNode = matchingTextNode(document.body, quote);
-              if (textNode) target = textNode.parentElement;
-              if (!target) return restoreFraction();
+              const wasInitialPending = window.__oneReaderInitialAnchorPending === true;
+              const nextDepth = (typeof window.__oneReaderAnchorDepth === 'number' ? window.__oneReaderAnchorDepth : 0) + 1;
+              window.__oneReaderAnchorDepth = nextDepth;
               window.__oneReaderApplyingAnchor = true;
-              if (selection) selection.removeAllRanges();
-              if (selection && textNode && quote) {
-                const offset = (textNode.nodeValue || '').indexOf(quote);
-                if (offset >= 0) {
-                  const range = document.createRange();
-                  range.setStart(textNode, offset);
-                  range.setEnd(textNode, offset + quote.length);
-                  selection.addRange(range);
+              try {
+                function restoreFraction() {
+                  if (!Number.isFinite(fraction)) return false;
+                  const root = document.scrollingElement || document.documentElement;
+                  const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
+                  if (selection) selection.removeAllRanges();
+                  window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
+                  return true;
                 }
+                if (!selector && !quote) {
+                  if (restoreFraction()) return true;
+                  if (selection) selection.removeAllRanges();
+                  window.scrollTo({ top: 0, behavior: 'auto' });
+                  return true;
+                }
+                let target = null;
+                if (selector) { try { target = document.querySelector(selector); } catch (_) {} }
+                function matchingTextNode(root, needle) {
+                  if (!root || !needle) return null;
+                  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                  let node;
+                  while ((node = walker.nextNode())) {
+                    if ((node.nodeValue || '').includes(needle)) return node;
+                  }
+                  return null;
+                }
+                let textNode = matchingTextNode(target || document.body, quote);
+                if (!textNode && target) textNode = matchingTextNode(document.body, quote);
+                if (textNode) target = textNode.parentElement;
+                if (!target) return restoreFraction();
+                if (selection) selection.removeAllRanges();
+                if (selection && textNode && quote) {
+                  const offset = (textNode.nodeValue || '').indexOf(quote);
+                  if (offset >= 0) {
+                    const range = document.createRange();
+                    range.setStart(textNode, offset);
+                    range.setEnd(textNode, offset + quote.length);
+                    selection.addRange(range);
+                  }
+                }
+                if (Number.isFinite(fraction)) {
+                  const root = document.scrollingElement || document.documentElement;
+                  const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
+                  window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
+                } else {
+                  target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+                }
+                return true;
+              } finally {
+                requestAnimationFrame(() => {
+                  const remaining = Math.max(0, (typeof window.__oneReaderAnchorDepth === 'number' ? window.__oneReaderAnchorDepth : 1) - 1);
+                  window.__oneReaderAnchorDepth = remaining;
+                  window.__oneReaderApplyingAnchor = remaining > 0;
+                  if (wasInitialPending) {
+                    window.__oneReaderInitialAnchorPending = false;
+                    if (remaining === 0 && typeof window.__oneReaderPublishPosition === 'function' && window.innerWidth > 0 && window.innerHeight > 0) {
+                      window.__oneReaderPublishPosition();
+                    }
+                  }
+                });
               }
-              if (Number.isFinite(fraction)) {
-                const root = document.scrollingElement || document.documentElement;
-                const maximum = Math.max(0, root.scrollHeight - window.innerHeight);
-                window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
-              } else {
-                target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
-              }
-              requestAnimationFrame(() => { window.__oneReaderApplyingAnchor = false; });
-              return true;
             })();
             """
     }
@@ -1439,6 +1459,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         static let selectionHandlerName = "oneReaderSelection"
         static let positionHandlerName = "oneReaderPosition"
+        static let initialAnchorSuppressionScript = "window.__oneReaderInitialAnchorPending = true;"
         static let selectionBridge = """
             (() => {
               function pathFor(node) {
@@ -1454,7 +1475,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 return parts.length ? 'body > ' + parts.join(' > ') : 'body';
               }
               document.addEventListener('selectionchange', () => {
-                if (window.__oneReaderApplyingAnchor) return;
+                if ((typeof window.__oneReaderAnchorDepth === 'number' && window.__oneReaderAnchorDepth > 0) || window.__oneReaderApplyingAnchor === true) return;
                 const selection = window.getSelection();
                 const text = selection ? selection.toString() : '';
                 const path = selection && selection.rangeCount ? pathFor(selection.getRangeAt(0).startContainer) : '';
@@ -1505,12 +1526,18 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 };
               }
               window.__oneReaderCapturePosition = capturePosition;
+              function isApplyingAnchor() {
+                return (typeof window.__oneReaderAnchorDepth === 'number' && window.__oneReaderAnchorDepth > 0)
+                  || window.__oneReaderApplyingAnchor === true;
+              }
               function publish() {
-                if (window.__oneReaderApplyingAnchor) return;
+                if (isApplyingAnchor() || window.__oneReaderInitialAnchorPending === true) return;
                 window.webkit.messageHandlers.oneReaderPosition.postMessage(capturePosition());
               }
+              window.__oneReaderPublishPosition = publish;
               let timer = 0;
               document.addEventListener('scroll', () => {
+                if (isApplyingAnchor() || window.__oneReaderInitialAnchorPending === true) return;
                 clearTimeout(timer);
                 timer = setTimeout(publish, 180);
               }, { passive: true, capture: true });
@@ -1519,6 +1546,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
             """
 
         var parent: ControlledWebPresentation
+        var schemeHandler: ReadOnlyContentSchemeHandler?
         var loadedDocumentID: String?
         var pendingAnchorID: String?
         var appliedAnchorID: String?
@@ -1668,10 +1696,16 @@ struct ControlledWebPresentation: UIViewRepresentable {
             pendingAnchorID = anchorID
             guard !webView.isLoading else { return }
             appliedAnchorID = anchorID
-            pendingAnchorID = nil
-            webView.evaluateJavaScript(
-                ControlledWebPresentation.anchorScript(for: parent.document.locator)
-            )
+            let renderID = loadedDocumentID
+            let script = ControlledWebPresentation.anchorScript(for: parent.document.locator)
+            Task { @MainActor [weak self, weak webView] in
+                guard let webView else { return }
+                _ = try? await webView.evaluateJavaScript(script)
+                guard let self,
+                      self.loadedDocumentID == renderID,
+                      self.pendingAnchorID == anchorID else { return }
+                self.pendingAnchorID = nil
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -1693,9 +1727,21 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if navigationAction.navigationType == .linkActivated,
-               url.scheme == "https" || url.scheme == "http" {
-                UIApplication.shared.open(url)
+            if navigationAction.navigationType == .linkActivated {
+                let scheme = url.scheme?.lowercased()
+                if scheme == "https" || scheme == "http" {
+                    UIApplication.shared.open(url)
+                    decisionHandler(.cancel)
+                    return
+                }
+                if ControlledWebNavigationPolicy.isSameDocumentFragmentLink(
+                    url,
+                    currentURL: webView.url,
+                    snapshotID: parent.document.locator.snapshotID
+                ) {
+                    decisionHandler(.allow)
+                    return
+                }
                 decisionHandler(.cancel)
                 return
             }
@@ -1710,6 +1756,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
         ) {
             guard let body = message.body as? [String: Any] else { return }
             if message.name == Self.positionHandlerName {
+                guard pendingAnchorID == nil, appliedAnchorID != nil else { return }
                 let path = body["path"] as? String
                 let outlinePath = body["outlinePath"] as? String
                 let quote = (body["quote"] as? String)?

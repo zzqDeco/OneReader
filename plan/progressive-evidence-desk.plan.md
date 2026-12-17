@@ -111,7 +111,7 @@ invariants.
 
 ## Real-Device & Multi-Platform Native Acceptance
 
-- **Physical iPhone (`赵子谦的iPhone`, `iPhone 18 Pro Max`, UDID `00008160-0006456A0CD0000A`, iOS 26.1+)**:
+- **Physical iPhone (`iPhone 18 Pro Max`, UDID redacted, iOS 26.1+)**:
   - Executed `OneReader-iOSLayoutTests` (33/33 tests passing on hardware, including `ProgressiveEvidenceDeskDeviceTests`, `LocalOCRDeviceTests`, `NativePDFSelectionDeviceTests`, `OCRPresentationTests`, `PDFZoomControllerTests`, and `ReaderTextViewportTests`) in isolated test bundle `io.github.zzqDeco.OneReader.ImportZoomAcceptance`.
   - Verified live `UIWindow` rendering and exported hardware `XCTAttachment` screenshots across:
     - **iPhone Compact (`390x844`, Light & Dark)**: Inline `UITextView` & `PDFView` canvas highlights, Contextual Selection Bar (`reader-selection-bar`), `问此段` inspector sheet, and Unified Library Search (`正文命中` + `笔记与高亮命中`).

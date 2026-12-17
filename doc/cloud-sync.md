@@ -11,7 +11,7 @@ local documents, annotations, or reading progress.
 ## Architecture and Schema v15
 
 Database migration `v15-cloudkit-sync` adds device-local sync bookkeeping inside
-`Library.sqlite` (`DatabaseSchemaVersion = 15`):
+`Library.sqlite` (current database schema version is `16` after `v16-ocr-foreign-key-cascade`):
 
 - `sync_metadata`: per-Library device UUID, opt-in toggle (`sync_enabled`,
   default `false`), opaque `CKSyncEngine.State.Serialization`, last sync

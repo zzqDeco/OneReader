@@ -21,6 +21,7 @@ actor SyncCoordinator {
     private var needsFollowUpSync = false
     private var debounceTask: Task<Void, Never>?
     private var pushObserverTask: Task<Void, Never>?
+    private var startTask: Task<Bool, Error>?
     private var activeSyncTask: Task<String?, Never>?
     private var lifecycleGeneration: UInt64 = 0
 
@@ -43,6 +44,7 @@ actor SyncCoordinator {
     deinit {
         debounceTask?.cancel()
         pushObserverTask?.cancel()
+        startTask?.cancel()
         activeSyncTask?.cancel()
     }
 
@@ -61,7 +63,9 @@ actor SyncCoordinator {
             }
         }
 
+        let entryGeneration = lifecycleGeneration
         availability = await transport.checkAvailability()
+        guard lifecycleGeneration == entryGeneration else { return }
         let enabled = (try? database.isCloudSyncEnabled()) ?? false
 
         if !enabled {
@@ -85,13 +89,15 @@ actor SyncCoordinator {
         debounceTask = nil
         pushObserverTask?.cancel()
         pushObserverTask = nil
+        startTask?.cancel()
+        startTask = nil
         activeSyncTask?.cancel()
         activeSyncTask = nil
         needsFollowUpSync = false
         database.setSyncMutationObserver(nil)
         if isTransportStarted {
-            await transport.stop()
             isTransportStarted = false
+            await transport.stop()
         }
     }
 
@@ -104,21 +110,29 @@ actor SyncCoordinator {
             return
         }
 
+        let entryGeneration = lifecycleGeneration
         availability = await transport.checkAvailability()
 
         if !enabled {
             lifecycleGeneration &+= 1
             debounceTask?.cancel()
             debounceTask = nil
+            startTask?.cancel()
+            startTask = nil
             activeSyncTask?.cancel()
             activeSyncTask = nil
             needsFollowUpSync = false
             if isTransportStarted {
-                await transport.stop()
                 isTransportStarted = false
+                await transport.stop()
             }
             phase = .disabled
             await publishStatus()
+            return
+        }
+
+        guard lifecycleGeneration == entryGeneration,
+              ((try? database.isCloudSyncEnabled()) ?? false) else {
             return
         }
 
@@ -152,7 +166,9 @@ actor SyncCoordinator {
     }
 
     func handleSceneBecameActive() async {
+        let entryGeneration = lifecycleGeneration
         availability = await transport.checkAvailability()
+        guard lifecycleGeneration == entryGeneration else { return }
         let enabled = (try? database.isCloudSyncEnabled()) ?? false
         guard enabled else {
             phase = .disabled
@@ -160,9 +176,12 @@ actor SyncCoordinator {
             return
         }
         guard availability.isUsable else {
+            lifecycleGeneration &+= 1
+            startTask?.cancel()
+            startTask = nil
             if isTransportStarted {
-                await transport.stop()
                 isTransportStarted = false
+                await transport.stop()
             }
             phase = .unavailable(availability.summary)
             await publishStatus()
@@ -182,7 +201,9 @@ actor SyncCoordinator {
     }
 
     func syncNow() async {
+        let entryGeneration = lifecycleGeneration
         availability = await transport.checkAvailability()
+        guard lifecycleGeneration == entryGeneration else { return }
         let enabled = (try? database.isCloudSyncEnabled()) ?? false
         guard enabled else {
             phase = .disabled
@@ -261,22 +282,27 @@ actor SyncCoordinator {
 
     func resetSyncState() async {
         lifecycleGeneration &+= 1
+        let resetGeneration = lifecycleGeneration
         debounceTask?.cancel()
         debounceTask = nil
+        startTask?.cancel()
+        startTask = nil
         activeSyncTask?.cancel()
         activeSyncTask = nil
         needsFollowUpSync = false
         do {
             try database.resetCloudSyncMetadataPreservingLibrary()
             try await transport.resetState()
+            guard lifecycleGeneration == resetGeneration else { return }
             let enabled = (try? database.isCloudSyncEnabled()) ?? false
             if enabled {
                 _ = try database.enqueueAllLocalRecordsForSync()
                 if isTransportStarted {
-                    await transport.stop()
                     isTransportStarted = false
+                    await transport.stop()
                 }
                 availability = await transport.checkAvailability()
+                guard lifecycleGeneration == resetGeneration else { return }
                 if availability.isUsable {
                     await startTransportAndSync(backfillLocal: false)
                 } else {
@@ -321,30 +347,92 @@ actor SyncCoordinator {
     // MARK: - Private
 
     private func startTransportAndSync(backfillLocal: Bool) async {
+        let runGeneration = lifecycleGeneration
         if backfillLocal {
             _ = try? database.enqueueAllLocalRecordsForSync()
         }
         do {
-            if !isTransportStarted {
-                try await transport.start(
-                    onRemoteBatch: { [weak self] batch in
-                        guard let self else { return SyncApplyResult() }
-                        return try await self.applyRemoteBatch(batch)
-                    },
-                    onStatusEvent: { [weak self] newPhase, _, _ in
-                        await self?.handleTransportStatusEvent(newPhase)
-                    }
-                )
-                isTransportStarted = true
+            let started = try await ensureTransportStarted()
+            guard started,
+                  lifecycleGeneration == runGeneration,
+                  ((try? database.isCloudSyncEnabled()) ?? false) else {
+                return
             }
             await syncNow()
+        } catch is CancellationError {
+            return
         } catch {
+            guard lifecycleGeneration == runGeneration,
+                  ((try? database.isCloudSyncEnabled()) ?? false) else {
+                return
+            }
             let message = error.localizedDescription
             try? database.saveLastSyncError(message)
             phase = availability.isUsable
                 ? .error(message: message, retryable: true)
                 : .unavailable(message)
             await publishStatus()
+        }
+    }
+
+    private func ensureTransportStarted() async throws -> Bool {
+        if isTransportStarted {
+            return true
+        }
+        if let existing = startTask {
+            do {
+                let started = try await existing.value
+                clearStartTaskIfMatching(existing)
+                return started
+            } catch {
+                clearStartTaskIfMatching(existing)
+                throw error
+            }
+        }
+        let startGeneration = lifecycleGeneration
+        let transport = self.transport
+        let task = Task<Bool, Error> { [weak self] in
+            try await transport.start(
+                onRemoteBatch: { [weak self] batch in
+                    guard let self else { return SyncApplyResult() }
+                    return try await self.applyRemoteBatch(batch)
+                },
+                onStatusEvent: { [weak self] newPhase, _, _ in
+                    await self?.handleTransportStatusEvent(newPhase)
+                }
+            )
+            guard let self else {
+                await transport.stop()
+                return false
+            }
+            return await self.completeTransportStart(generation: startGeneration)
+        }
+        startTask = task
+        do {
+            let started = try await task.value
+            clearStartTaskIfMatching(task)
+            return started
+        } catch {
+            clearStartTaskIfMatching(task)
+            throw error
+        }
+    }
+
+    private func completeTransportStart(generation: UInt64) async -> Bool {
+        guard lifecycleGeneration == generation,
+              ((try? database.isCloudSyncEnabled()) ?? false) else {
+            if !isTransportStarted && startTask == nil {
+                await transport.stop()
+            }
+            return false
+        }
+        isTransportStarted = true
+        return true
+    }
+
+    private func clearStartTaskIfMatching(_ task: Task<Bool, Error>) {
+        if startTask == task {
+            startTask = nil
         }
     }
 

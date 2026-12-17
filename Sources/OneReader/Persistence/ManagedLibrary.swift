@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import GRDB
 import OSLog
 import SwiftSoup
 
@@ -547,6 +548,23 @@ actor ManagedLibrary {
             throw LibraryStorageError.largeImportRequiresConfirmation(inspection.byteCount)
         }
 
+        let space: ReadingSpace
+        let createsSpace: Bool
+        if let spaceID {
+            guard let existing = try database.fetchSpaces().first(where: { $0.id == spaceID }) else {
+                throw LibraryStorageError.missingSpace(spaceID)
+            }
+            space = existing
+            createsSpace = false
+        } else {
+            let title = (displayName as NSString).deletingPathExtension
+            space = ReadingSpace(
+                title: title.isEmpty ? displayName : title,
+                organizationState: capture == nil ? .reading : .inbox
+            )
+            createsSpace = true
+        }
+
         let recordedRelativePath = try database.existingManagedPath(
             forDigest: inspection.digest
         )
@@ -570,6 +588,32 @@ actor ManagedLibrary {
             existingRelativePath: existingRelativePath
         )
 
+        func removeStagedContainerIfCreated() {
+            if stored.createdContainer {
+                try? fileManager.removeItem(at: stored.containerURL)
+                let prefixDirectory = stored.containerURL.deletingLastPathComponent()
+                if prefixDirectory.standardizedFileURL != database.layout.sourcesURL.standardizedFileURL,
+                   (try? fileManager.contentsOfDirectory(atPath: prefixDirectory.path))?.isEmpty == true {
+                    try? fileManager.removeItem(at: prefixDirectory)
+                }
+            }
+        }
+
+        let remainingCapacity: Int64
+        do {
+            remainingCapacity = try storagePolicy.availableCapacity(at: database.layout.rootURL)
+        } catch {
+            removeStagedContainerIfCreated()
+            throw error
+        }
+        guard remainingCapacity >= storagePolicy.minimumFreeCapacity else {
+            removeStagedContainerIfCreated()
+            throw LibraryStorageError.insufficientFreeSpace(
+                required: storagePolicy.minimumFreeCapacity,
+                available: remainingCapacity
+            )
+        }
+
         let now = Date.now
         let sourceID = UUID().uuidString.lowercased()
         let snapshotID = UUID().uuidString.lowercased()
@@ -583,39 +627,19 @@ actor ManagedLibrary {
             createdAt: now,
             updatedAt: now
         )
-        let snapshot = SourceSnapshot(
-            id: snapshotID,
-            sourceID: sourceID,
-            revision: revision,
-            revisionKind: revisionKind,
-            digest: inspection.digest,
-            observedAt: now,
-            origin: originURL,
-            managedRelativePath: try database.layout.relativePath(for: stored.url),
-            byteCount: inspection.byteCount
-        )
-
-        let space: ReadingSpace
-        let createsSpace: Bool
-        if let spaceID {
-            guard let existing = try database.fetchSpaces().first(where: { $0.id == spaceID }) else {
-                if stored.createdContainer {
-                    try? fileManager.removeItem(at: stored.containerURL)
-                }
-                throw LibraryStorageError.missingSpace(spaceID)
-            }
-            space = existing
-            createsSpace = false
-        } else {
-            let title = (displayName as NSString).deletingPathExtension
-            space = ReadingSpace(
-                title: title.isEmpty ? displayName : title,
-                organizationState: capture == nil ? .reading : .inbox
-            )
-            createsSpace = true
-        }
-
+        let snapshot: SourceSnapshot
         do {
+            snapshot = SourceSnapshot(
+                id: snapshotID,
+                sourceID: sourceID,
+                revision: revision,
+                revisionKind: revisionKind,
+                digest: inspection.digest,
+                observedAt: now,
+                origin: originURL,
+                managedRelativePath: try database.layout.relativePath(for: stored.url),
+                byteCount: inspection.byteCount
+            )
             try database.commitImport(
                 source: source,
                 snapshot: snapshot,
@@ -625,25 +649,8 @@ actor ManagedLibrary {
                 capture: capture
             )
         } catch {
-            if stored.createdContainer {
-                try? fileManager.removeItem(at: stored.containerURL)
-            }
+            removeStagedContainerIfCreated()
             throw error
-        }
-
-        let remainingCapacity = try storagePolicy.availableCapacity(at: database.layout.rootURL)
-        guard remainingCapacity >= storagePolicy.minimumFreeCapacity else {
-            try rollbackImport(
-                sourceID: source.id,
-                spaceID: space.id,
-                removesSpace: createsSpace,
-                stored: stored,
-                capture: capture
-            )
-            throw LibraryStorageError.insufficientFreeSpace(
-                required: storagePolicy.minimumFreeCapacity,
-                available: remainingCapacity
-            )
         }
 
         return ManagedImportResult(
@@ -931,6 +938,14 @@ actor ManagedLibrary {
         capture: CaptureImportContext? = nil
     ) throws {
         try database.pool.write { db in
+            let snapshotRows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, digest FROM snapshots WHERE source_id = ?",
+                arguments: [sourceID]
+            )
+            let snapshotIDs: [String] = snapshotRows.map { $0["id"] }
+            let snapshotDigestList: [String] = snapshotRows.map { $0["digest"] }
+            let snapshotDigests = Set(snapshotDigestList)
             if let capture {
                 try db.execute(sql: """
                     UPDATE capture_jobs SET source_id = NULL, snapshot_id = NULL, space_id = NULL
@@ -944,6 +959,42 @@ actor ManagedLibrary {
             try db.execute(sql: "DELETE FROM sources WHERE id = ?", arguments: [sourceID])
             if removesSpace {
                 try db.execute(sql: "DELETE FROM reading_spaces WHERE id = ?", arguments: [spaceID])
+            }
+            var pendingKeys: [SyncRecordKey] = [
+                SyncRecordKey(type: .source, recordID: sourceID),
+                SyncRecordKey(
+                    type: .spaceSource,
+                    recordID: SyncRecordKey.spaceSourceID(spaceID: spaceID, sourceID: sourceID)
+                ),
+            ]
+            for snapshotID in snapshotIDs {
+                pendingKeys.append(SyncRecordKey(type: .snapshot, recordID: snapshotID))
+            }
+            if removesSpace {
+                pendingKeys.append(SyncRecordKey(type: .readingSpace, recordID: spaceID))
+            }
+            for digest in snapshotDigests {
+                let stillReferenced = try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM snapshots WHERE digest = ?)",
+                    arguments: [digest]
+                ) == true
+                if !stillReferenced {
+                    pendingKeys.append(SyncRecordKey(type: .snapshotBlob, recordID: digest))
+                    try db.execute(
+                        sql: """
+                            DELETE FROM sync_blob_states
+                            WHERE digest = ? AND state NOT IN ('uploaded', 'available')
+                            """,
+                        arguments: [digest]
+                    )
+                }
+            }
+            for key in pendingKeys {
+                try db.execute(
+                    sql: "DELETE FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
+                    arguments: [key.type.rawValue, key.recordID]
+                )
             }
         }
         if stored.createdContainer {
@@ -1177,6 +1228,9 @@ enum LocalSourceInspector {
         }
         if payloadValues.isDirectory == true {
             let result = try inspectDirectory(payloadURL, fileManager: fileManager)
+            guard result.digest == expectedDigest else {
+                throw SyncError.blobDigestMismatch(expected: expectedDigest, actual: result.digest)
+            }
             return result.digest
         }
         guard payloadValues.isRegularFile == true else {
@@ -1223,14 +1277,13 @@ enum LocalSourceInspector {
         if let enumerationError {
             throw enumerationError
         }
-        if siblingResources.isEmpty {
-            return primary.digest
+        let actualDigest = siblingResources.isEmpty
+            ? primary.digest
+            : bundleDigest(primaryDigest: primary.digest, resources: siblingResources)
+        guard actualDigest == expectedDigest else {
+            throw SyncError.blobDigestMismatch(expected: expectedDigest, actual: actualDigest)
         }
-        let bundle = bundleDigest(primaryDigest: primary.digest, resources: siblingResources)
-        if bundle == expectedDigest {
-            return bundle
-        }
-        return bundle
+        return actualDigest
     }
 
     private static func inspectDirectory(

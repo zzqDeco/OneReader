@@ -113,6 +113,8 @@ protocol AgentSessionStartInterlock: Sendable {
 }
 
 struct ReadingTurnLoop: Sendable {
+    static let maxValidationRetries = 3
+
     let database: LibraryDatabase
     let toolHost: ReadingToolHost
     let validator: AgentOutputValidator
@@ -228,6 +230,7 @@ struct ReadingTurnLoop: Sendable {
             try await recorder.appendTranscript(role: .user, content: requestData)
 
             var correction: String?
+            var consecutiveValidationRetries = 0
             while true {
                 try Task.checkCancellation()
                 try await clock.check(generation)
@@ -247,13 +250,19 @@ struct ReadingTurnLoop: Sendable {
                 } catch let error as ReadingAgentError {
                     switch error {
                     case .invalidStructuredOutput:
-                        correction = AgentRedactor.category(for: error)
+                        let reason = AgentRedactor.safeReasonCode(for: error)
+                        let shouldRetry = consecutiveValidationRetries < Self.maxValidationRetries
+                        correction = reason
                         try await recorder.emit(
                             .validation,
                             phase: "validate",
-                            message: "结构化输出未通过 schema，已要求模型修正。",
-                            metadata: ["result": correction ?? "invalid-output"]
+                            message: shouldRetry
+                                ? "结构化输出未通过 schema，已要求模型修正。"
+                                : "结构化输出未通过 schema，已达到重试上限。",
+                            metadata: ["result": reason]
                         )
+                        guard shouldRetry else { throw error }
+                        consecutiveValidationRetries += 1
                         continue
                     default:
                         throw error
@@ -269,13 +278,19 @@ struct ReadingTurnLoop: Sendable {
                     )
                 } catch let error as ReadingAgentError {
                     if case .validationRejected = error {
-                        correction = AgentRedactor.category(for: error)
+                        let reason = AgentRedactor.safeReasonCode(for: error)
+                        let shouldRetry = consecutiveValidationRetries < Self.maxValidationRetries
+                        correction = reason
                         try await recorder.emit(
                             .validation,
                             phase: "validate",
-                            message: "模型候选未通过宿主验证，已要求基于当前证据修正。",
-                            metadata: ["result": correction ?? "validation-rejected"]
+                            message: shouldRetry
+                                ? "模型候选未通过宿主验证，已要求基于当前证据修正。"
+                                : "模型候选未通过宿主验证，已达到重试上限。",
+                            metadata: ["result": reason]
                         )
+                        guard shouldRetry else { throw error }
+                        consecutiveValidationRetries += 1
                         continue
                     }
                     throw error

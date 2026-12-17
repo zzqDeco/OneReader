@@ -31,6 +31,7 @@ def main() -> int:
     errors: list[str] = []
     mac_info = plistlib.loads((ROOT / "Resources/Info.plist").read_bytes())
     ios_info = plistlib.loads((ROOT / "Resources/Info-iOS.plist").read_bytes())
+    share_info = plistlib.loads((ROOT / "Resources/Info-Share.plist").read_bytes())
 
     for label, payload in (("macOS Info", mac_info), ("iOS Info", ios_info)):
         expected_id = "$(PRODUCT_BUNDLE_IDENTIFIER)" if label == "iOS Info" else BUNDLE_ID
@@ -43,6 +44,13 @@ def main() -> int:
         )
         add_equal(errors, f"{label} build", payload.get("CFBundleVersion"), BUILD)
         add_equal(errors, f"{label} executable", payload.get("CFBundleExecutable"), "OneReader")
+
+    add_equal(errors, "Share Info bundle id", share_info.get("CFBundleIdentifier"), "$(PRODUCT_BUNDLE_IDENTIFIER)")
+    add_equal(errors, "Share Info marketing version", share_info.get("CFBundleShortVersionString"), VERSION)
+    add_equal(errors, "Share Info build", share_info.get("CFBundleVersion"), BUILD)
+    add_equal(errors, "Share Info package type", share_info.get("CFBundlePackageType"), "XPC!")
+    if not isinstance(share_info.get("NSExtension"), dict):
+        errors.append("Share Info NSExtension dictionary is missing")
 
     add_equal(errors, "macOS minimum version", mac_info.get("LSMinimumSystemVersion"), "26.1")
     add_equal(errors, "macOS icon", mac_info.get("CFBundleIconFile"), "AppIcon")
