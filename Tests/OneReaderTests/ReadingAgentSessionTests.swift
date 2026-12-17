@@ -883,6 +883,219 @@ final class ReadingAgentSessionTests: XCTestCase {
         XCTAssertEqual(events.last?.kind, .failed)
     }
 
+    func testRepeatedValidationRejectionFailsFastAtValidationRetryCapWithReasonCode() async throws {
+        let fixture = try await makeSessionFixture(providerKind: .ollama)
+        defer { fixture.remove() }
+        let recorder = CorrectionRecorder()
+        let session = try ReadingAgentSession(
+            spaceID: fixture.imported.space.id,
+            database: fixture.database,
+            toolHost: fixture.toolHost,
+            validator: fixture.validator,
+            secretStore: fixture.secrets,
+            driverFactory: RecordingRejectingDriverFactory(recorder: recorder),
+            limits: AgentRuntimeLimits(maxModelRounds: 12)
+        )
+        let handle = try await session.start(AgentRunRequest(
+            spaceID: fixture.imported.space.id,
+            task: .scoutSpace,
+            expectedSnapshotIDs: [fixture.imported.snapshot.id]
+        ))
+
+        do {
+            _ = try await collect(handle.events)
+            XCTFail("Expected repeated validation rejections to stop at the retry cap")
+        } catch {
+            XCTAssertEqual(
+                error as? ReadingAgentError,
+                .validationRejected("invalid-scout-summary")
+            )
+        }
+
+        let corrections = await recorder.values
+        let expectedCorrections: [String?] = [nil] + Array(
+            repeating: "invalid-scout-summary",
+            count: ReadingTurnLoop.maxValidationRetries
+        )
+        XCTAssertEqual(corrections, expectedCorrections)
+        let run = try XCTUnwrap(
+            fixture.database.fetchAgentRuns().first(where: { $0.id == handle.runID })
+        )
+        XCTAssertEqual(run.state, .failed)
+        XCTAssertEqual(run.errorCategory, "validation-rejected")
+        let validationEvents = try fixture.database.fetchAgentEvents(runID: handle.runID)
+            .filter { $0.kind == .validation }
+        XCTAssertEqual(validationEvents.count, ReadingTurnLoop.maxValidationRetries + 1)
+        XCTAssertTrue(validationEvents.allSatisfy {
+            $0.metadata["result"] == "invalid-scout-summary"
+        })
+    }
+
+    func testSchemaDecodeExtractsSafeReasonCodesWithoutLeakingValues() throws {
+        let cases: [(String, String, String)] = [
+            (
+                "evidenceAnswer",
+                #"{"schemaVersion":1,"answer":"x","citations":[]}"#,
+                "missing-key-limitations"
+            ),
+            (
+                "evidenceAnswer",
+                #"{"answer":"x","citations":[],"limitations":[]}"#,
+                "missing-key-schema-version"
+            ),
+            (
+                "evidenceAnswer",
+                #"{"schemaVersion":"top-secret-value-123","answer":"x","citations":[],"limitations":[]}"#,
+                "type-mismatch-schema-version"
+            ),
+            (
+                "evidenceAnswer",
+                #"{"schemaVersion":1,"answer":"x","citations":["bad"],"limitations":[]}"#,
+                "type-mismatch-citations"
+            ),
+            (
+                "evidenceAnswer",
+                #"{"schemaVersion":1,"answer":null,"citations":[],"limitations":[]}"#,
+                "missing-value-answer"
+            ),
+            (
+                "evidenceAnswer",
+                #"{top-secret-malformed"#,
+                "invalid-json"
+            ),
+            (
+                "scoutingSummary",
+                #"{"summary":"wrong-kind"}"#,
+                "unexpected-kind"
+            ),
+        ]
+        for (kind, payloadJSON, expected) in cases {
+            XCTAssertThrowsError(try SwiftAgentModelDriver.decode(
+                GeneratedAgentEnvelope(kind: kind, payloadJSON: payloadJSON),
+                expectedTask: .answerWithEvidence
+            )) { error in
+                XCTAssertEqual(
+                    error as? ReadingAgentError,
+                    .invalidStructuredOutput(expected),
+                    "payload: \(payloadJSON)"
+                )
+                XCTAssertFalse(error.localizedDescription.contains("top-secret"))
+            }
+        }
+        let dateKey = try XCTUnwrap(TestDecodeCodingKey(stringValue: "generatedAt"))
+        XCTAssertEqual(
+            SwiftAgentModelDriver.decodingReasonCode(
+                for: .dataCorrupted(.init(
+                    codingPath: [dateKey],
+                    debugDescription: "top-secret /Users/private"
+                ))
+            ),
+            "data-corrupted-generated-at"
+        )
+        let dirtyKey = try XCTUnwrap(TestDecodeCodingKey(
+            stringValue: "Bad/Key With Spaces!" + String(repeating: "z", count: 80)
+        ))
+        let dirtyCode = SwiftAgentModelDriver.decodingReasonCode(
+            for: .keyNotFound(dirtyKey, .init(codingPath: [], debugDescription: "top-secret"))
+        )
+        XCTAssertTrue(AgentRedactor.isSafeReasonCode(dirtyCode))
+        XCTAssertTrue(dirtyCode.hasPrefix("missing-key-bad-key-with-spaces-"))
+        XCTAssertLessThanOrEqual(dirtyCode.utf8.count, 64)
+    }
+
+    func testBaseModelSummarizerAllowsMultibyteOutputWithinFourBytesPerToken() async throws {
+        let clock = AgentGenerationClock()
+        let generation = await clock.begin()
+        let limits = AgentRuntimeLimits(
+            maxModelRounds: 4,
+            maxResponseTokens: 512,
+            maxResponseBytes: 2_048
+        )
+        let item = AgentContextItem(
+            id: "old",
+            kind: .assistant,
+            content: "old factual state",
+            observationDigest: nil,
+            artifactID: nil,
+            phase: "old",
+            phaseCompleted: true
+        )
+        let cjkText = String(repeating: "汉", count: 16)
+        let summary = try await BaseModelTranscriptSummarizer(
+            model: ManySmallDeltaLanguageModel(count: 1, chunk: cjkText),
+            budget: AgentRunBudget(limits: limits),
+            clock: clock,
+            generation: generation,
+            limits: limits,
+            inputTokenBudget: 4_096
+        ).summarize([item], maximumTokens: 16)
+        XCTAssertFalse(summary.isEmpty)
+        XCTAssertLessThanOrEqual(summary.utf8.count, 16)
+
+        do {
+            _ = try await BaseModelTranscriptSummarizer(
+                model: ManySmallDeltaLanguageModel(
+                    count: 1,
+                    chunk: String(repeating: "a", count: 65)
+                ),
+                budget: AgentRunBudget(limits: limits),
+                clock: clock,
+                generation: generation,
+                limits: limits,
+                inputTokenBudget: 4_096
+            ).summarize([item], maximumTokens: 16)
+            XCTFail("Expected output above 4 bytes per requested token to fail")
+        } catch {
+            XCTAssertEqual(error as? ReadingAgentError, .responseBudgetExceeded(64))
+        }
+    }
+
+    func testEvidenceAnswerAllowsEmptyCitationsOnlyWithExplicitLimitation() async throws {
+        let fixture = try await makeSessionFixture(providerKind: .ollama)
+        defer { fixture.remove() }
+        let request = AgentRunRequest(
+            spaceID: fixture.imported.space.id,
+            task: .answerWithEvidence,
+            question: "Does the document mention quantum computing?",
+            expectedSnapshotIDs: [fixture.imported.snapshot.id]
+        )
+        for limitations in [[], ["   \n\t "]] {
+            let uncited = EvidenceAnswer(
+                schemaVersion: EvidenceAnswer.currentSchemaVersion,
+                answer: "Unsupported claim without limitations.",
+                citations: [],
+                limitations: limitations
+            )
+            do {
+                _ = try await fixture.validator.validate(
+                    .evidenceAnswer(uncited),
+                    request: request
+                )
+                XCTFail("Expected uncited answer without a limitation to fail")
+            } catch {
+                XCTAssertEqual(
+                    error as? ReadingAgentError,
+                    .validationRejected("missing-citations")
+                )
+            }
+        }
+        let honestGap = EvidenceAnswer(
+            schemaVersion: EvidenceAnswer.currentSchemaVersion,
+            answer: "The inspected source does not mention quantum computing.",
+            citations: [],
+            limitations: ["No passage in the current snapshot discusses quantum computing."]
+        )
+        let disposition = try await fixture.validator.validate(
+            .evidenceAnswer(honestGap),
+            request: request
+        )
+        if case .acceptedWithoutCommit(kind: "evidenceAnswer") = disposition {
+            // Expected.
+        } else {
+            XCTFail("Expected zero-citation answer with explicit limitation to be accepted")
+        }
+    }
+
     func testCustomRuntimeLimitsReachDriverContext() async throws {
         let fixture = try await makeSessionFixture(providerKind: .ollama)
         defer { fixture.remove() }
@@ -2860,6 +3073,52 @@ private struct FakeReadingAgentDriver: ReadingAgentModelDriver {
             inputTokens: 10,
             outputTokens: 5
         ))
+    }
+}
+
+private actor CorrectionRecorder {
+    private(set) var values: [String?] = []
+
+    func append(_ value: String?) {
+        values.append(value)
+    }
+}
+
+private struct RecordingRejectingDriverFactory: ReadingAgentDriverFactory {
+    let recorder: CorrectionRecorder
+
+    func makeDriver(context: AgentDriverContext) -> any ReadingAgentModelDriver {
+        RecordingRejectingReadingAgentDriver(context: context, recorder: recorder)
+    }
+}
+
+private struct RecordingRejectingReadingAgentDriver: ReadingAgentModelDriver {
+    let context: AgentDriverContext
+    let recorder: CorrectionRecorder
+
+    func generate(
+        _ request: AgentModelRequest,
+        runtime: ReadingToolRuntime,
+        previousTranscript: Data?
+    ) async throws -> AgentModelResult {
+        await recorder.append(request.correction)
+        _ = try await context.budget.consumeModelRound()
+        return AgentModelResult(output: .scoutingSummary(""), usage: nil)
+    }
+}
+
+private struct TestDecodeCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int?
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
     }
 }
 

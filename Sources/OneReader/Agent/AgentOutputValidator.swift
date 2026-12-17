@@ -286,16 +286,18 @@ actor AgentOutputValidator {
         upserts.forEach { unitsByID[$0.key] = $0.value }
         let finalIDs = Set(unitsByID.keys)
         for unit in unitsByID.values {
-            guard !unit.fragments.isEmpty else {
-                throw ReadingAgentError.validationRejected("reading-unit-contract")
-            }
-            for fragment in unit.fragments {
-                try validateFragment(
-                    fragment,
-                    expectedSnapshots: expected,
-                    sourceIDs: sourceIDs,
-                    descriptors: descriptorByID
-                )
+            if upserts[unit.id] == nil {
+                guard !unit.fragments.isEmpty else {
+                    throw ReadingAgentError.validationRejected("reading-unit-contract")
+                }
+                for fragment in unit.fragments {
+                    try validateFragment(
+                        fragment,
+                        expectedSnapshots: expected,
+                        sourceIDs: sourceIDs,
+                        descriptors: descriptorByID
+                    )
+                }
             }
             guard unit.relations.allSatisfy({ relation in
                 finalIDs.contains(relation.targetUnitID)
@@ -383,11 +385,19 @@ actor AgentOutputValidator {
         guard request.task == .answerWithEvidence,
               answer.schemaVersion == EvidenceAnswer.currentSchemaVersion,
               !answer.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !answer.citations.isEmpty,
               Set(answer.citations.map(\.id)).count == answer.citations.count else {
             throw ReadingAgentError.validationRejected("evidence-answer-contract")
         }
+        let hasExplicitLimitation = answer.limitations.contains {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if answer.citations.isEmpty, !hasExplicitLimitation {
+            throw ReadingAgentError.validationRejected("missing-citations")
+        }
         let current = try boundManifest(for: request)
+        guard !answer.citations.isEmpty else {
+            return .acceptedWithoutCommit(kind: "evidenceAnswer")
+        }
         let descriptors = await registry.descriptors()
         let descriptorByID = Dictionary(uniqueKeysWithValues: descriptors.map { ($0.id, $0) })
         for citation in answer.citations {
