@@ -1,6 +1,6 @@
 # P0 Audit Remediation
 
-Status: Active
+Status: Delivered (PR #41 squash-merged to `main` as `fb1d8b1` on 2026-12-18)
 
 Branch: `fix/p0-audit-remediation` (from `main` @ `e95795a`)
 
