@@ -29,6 +29,36 @@ binary_path="$(swift build \
 mkdir -p "$binary_dir" "$resource_dir"
 cp "$binary_path" "$binary_dir/OneReader"
 cp "$repo_root/Resources/Info.plist" "$contents_dir/Info.plist"
+ONEREADER_CLOUDKIT_CONTAINER_ID="${ONEREADER_CLOUDKIT_CONTAINER_ID:-iCloud.io.github.zzqDeco.OneReader}" \
+ONEREADER_CLOUDKIT_ENABLED="${ONEREADER_CLOUDKIT_ENABLED:-NO}" \
+python3 - "$contents_dir/Info.plist" <<'PY'
+import os
+import plistlib
+import sys
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+data = plistlib.loads(plist_path.read_bytes())
+replacements = {
+    "$(ONEREADER_CLOUDKIT_CONTAINER_ID)": os.environ["ONEREADER_CLOUDKIT_CONTAINER_ID"],
+    "$(ONEREADER_CLOUDKIT_ENABLED)": os.environ["ONEREADER_CLOUDKIT_ENABLED"],
+}
+
+def expand(value):
+    if isinstance(value, str):
+        for token, resolved in replacements.items():
+            value = value.replace(token, resolved)
+        if "$(" in value:
+            raise SystemExit(f"Unexpanded Xcode build variable in packaged Info.plist: {value!r}")
+        return value
+    if isinstance(value, list):
+        return [expand(item) for item in value]
+    if isinstance(value, dict):
+        return {k: expand(v) for k, v in value.items()}
+    return value
+
+plist_path.write_bytes(plistlib.dumps(expand(data), fmt=plistlib.FMT_XML, sort_keys=True))
+PY
 cp "$repo_root/Resources/AppIcon.icns" "$resource_dir/AppIcon.icns"
 cp "$repo_root/LICENSE" "$resource_dir/LICENSE"
 cp "$repo_root/THIRD_PARTY_NOTICES.md" "$resource_dir/THIRD_PARTY_NOTICES.md"
