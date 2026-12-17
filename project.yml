@@ -15,8 +15,8 @@ packages:
 
 settings:
   base:
-    CURRENT_PROJECT_VERSION: 8
-    MARKETING_VERSION: 0.5.0
+    CURRENT_PROJECT_VERSION: 9
+    MARKETING_VERSION: 0.5.1
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_VERSION: 6.0
     ONEREADER_IOS_BUNDLE_IDENTIFIER: io.github.zzqDeco.OneReader
@@ -71,8 +71,8 @@ targets:
         CFBundleInfoDictionaryVersion: "6.0"
         CFBundleName: OneReader
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "0.5.0"
-        CFBundleVersion: "8"
+        CFBundleShortVersionString: "0.5.1"
+        CFBundleVersion: "9"
         LSMinimumSystemVersion: "26.1"
         NSHighResolutionCapable: true
         NSPrincipalClass: NSApplication
@@ -131,8 +131,8 @@ targets:
         CFBundleInfoDictionaryVersion: "6.0"
         CFBundleName: OneReader
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "0.5.0"
-        CFBundleVersion: "8"
+        CFBundleShortVersionString: "0.5.1"
+        CFBundleVersion: "9"
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: true
         UIFileSharingEnabled: true
@@ -174,8 +174,8 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         OneReaderCaptureAppGroup: $(ONEREADER_CAPTURE_APP_GROUP)
         CFBundleDisplayName: OneReader
-        CFBundleShortVersionString: "0.5.0"
-        CFBundleVersion: "8"
+        CFBundleShortVersionString: "0.5.1"
+        CFBundleVersion: "9"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController

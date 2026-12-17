@@ -10,8 +10,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.5.0"
-BUILD = "8"
+VERSION = "0.5.1"
+BUILD = "9"
 BUNDLE_ID = "io.github.zzqDeco.OneReader"
 
 
