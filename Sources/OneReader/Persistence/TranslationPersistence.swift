@@ -87,16 +87,11 @@ extension LibraryDatabase {
 
 extension JSONEncoder {
     static var translation: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
+        SyncDateCoding.makeEncoder()
     }
 }
 extension JSONDecoder {
     static var translation: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+        SyncDateCoding.makeDecoder()
     }
 }

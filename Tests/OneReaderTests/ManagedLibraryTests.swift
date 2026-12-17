@@ -564,6 +564,79 @@ final class ManagedLibraryTests: XCTestCase {
         XCTAssertEqual(try database.fetchSources().map(\.id), [second.source.id])
     }
 
+    func testVerifySyncedContainerThrowsOnDigestMismatch() throws {
+        let fixture = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let container = fixture.root.appendingPathComponent("container", isDirectory: true)
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        try Data("# doc".utf8).write(to: container.appendingPathComponent("payload"))
+        try Data("img".utf8).write(to: container.appendingPathComponent("image.png"))
+
+        let wrongDigest = String(repeating: "0", count: 64)
+        XCTAssertThrowsError(
+            try LocalSourceInspector.verifySyncedContainer(
+                containerURL: container,
+                expectedDigest: wrongDigest
+            )
+        ) { error in
+            if case SyncError.blobDigestMismatch(let expected, _) = error {
+                XCTAssertEqual(expected, wrongDigest)
+            } else {
+                XCTFail("Expected SyncError.blobDigestMismatch, got \(error)")
+            }
+        }
+    }
+
+    func testImportIntoMissingSpaceDoesNotStageManagedContent() async throws {
+        let fixture = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let sourceURL = fixture.input.appendingPathComponent("orphan-space.txt")
+        try Data("do not stage".utf8).write(to: sourceURL)
+        let database = try LibraryDatabase(rootURL: fixture.library)
+        let library = try ManagedLibrary(database: database)
+
+        do {
+            _ = try await library.importLocalSource(at: sourceURL, intoSpaceID: "missing-space")
+            XCTFail("Expected missingSpace error")
+        } catch let error as LibraryStorageError {
+            XCTAssertEqual(error, .missingSpace("missing-space"))
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: database.layout.sourcesURL.path).isEmpty)
+        XCTAssertTrue(try database.fetchSources().isEmpty)
+    }
+
+    func testPostCopyCapacityDropLeavesNoPendingSyncOrBlobRows() async throws {
+        let fixture = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let sourceURL = fixture.input.appendingPathComponent("drop.txt")
+        try Data("payload".utf8).write(to: sourceURL)
+        let sequence = ManagedCapacitySequence()
+        let database = try LibraryDatabase(rootURL: fixture.library)
+        try database.setCloudSyncEnabled(true)
+        let library = try ManagedLibrary(
+            database: database,
+            storagePolicy: LibraryStoragePolicy(
+                largeImportThreshold: .max,
+                minimumFreeCapacity: 10,
+                capacityProvider: { _ in sequence.next() }
+            )
+        )
+
+        do {
+            _ = try await library.importLocalSource(at: sourceURL)
+            XCTFail("Expected insufficientFreeSpace error")
+        } catch let error as LibraryStorageError {
+            XCTAssertEqual(error, .insufficientFreeSpace(required: 10, available: 0))
+        }
+        XCTAssertTrue(try database.fetchSources().isEmpty)
+        XCTAssertEqual(try database.pendingSyncChangeCount(), 0)
+        let blobCount = try await database.pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sync_blob_states") ?? 0
+        }
+        XCTAssertEqual(blobCount, 0)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: database.layout.sourcesURL.path).isEmpty)
+    }
+
     private func makeFixtureDirectory() throws -> (root: URL, input: URL, library: URL) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OneReaderManagedTests-\(UUID().uuidString)", isDirectory: true)
@@ -583,6 +656,17 @@ final class ManagedLibraryTests: XCTestCase {
             )
             try FileManager.default.moveItem(at: sourceURL, to: destination)
             return destination
+        }
+    }
+}
+
+private final class ManagedCapacitySequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    func next() -> Int64 {
+        lock.withLock {
+            calls += 1
+            return calls == 1 ? .max : 0
         }
     }
 }

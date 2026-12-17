@@ -1,5 +1,6 @@
 import CloudKit
 import Foundation
+import GRDB
 @testable import OneReader
 import XCTest
 import ZIPFoundation
@@ -47,8 +48,8 @@ final class CloudKitSyncTests: XCTestCase {
     func testSchemaV15MigrationInitializesSyncMetadataAndDefaultsDisabled() throws {
         let (db, _) = try makeTestLibrary(name: "schema-v15")
         let metadata = try db.schemaMetadata()
-        XCTAssertEqual(metadata["database_schema"], "15")
-        XCTAssertEqual(LibraryDatabase.schemaVersion, 15)
+        XCTAssertEqual(metadata["database_schema"], String(LibraryDatabase.schemaVersion))
+        XCTAssertEqual(LibraryDatabase.schemaVersion, 16)
         XCTAssertFalse(try db.isCloudSyncEnabled())
         let deviceID = try db.syncDeviceID()
         XCTAssertNotNil(UUID(uuidString: deviceID))
@@ -2344,6 +2345,244 @@ final class CloudKitSyncTests: XCTestCase {
         XCTAssertNil(try db.fetchAdapterPlan(snapshotID: impV1.snapshot.id), "Historical synced snapshot must not trigger adapter preparation or cancel latest indexing")
         await model.syncCoordinator?.stop()
     }
+
+    // MARK: - 17. Batch B Correctness Regression Tests
+
+    func testSyncDeviceIDRecoversWhenMissingAndBuildOutgoingBlobRunsOutsideReadLock() async throws {
+        let (db, lib) = try makeTestLibrary(name: "device-id-and-blob-lock")
+        let fixtureDir = try makeTempDir(prefix: "device-id-files")
+        let doc = try makeFile(in: fixtureDir, name: "Note.md", contents: "hello blob lock test")
+        let imp = try await lib.importLocalSource(at: doc)
+
+        try await db.pool.write { database in
+            try database.execute(
+                sql: "DELETE FROM sync_metadata WHERE key = ?",
+                arguments: [LibraryDatabase.syncMetadataDeviceIDKey]
+            )
+        }
+        let recovered = try db.syncDeviceID()
+        XCTAssertNotNil(UUID(uuidString: recovered))
+        XCTAssertEqual(try db.syncDeviceID(), recovered)
+
+        try await db.pool.write { database in
+            try database.execute(
+                sql: "DELETE FROM sync_metadata WHERE key = ?",
+                arguments: [LibraryDatabase.syncMetadataDeviceIDKey]
+            )
+        }
+        var invokedOutsideReadLock = false
+        let envelope = try db.buildOutgoingSyncEnvelope(
+            for: SyncRecordKey(type: .snapshotBlob, recordID: imp.snapshot.digest),
+            blobProvider: { snapshot in
+                // GRDB forbids reentrant `pool.write` inside `pool.read`, so succeeding here
+                // proves blob packing runs outside any SQLite reader lock.
+                try db.pool.write { _ in }
+                invokedOutsideReadLock = true
+                return SyncSnapshotBlobPayload(
+                    digest: snapshot.digest,
+                    revisionKind: snapshot.revisionKind,
+                    archiveFormat: .singleFile,
+                    entryRelativePath: "payload",
+                    uncompressedByteCount: snapshot.byteCount,
+                    archiveSHA256: snapshot.digest
+                )
+            }
+        )
+        XCTAssertTrue(invokedOutsideReadLock)
+        XCTAssertNotNil(envelope)
+        XCTAssertNotNil(UUID(uuidString: try db.syncDeviceID()))
+    }
+
+    func testFetchDeferredSyncEnvelopesThrowsCorruptValueInsteadOfDropping() async throws {
+        let (db, _) = try makeTestLibrary(name: "deferred-corrupt")
+        try await db.pool.write { database in
+            try database.execute(
+                sql: """
+                    INSERT INTO sync_deferred_records (record_type, record_id, payload_json, received_at)
+                    VALUES ('ORAnnotation', 'corrupt-1', ?, ?)
+                    """,
+                arguments: [Data("{bad".utf8), Date.now]
+            )
+        }
+        XCTAssertThrowsError(try db.fetchDeferredSyncEnvelopes()) { error in
+            XCTAssertEqual(
+                error as? LibraryDatabaseError,
+                .corruptValue(
+                    table: "sync_deferred_records",
+                    column: "payload_json",
+                    value: "ORAnnotation:corrupt-1"
+                )
+            )
+        }
+    }
+
+    func testSyncEnvelopeIsNewerIsStrictTotalOrderOnIntegerMicroseconds() {
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000.000_000)
+        let t1 = Date(timeIntervalSince1970: 1_760_000_000.000_300)
+        let t2 = Date(timeIntervalSince1970: 1_760_000_000.000_600)
+
+        // Previously non-transitive under the 0.0005s epsilon: (t0, z) > (t1, m) > (t2, a) > (t0, z).
+        XCTAssertTrue(SyncEnvelope.isNewer(candidateDate: t2, candidateDeviceID: "a", than: t1, existingDeviceID: "m"))
+        XCTAssertTrue(SyncEnvelope.isNewer(candidateDate: t1, candidateDeviceID: "m", than: t0, existingDeviceID: "z"))
+        XCTAssertTrue(SyncEnvelope.isNewer(candidateDate: t2, candidateDeviceID: "a", than: t0, existingDeviceID: "z"))
+        XCTAssertFalse(SyncEnvelope.isNewer(candidateDate: t0, candidateDeviceID: "z", than: t1, existingDeviceID: "m"))
+
+        // Exact microsecond ties still break deterministically by lexicographical deviceID.
+        XCTAssertTrue(SyncEnvelope.isNewer(candidateDate: t0, candidateDeviceID: "b", than: t0, existingDeviceID: "a"))
+        XCTAssertFalse(SyncEnvelope.isNewer(candidateDate: t0, candidateDeviceID: "a", than: t0, existingDeviceID: "b"))
+        XCTAssertFalse(SyncEnvelope.isNewer(candidateDate: t0, candidateDeviceID: "a", than: t0, existingDeviceID: "a"))
+    }
+
+    func testCorruptLocalReadingProgressIsPreservedWithoutRemoteOverwrite() async throws {
+        let (db, lib) = try makeTestLibrary(name: "corrupt-progress-preserve")
+        let fixtureDir = try makeTempDir(prefix: "corrupt-progress-files")
+        let doc = try makeFile(in: fixtureDir, name: "Book.md", contents: "Chapter 1\n")
+        let imp = try await lib.importLocalSource(at: doc)
+
+        let corruptBytes = Data("not-valid-json".utf8)
+        try await db.pool.write { database in
+            try database.execute(
+                sql: """
+                    INSERT OR REPLACE INTO reading_progress (space_id, schema_version, payload_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                arguments: [imp.space.id, ReadingProgress.currentSchemaVersion, corruptBytes, Date.now]
+            )
+        }
+
+        let engine = SyncMergeEngine(database: db)
+        let remoteProgress = ReadingProgress(activeGoal: .quickOverview, lastActiveAt: Date.now.addingTimeInterval(60))
+        let result = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: SyncRecordKey(type: .readingProgress, recordID: imp.space.id),
+                updatedAt: remoteProgress.lastActiveAt,
+                modifiedByDeviceID: "remote-device",
+                payload: .readingProgress(SyncReadingProgressPayload(spaceID: imp.space.id, progress: remoteProgress))
+            )
+        ]))
+        XCTAssertEqual(result.skippedCount, 1)
+        XCTAssertEqual(result.errors.count, 1)
+
+        let storedBytes = try await db.pool.read { database in
+            try Data.fetchOne(
+                database,
+                sql: "SELECT payload_json FROM reading_progress WHERE space_id = ?",
+                arguments: [imp.space.id]
+            )
+        }
+        XCTAssertEqual(storedBytes, corruptBytes)
+    }
+
+    func testSnapshotBlobArchiverPackRespectsCustomMaximumArchiveBytesAndCleansUpOnError() async throws {
+        let (db, lib) = try makeTestLibrary(name: "archiver-custom-limit")
+        let fixtureDir = try makeTempDir(prefix: "archiver-limit-files")
+        let singleFile = try makeFile(in: fixtureDir, name: "Single.txt", contents: String(repeating: "x", count: 64))
+        let singleImport = try await lib.importLocalSource(at: singleFile)
+
+        let dirURL = fixtureDir.appendingPathComponent("Folder", isDirectory: true)
+        _ = try makeFile(in: dirURL, name: "a.txt", contents: String(repeating: "y", count: 64))
+        let dirImport = try await lib.importLocalSource(at: dirURL)
+
+        let stageDir = try makeTempDir(prefix: "archiver-limit-stage")
+        let archiver = SnapshotBlobArchiver(layout: db.layout, maximumArchiveBytes: 16)
+
+        XCTAssertThrowsError(try archiver.pack(snapshot: singleImport.snapshot, stagingDirectory: stageDir)) { error in
+            if case SyncError.blobArchiveLimitExceeded = error {
+            } else {
+                XCTFail("Expected SyncError.blobArchiveLimitExceeded, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try archiver.pack(snapshot: dirImport.snapshot, stagingDirectory: stageDir)) { error in
+            if case SyncError.blobArchiveLimitExceeded = error {
+            } else {
+                XCTFail("Expected SyncError.blobArchiveLimitExceeded, got \(error)")
+            }
+        }
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: stageDir.path).isEmpty,
+            "Failed pack must remove temporary zip archive"
+        )
+    }
+
+    func testSyncCoordinatorCoalescesConcurrentTransportStarts() async throws {
+        let (db, _) = try makeTestLibrary(name: "coalesce-start")
+        try db.setCloudSyncEnabled(true)
+        let transport = CountingStartTestTransport()
+        let coordinator = SyncCoordinator(database: db, transport: transport)
+
+        let first = Task { await coordinator.syncNow() }
+        await transport.waitUntilStartEntered()
+        let second = Task { await coordinator.handleSceneBecameActive() }
+        try await Task.sleep(for: .milliseconds(50))
+        let countWhileStarting = await transport.startCount
+        XCTAssertEqual(countWhileStarting, 1)
+
+        await transport.releaseStart()
+        await first.value
+        await second.value
+        let finalCount = await transport.startCount
+        XCTAssertEqual(finalCount, 1)
+        await coordinator.stop()
+    }
+
+    func testTranslationCoderAcceptsFractionalAndWholeSecondISO8601() throws {
+        struct DateBox: Codable, Equatable {
+            let timestamp: Date
+        }
+        let whole = try JSONDecoder.translation.decode(
+            DateBox.self,
+            from: Data(#"{"timestamp":"2026-01-02T03:04:05Z"}"#.utf8)
+        )
+        let fractional = try JSONDecoder.translation.decode(
+            DateBox.self,
+            from: Data(#"{"timestamp":"2026-01-02T03:04:05.123456Z"}"#.utf8)
+        )
+        XCTAssertEqual(fractional.timestamp.timeIntervalSince(whole.timestamp), 0.123_456, accuracy: 0.000_001)
+        let reencoded = try JSONEncoder.translation.encode(fractional)
+        let roundTripped = try JSONDecoder.translation.decode(DateBox.self, from: reencoded)
+        XCTAssertEqual(roundTripped.timestamp.timeIntervalSince1970, fractional.timestamp.timeIntervalSince1970, accuracy: 0.000_001)
+    }
+}
+
+private actor CountingStartTestTransport: CloudSyncTransport {
+    private(set) var startCount = 0
+    private var startEntered = false
+    private var enterContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    func checkAvailability() async -> SyncAvailability {
+        .available(containerID: SyncConfiguration.defaultContainerID)
+    }
+
+    func start(
+        onRemoteBatch: @escaping @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+        onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
+    ) async throws {
+        startCount += 1
+        startEntered = true
+        enterContinuation?.resume()
+        enterContinuation = nil
+        await withCheckedContinuation { continuation in
+            releaseContinuation = continuation
+        }
+    }
+
+    func waitUntilStartEntered() async {
+        if startEntered { return }
+        await withCheckedContinuation { continuation in
+            enterContinuation = continuation
+        }
+    }
+
+    func releaseStart() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
+
+    func stop() async {}
+    func notifyPendingLocalChanges() async {}
+    func syncNow() async throws {}
+    func resetState() async throws {}
 }
 
 private actor BlockingFetchTestTransport: CloudSyncTransport {

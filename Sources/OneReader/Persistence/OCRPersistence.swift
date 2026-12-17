@@ -36,6 +36,62 @@ extension LibraryDatabase {
         }
     }
 
+    static func registerOCRForeignKeyCascadeMigration(_ migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v16-ocr-foreign-key-cascade", foreignKeyChecks: .deferred) { db in
+            try db.execute(sql: """
+                CREATE TABLE ocr_jobs_new (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+                    state TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    updated_at DATETIME NOT NULL
+                );
+                INSERT INTO ocr_jobs_new (id, source_id, snapshot_id, state, payload, updated_at)
+                SELECT id, source_id, snapshot_id, state, payload, updated_at FROM ocr_jobs;
+
+                CREATE TABLE ocr_job_pages_new (
+                    job_id TEXT NOT NULL REFERENCES ocr_jobs(id) ON DELETE CASCADE,
+                    page_index INTEGER NOT NULL,
+                    payload BLOB NOT NULL,
+                    PRIMARY KEY(job_id, page_index)
+                );
+                INSERT INTO ocr_job_pages_new (job_id, page_index, payload)
+                SELECT job_id, page_index, payload FROM ocr_job_pages;
+
+                CREATE TABLE ocr_revisions_new (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+                    payload BLOB NOT NULL,
+                    created_at DATETIME NOT NULL
+                );
+                INSERT INTO ocr_revisions_new (id, source_id, snapshot_id, payload, created_at)
+                SELECT id, source_id, snapshot_id, payload, created_at FROM ocr_revisions;
+
+                CREATE TABLE ocr_active_new (
+                    snapshot_id TEXT PRIMARY KEY NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+                    revision_id TEXT NOT NULL REFERENCES ocr_revisions(id) ON DELETE CASCADE
+                );
+                INSERT INTO ocr_active_new (snapshot_id, revision_id)
+                SELECT snapshot_id, revision_id FROM ocr_active;
+
+                DROP TABLE ocr_job_pages;
+                DROP TABLE ocr_active;
+                DROP TABLE ocr_jobs;
+                DROP TABLE ocr_revisions;
+
+                ALTER TABLE ocr_jobs_new RENAME TO ocr_jobs;
+                ALTER TABLE ocr_revisions_new RENAME TO ocr_revisions;
+                ALTER TABLE ocr_job_pages_new RENAME TO ocr_job_pages;
+                ALTER TABLE ocr_active_new RENAME TO ocr_active;
+
+                CREATE INDEX ocr_jobs_snapshot ON ocr_jobs(snapshot_id, updated_at);
+                UPDATE library_metadata SET value = '16' WHERE key = 'database_schema';
+                """)
+        }
+    }
+
     func interruptIncompleteOCRJobs() throws {
         try pool.write { db in
             for row in try Row.fetchAll(db, sql: "SELECT payload FROM ocr_jobs WHERE state = 'running'") {

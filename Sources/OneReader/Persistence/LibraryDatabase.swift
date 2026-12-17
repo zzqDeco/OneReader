@@ -17,7 +17,7 @@ enum LibraryDatabaseError: LocalizedError, Equatable {
 }
 
 final class LibraryDatabase: @unchecked Sendable {
-    static let schemaVersion = 15
+    static let schemaVersion = 16
     static let adapterSchemaVersion = 1
     static let agentRuntimeSchemaVersion = 6
 
@@ -1614,6 +1614,7 @@ final class LibraryDatabase: @unchecked Sendable {
         registerTranslationMigration(&migrator)
         registerOCRMigration(&migrator)
         registerCloudSyncMigration(&migrator)
+        registerOCRForeignKeyCascadeMigration(&migrator)
         return migrator
     }
 

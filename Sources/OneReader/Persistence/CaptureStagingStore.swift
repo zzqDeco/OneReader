@@ -458,16 +458,28 @@ struct CaptureStagingStore: Sendable {
     }
 
     private func rejectSymlinks(at url: URL) throws {
+        // Apple's public temporary/container URLs can use these fixed
+        // system aliases. User-controlled symlink ancestors remain denied.
+        let systemAliases = ["/var": "/private/var", "/tmp": "/private/tmp", "/etc": "/private/etc"]
         var candidate = url.standardizedFileURL
         while candidate.path != "/" {
-            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate.path) {
-                // Apple's public temporary/container URLs can use these fixed
-                // system aliases. User-controlled symlink ancestors remain denied.
-                let systemAliases = ["/var": "/private/var", "/tmp": "/private/tmp", "/etc": "/private/etc"]
-                // Foundation intentionally canonicalizes /private/var back to
-                // /var, so compare the actual link target, not resolved URL text.
-                let actualTarget = target.hasPrefix("/") ? target : "/" + target
-                guard systemAliases[candidate.path] == actualTarget else {
+            var metadata = stat()
+            if lstat(candidate.path, &metadata) == 0 {
+                if metadata.st_mode & S_IFMT == S_IFLNK {
+                    let target = try FileManager.default.destinationOfSymbolicLink(atPath: candidate.path)
+                    // Foundation intentionally canonicalizes /private/var back to
+                    // /var, so compare the actual link target, not resolved URL text.
+                    let actualTarget = target.hasPrefix("/") ? target : "/" + target
+                    guard systemAliases[candidate.path] == actualTarget else {
+                        throw CaptureError.unsafeFile
+                    }
+                }
+            } else {
+                let err = errno
+                if err != ENOENT {
+                    if let code = POSIXErrorCode(rawValue: err) {
+                        throw POSIXError(code)
+                    }
                     throw CaptureError.unsafeFile
                 }
             }

@@ -16,12 +16,22 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     private let blobArchiver: SnapshotBlobArchiver
     private let stateQueue = DispatchQueue(label: "io.github.zzqDeco.OneReader.CloudKitSyncTransport")
 
+    private struct InFlightSubmission: Sendable {
+        let key: SyncRecordKey
+        let mutationToken: String?
+        let updatedAt: Date?
+        let deviceID: String?
+        let contentHash: String?
+        let blobDigest: String?
+        let blobUncompressedByteCount: Int64?
+    }
+
     private var syncEngine: CKSyncEngine?
     private var container: CKContainer?
     private var onRemoteBatch: (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)?
     private var onStatusEvent: (@Sendable (SyncPhase, Date?, String?) async -> Void)?
     private var stagedUploadFiles: [CKRecord.ID: URL] = [:]
-    private var inFlightMutationTokens: [CKRecord.ID: String] = [:]
+    private var inFlightSubmissions: [CKRecord.ID: InFlightSubmission] = [:]
     private var activeGeneration: UInt64 = 0
 
     init(
@@ -112,7 +122,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             activeGeneration &+= 1
             let files = Array(stagedUploadFiles.values)
             stagedUploadFiles.removeAll()
-            inFlightMutationTokens.removeAll()
+            inFlightSubmissions.removeAll()
             syncEngine = nil
             container = nil
             onRemoteBatch = nil
@@ -222,68 +232,133 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         case .fetchedRecordZoneChanges(let fetchedChanges):
             var upserts: [SyncEnvelope] = []
             var deletes: [SyncTombstone] = []
+            var surfacedError: String?
             for modification in fetchedChanges.modifications {
                 do {
                     let envelope = try CloudKitRecordCodec.decode(record: modification.record)
                     upserts.append(envelope)
                 } catch {
-                    Self.logger.error("Rejected untrusted CloudKit record: \(error.localizedDescription)")
+                    let message = error.localizedDescription
+                    Self.logger.error(
+                        "Rejected untrusted CloudKit record \(modification.record.recordID.recordName, privacy: .public): \(message, privacy: .public)"
+                    )
+                    surfacedError = surfacedError ?? message
                 }
             }
             for deletion in fetchedChanges.deletions {
-                if let key = try? CloudKitRecordCodec.key(from: deletion.recordID) {
+                do {
+                    let key = try CloudKitRecordCodec.key(from: deletion.recordID)
+                    // Compatibility with legacy hard-deleted CloudKit records that carry no
+                    // embedded `(deletedAt, deviceID)` fields; new deletes upload as soft-delete
+                    // (`isDeleted = 1`) envelopes.
                     deletes.append(
                         SyncTombstone(key: key, deletedAt: .now, deviceID: "cloudkit-server")
                     )
+                } catch {
+                    let message = error.localizedDescription
+                    Self.logger.error(
+                        "Rejected CloudKit deletion \(deletion.recordID.recordName, privacy: .public): \(message, privacy: .public)"
+                    )
+                    surfacedError = surfacedError ?? message
                 }
             }
             if !upserts.isEmpty || !deletes.isEmpty {
                 do {
                     let applyResult = try await batchHandler?(SyncRemoteBatch(upserts: upserts, deletes: deletes))
                     if let firstError = applyResult?.errors.first {
-                        try? database.saveLastSyncError(firstError)
-                        await statusHandler?(.error(message: firstError, retryable: true), nil, firstError)
+                        surfacedError = surfacedError ?? firstError
                     }
                     await enqueueDatabaseOutboxIntoEngine(syncEngine)
                 } catch {
-                    try? database.saveLastSyncError(error.localizedDescription)
-                    await statusHandler?(.error(message: error.localizedDescription, retryable: true), nil, error.localizedDescription)
+                    surfacedError = surfacedError ?? error.localizedDescription
                 }
+            }
+            if let surfacedError {
+                try? database.saveLastSyncError(surfacedError)
+                await statusHandler?(.error(message: surfacedError, retryable: true), nil, surfacedError)
             }
 
         case .sentRecordZoneChanges(let sentChanges):
             var needsOutboxRefill = false
+            var needsZoneRecreate = false
+            var serverConflictEnvelopes: [SyncEnvelope] = []
+            var latestError: String?
+
             for savedRecord in sentChanges.savedRecords {
-                cleanupStagedUpload(for: savedRecord.recordID)
-                let submittedToken = popInFlightMutationToken(for: savedRecord.recordID)
-                if let envelope = try? CloudKitRecordCodec.decode(record: savedRecord),
-                   let hash = try? envelope.contentHash() {
-                    try? database.saveSyncRecordVersion(
+                defer { cleanupStagedUpload(for: savedRecord.recordID) }
+                let submission = popInFlightSubmission(for: savedRecord.recordID)
+
+                let resolvedKey: SyncRecordKey
+                let resolvedUpdatedAt: Date
+                let resolvedDeviceID: String
+                let resolvedContentHash: String
+                let resolvedBlob: (digest: String, uncompressedByteCount: Int64)?
+
+                if let submission,
+                   let updatedAt = submission.updatedAt,
+                   let deviceID = submission.deviceID,
+                   let contentHash = submission.contentHash {
+                    resolvedKey = submission.key
+                    resolvedUpdatedAt = updatedAt
+                    resolvedDeviceID = deviceID
+                    resolvedContentHash = contentHash
+                    if let digest = submission.blobDigest,
+                       let byteCount = submission.blobUncompressedByteCount {
+                        resolvedBlob = (digest, byteCount)
+                    } else {
+                        resolvedBlob = nil
+                    }
+                } else {
+                    do {
+                        let envelope = try CloudKitRecordCodec.decode(record: savedRecord)
+                        resolvedKey = envelope.key
+                        resolvedUpdatedAt = envelope.updatedAt
+                        resolvedDeviceID = envelope.modifiedByDeviceID
+                        resolvedContentHash = try envelope.contentHash()
+                        if case .snapshotBlob(let blob)? = envelope.payload {
+                            resolvedBlob = (blob.digest, blob.uncompressedByteCount)
+                        } else {
+                            resolvedBlob = nil
+                        }
+                    } catch {
+                        let message = "解析已保存的 CloudKit 记录失败（\(savedRecord.recordID.recordName)）：\(error.localizedDescription)"
+                        Self.logger.error("\(message, privacy: .public)")
+                        latestError = latestError ?? message
+                        if let key = submission?.key ?? (try? CloudKitRecordCodec.key(from: savedRecord.recordID)) {
+                            try? database.markPendingSyncChangeFailed(key, error: error.localizedDescription)
+                        }
+                        needsOutboxRefill = true
+                        continue
+                    }
+                }
+
+                do {
+                    try database.saveSyncRecordVersion(
                         SyncRecordVersion(
-                            key: envelope.key,
-                            updatedAt: envelope.updatedAt,
-                            deviceID: envelope.modifiedByDeviceID,
-                            contentHash: hash,
+                            key: resolvedKey,
+                            updatedAt: resolvedUpdatedAt,
+                            deviceID: resolvedDeviceID,
+                            contentHash: resolvedContentHash,
                             systemFields: CloudKitRecordCodec.encodeSystemFields(of: savedRecord)
                         )
                     )
-                    if case .snapshotBlob(let blob)? = envelope.payload {
-                        try? database.upsertSyncBlobState(
+                    if let resolvedBlob {
+                        try database.upsertSyncBlobState(
                             SyncBlobStateRecord(
-                                digest: blob.digest,
+                                digest: resolvedBlob.digest,
                                 snapshotID: nil,
                                 state: .uploaded,
-                                byteCount: blob.uncompressedByteCount,
+                                byteCount: resolvedBlob.uncompressedByteCount,
                                 updatedAt: .now,
                                 lastError: nil
                             )
                         )
                     }
-                    if let submittedToken {
-                        let cleared = (try? database.clearPendingSyncChange(
-                            envelope.key,
+                    if let submittedToken = submission?.mutationToken {
+                        let cleared = try database.clearPendingSyncChange(
+                            resolvedKey,
                             expectedToken: submittedToken
-                        )) ?? false
+                        )
                         if !cleared {
                             // A newer local edit or deletion arrived while this upload was in flight.
                             needsOutboxRefill = true
@@ -291,72 +366,118 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                     } else {
                         needsOutboxRefill = true
                     }
+                } catch {
+                    let message = "更新已保存记录的本地同步状态失败（\(savedRecord.recordID.recordName)）：\(error.localizedDescription)"
+                    Self.logger.error("\(message, privacy: .public)")
+                    latestError = latestError ?? message
+                    needsOutboxRefill = true
                 }
             }
 
             for deletedID in sentChanges.deletedRecordIDs {
-                cleanupStagedUpload(for: deletedID)
-                let submittedToken = popInFlightMutationToken(for: deletedID)
-                if let key = try? CloudKitRecordCodec.key(from: deletedID) {
-                    if let submittedToken {
-                        let cleared = (try? database.clearPendingSyncChange(
+                defer { cleanupStagedUpload(for: deletedID) }
+                let submission = popInFlightSubmission(for: deletedID)
+                do {
+                    let key = try CloudKitRecordCodec.key(from: deletedID)
+                    if let submittedToken = submission?.mutationToken {
+                        let cleared = try database.clearPendingSyncChange(
                             key,
                             expectedToken: submittedToken
-                        )) ?? false
+                        )
                         if !cleared {
                             needsOutboxRefill = true
                         }
                     } else {
                         needsOutboxRefill = true
                     }
+                } catch {
+                    let message = "更新已删除记录的本地同步状态失败（\(deletedID.recordName)）：\(error.localizedDescription)"
+                    Self.logger.error("\(message, privacy: .public)")
+                    latestError = latestError ?? message
+                    needsOutboxRefill = true
                 }
             }
-
-            var needsZoneRecreate = false
-            var serverConflictEnvelopes: [SyncEnvelope] = []
-            var latestError: String?
 
             for failedSave in sentChanges.failedRecordSaves {
                 let recordID = failedSave.record.recordID
                 cleanupStagedUpload(for: recordID)
-                _ = popInFlightMutationToken(for: recordID)
+                _ = popInFlightSubmission(for: recordID)
                 let error = failedSave.error
                 switch error.code {
                 case .serverRecordChanged:
-                    if let serverRecord = error.serverRecord,
-                       let envelope = try? CloudKitRecordCodec.decode(record: serverRecord) {
-                        serverConflictEnvelopes.append(envelope)
+                    if let serverRecord = error.serverRecord {
+                        do {
+                            let envelope = try CloudKitRecordCodec.decode(record: serverRecord)
+                            serverConflictEnvelopes.append(envelope)
+                            if let key = try? CloudKitRecordCodec.key(from: recordID),
+                               (try? database.pendingSyncChange(for: key))?.changeKind == .delete,
+                               let systemFields = envelope.systemFields {
+                                let tombstone = try? database.syncTombstone(for: key)
+                                let existing = try? database.syncRecordVersion(for: key)
+                                try? database.saveSyncRecordVersion(
+                                    SyncRecordVersion(
+                                        key: key,
+                                        updatedAt: tombstone?.deletedAt ?? existing?.updatedAt ?? envelope.updatedAt,
+                                        deviceID: tombstone?.deviceID ?? existing?.deviceID ?? envelope.modifiedByDeviceID,
+                                        contentHash: existing?.contentHash ?? "",
+                                        systemFields: systemFields
+                                    )
+                                )
+                            }
+                        } catch let decodeError {
+                            let message = "解析冲突的服务端 CloudKit 记录失败（\(recordID.recordName)）：\(decodeError.localizedDescription)"
+                            Self.logger.error("\(message, privacy: .public)")
+                            latestError = latestError ?? message
+                            if let key = try? CloudKitRecordCodec.key(from: recordID) {
+                                try? database.markPendingSyncChangeFailed(key, error: decodeError.localizedDescription)
+                            }
+                        }
                     }
                 case .zoneNotFound:
                     needsZoneRecreate = true
                 case .quotaExceeded:
-                    latestError = "iCloud 存储空间不足，无法上传更多文档快照。"
+                    let message = "iCloud 存储空间不足，无法上传更多文档快照。"
+                    latestError = message
                     if let key = try? CloudKitRecordCodec.key(from: recordID) {
-                        try? database.markPendingSyncChangeFailed(key, error: latestError!)
+                        try? database.markPendingSyncChangeFailed(key, error: message)
                     }
                 case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited:
-                    latestError = "网络或 iCloud 服务暂时不可用，已排队等待自动重试。"
+                    let message = "网络或 iCloud 服务暂时不可用，已排队等待自动重试。"
+                    latestError = message
                     if let key = try? CloudKitRecordCodec.key(from: recordID) {
-                        try? database.markPendingSyncChangeFailed(key, error: latestError!)
+                        try? database.markPendingSyncChangeFailed(key, error: message)
                     }
                 default:
-                    latestError = error.localizedDescription
+                    let message = error.localizedDescription
+                    latestError = message
                     if let key = try? CloudKitRecordCodec.key(from: recordID) {
-                        try? database.markPendingSyncChangeFailed(key, error: error.localizedDescription)
+                        try? database.markPendingSyncChangeFailed(key, error: message)
                     }
                 }
             }
 
             for failedDelete in sentChanges.failedRecordDeletes {
                 cleanupStagedUpload(for: failedDelete.key)
-                _ = popInFlightMutationToken(for: failedDelete.key)
+                _ = popInFlightSubmission(for: failedDelete.key)
+                let message = failedDelete.value.localizedDescription
+                Self.logger.error(
+                    "CloudKit record delete failed for \(failedDelete.key.recordName, privacy: .public): \(message, privacy: .public)"
+                )
+                latestError = latestError ?? message
                 if let key = try? CloudKitRecordCodec.key(from: failedDelete.key) {
-                    try? database.markPendingSyncChangeFailed(key, error: failedDelete.value.localizedDescription)
+                    try? database.markPendingSyncChangeFailed(key, error: message)
                 }
             }
 
             if !serverConflictEnvelopes.isEmpty {
-                _ = try? await batchHandler?(SyncRemoteBatch(upserts: serverConflictEnvelopes))
+                do {
+                    let applyResult = try await batchHandler?(SyncRemoteBatch(upserts: serverConflictEnvelopes))
+                    if let firstError = applyResult?.errors.first {
+                        latestError = latestError ?? firstError
+                    }
+                } catch {
+                    latestError = latestError ?? error.localizedDescription
+                }
                 needsOutboxRefill = true
             }
             if needsZoneRecreate {
@@ -377,12 +498,13 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             await statusHandler?(.syncing(detail: "正在从 iCloud 拉取变更…"), nil, nil)
 
         case .didFetchChanges:
-            let now = Date.now
-            try? database.saveLastSyncDate(now)
             let lastErr = try? database.loadLastSyncError()
             if let lastErr {
-                await statusHandler?(.error(message: lastErr, retryable: true), now, lastErr)
+                let previousSyncDate = try? database.loadLastSyncDate()
+                await statusHandler?(.error(message: lastErr, retryable: true), previousSyncDate, lastErr)
             } else {
+                let now = Date.now
+                try? database.saveLastSyncDate(now)
                 await statusHandler?(.idle, now, nil)
             }
 
@@ -390,12 +512,13 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             await statusHandler?(.syncing(detail: "正在向 iCloud 上传变更…"), nil, nil)
 
         case .didSendChanges:
-            let now = Date.now
-            try? database.saveLastSyncDate(now)
             let lastErr = try? database.loadLastSyncError()
             if let lastErr {
-                await statusHandler?(.error(message: lastErr, retryable: true), now, lastErr)
+                let previousSyncDate = try? database.loadLastSyncDate()
+                await statusHandler?(.error(message: lastErr, retryable: true), previousSyncDate, lastErr)
             } else {
+                let now = Date.now
+                try? database.saveLastSyncDate(now)
                 await statusHandler?(.idle, now, nil)
             }
 
@@ -431,12 +554,23 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             selected = Array(allPending.prefix(SyncConfiguration.blobBatchLimit))
         }
 
-        // Record mutation tokens for pending deletes before handing the batch to CKSyncEngine.
+        // Record mutation tokens for any legacy pending hard deletes before handing the batch to CKSyncEngine.
         for change in selected {
             if case .deleteRecord(let recordID) = change,
                let key = try? CloudKitRecordCodec.key(from: recordID),
                let pending = try? database.pendingSyncChange(for: key) {
-                recordInFlightMutationToken(pending.mutationToken, for: recordID)
+                recordInFlightSubmission(
+                    InFlightSubmission(
+                        key: key,
+                        mutationToken: pending.mutationToken,
+                        updatedAt: nil,
+                        deviceID: nil,
+                        contentHash: nil,
+                        blobDigest: nil,
+                        blobUncompressedByteCount: nil
+                    ),
+                    for: recordID
+                )
             }
         }
 
@@ -450,30 +584,74 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                 return nil
             }
             let pending = try? self.database.pendingSyncChange(for: key)
+            var stagedURL: URL?
             do {
-                let archiver = self.blobArchiver
-                guard let envelope = try self.database.buildOutgoingSyncEnvelope(
-                    for: key,
-                    blobProvider: { snapshot in
-                        try archiver.pack(snapshot: snapshot)
+                let envelope: SyncEnvelope
+                if let pending, pending.changeKind == .delete {
+                    let tombstone = try self.database.syncTombstone(for: key)
+                    let deviceID: String
+                    if let tombstoneDeviceID = tombstone?.deviceID {
+                        deviceID = tombstoneDeviceID
+                    } else {
+                        deviceID = try self.database.syncDeviceID()
                     }
-                ) else {
-                    if let token = pending?.mutationToken {
-                        _ = try? self.database.clearPendingSyncChange(key, expectedToken: token)
+                    let version = try self.database.syncRecordVersion(for: key)
+                    envelope = SyncEnvelope(
+                        key: key,
+                        updatedAt: tombstone?.deletedAt ?? pending.enqueuedAt,
+                        modifiedByDeviceID: deviceID,
+                        isDeleted: true,
+                        payload: nil,
+                        systemFields: version?.systemFields
+                    )
+                } else {
+                    let archiver = self.blobArchiver
+                    guard let built = try self.database.buildOutgoingSyncEnvelope(
+                        for: key,
+                        blobProvider: { snapshot in
+                            try archiver.pack(snapshot: snapshot)
+                        }
+                    ) else {
+                        if let token = pending?.mutationToken {
+                            _ = try? self.database.clearPendingSyncChange(key, expectedToken: token)
+                        }
+                        return nil
                     }
-                    return nil
+                    envelope = built
                 }
+                let blobInfo: (digest: String, byteCount: Int64)?
+                if case .snapshotBlob(let blob)? = envelope.payload {
+                    stagedURL = blob.assetFileURL
+                    blobInfo = (blob.digest, blob.uncompressedByteCount)
+                } else {
+                    blobInfo = nil
+                }
+                let contentHash = try envelope.contentHash()
                 let record = try CloudKitRecordCodec.encode(envelope: envelope, zoneID: zoneID)
-                if let token = pending?.mutationToken {
-                    self.recordInFlightMutationToken(token, for: record.recordID)
-                }
-                if case .snapshotBlob(let blob)? = envelope.payload, let stagedURL = blob.assetFileURL {
+                self.recordInFlightSubmission(
+                    InFlightSubmission(
+                        key: envelope.key,
+                        mutationToken: pending?.mutationToken,
+                        updatedAt: envelope.updatedAt,
+                        deviceID: envelope.modifiedByDeviceID,
+                        contentHash: contentHash,
+                        blobDigest: blobInfo?.digest,
+                        blobUncompressedByteCount: blobInfo?.byteCount
+                    ),
+                    for: record.recordID
+                )
+                if let stagedURL {
                     self.recordStagedUpload(stagedURL, for: record.recordID)
                 }
                 return record
             } catch {
+                if let stagedURL {
+                    try? FileManager.default.removeItem(at: stagedURL)
+                }
                 try? self.database.markPendingSyncChangeFailed(key, error: error.localizedDescription)
-                Self.logger.error("Failed building outgoing record \(recordID.recordName): \(error.localizedDescription)")
+                Self.logger.error(
+                    "Failed building outgoing record \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
                 return nil
             }
         }
@@ -534,31 +712,35 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
         let alreadyQueued = Set(engine.state.pendingRecordZoneChanges)
         let ordered = pending.sorted { $0.key.type.applyOrder < $1.key.type.applyOrder }
+        var staleDeletes: [CKSyncEngine.PendingRecordZoneChange] = []
         let changes: [CKSyncEngine.PendingRecordZoneChange] = ordered.compactMap { item in
             let recordID = CloudKitRecordCodec.recordID(for: item.key, zoneID: zoneID)
-            let candidate: CKSyncEngine.PendingRecordZoneChange
-            switch item.changeKind {
-            case .upsert:
-                candidate = .saveRecord(recordID)
-            case .delete:
-                candidate = .deleteRecord(recordID)
+            let legacyDelete: CKSyncEngine.PendingRecordZoneChange = .deleteRecord(recordID)
+            if alreadyQueued.contains(legacyDelete) {
+                staleDeletes.append(legacyDelete)
             }
+            // Upload both upserts and deletes as `.saveRecord` so deletions persist as
+            // `isDeleted = 1` soft-delete envelopes carrying authentic `(deletedAt, deviceID)`.
+            let candidate: CKSyncEngine.PendingRecordZoneChange = .saveRecord(recordID)
             return alreadyQueued.contains(candidate) ? nil : candidate
+        }
+        if !staleDeletes.isEmpty {
+            engine.state.remove(pendingRecordZoneChanges: staleDeletes)
         }
         if !changes.isEmpty {
             engine.state.add(pendingRecordZoneChanges: changes)
         }
     }
 
-    private func recordInFlightMutationToken(_ token: String, for recordID: CKRecord.ID) {
+    private func recordInFlightSubmission(_ submission: InFlightSubmission, for recordID: CKRecord.ID) {
         stateQueue.sync {
-            inFlightMutationTokens[recordID] = token
+            inFlightSubmissions[recordID] = submission
         }
     }
 
-    private func popInFlightMutationToken(for recordID: CKRecord.ID) -> String? {
+    private func popInFlightSubmission(for recordID: CKRecord.ID) -> InFlightSubmission? {
         stateQueue.sync {
-            inFlightMutationTokens.removeValue(forKey: recordID)
+            inFlightSubmissions.removeValue(forKey: recordID)
         }
     }
 
@@ -572,11 +754,13 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     }
 
     private func recordStagedUpload(_ url: URL, for recordID: CKRecord.ID) {
-        stateQueue.sync {
-            if let previous = stagedUploadFiles[recordID] {
-                try? FileManager.default.removeItem(at: previous)
-            }
+        let previous: URL? = stateQueue.sync {
+            let existing = stagedUploadFiles[recordID]
             stagedUploadFiles[recordID] = url
+            return existing
+        }
+        if let previous, previous != url {
+            try? FileManager.default.removeItem(at: previous)
         }
     }
 

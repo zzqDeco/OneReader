@@ -376,6 +376,82 @@ final class LibraryDatabaseTests: XCTestCase {
         XCTAssertEqual(try database.searchObservations(query: "current").count, 1)
     }
 
+    func testMigrationV16PreservesOCRDataAndCascadesDeletes() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let layout = ApplicationSupportLayout(rootURL: root)
+        try layout.prepare()
+        do {
+            let pool = try DatabasePool(path: layout.databaseURL.path)
+            try LibraryDatabase.makeMigrator().migrate(pool, upTo: "v15-cloudkit-sync")
+            try pool.write { db in
+                let now = Date.now
+                try db.execute(
+                    sql: """
+                        INSERT INTO sources
+                            (id, display_name, origin_kind, managed_state, is_favorite, created_at, updated_at)
+                        VALUES ('src-v15', 'scan.pdf', 'localFile', 'ready', 0, ?, ?)
+                        """,
+                    arguments: [now, now]
+                )
+                try db.execute(
+                    sql: """
+                        INSERT INTO snapshots
+                            (id, source_id, revision_kind, revision, digest, byte_count, created_at)
+                        VALUES ('snap-v15', 'src-v15', 'contentDigest', 'rev', ?, 12, ?)
+                        """,
+                    arguments: [String(repeating: "b", count: 64), now]
+                )
+                try db.execute(
+                    sql: """
+                        INSERT INTO ocr_jobs (id, source_id, snapshot_id, state, payload, updated_at)
+                        VALUES ('job-v15', 'src-v15', 'snap-v15', 'completed', X'7B7D', ?)
+                        """,
+                    arguments: [now]
+                )
+                try db.execute(
+                    sql: "INSERT INTO ocr_job_pages (job_id, page_index, payload) VALUES ('job-v15', 0, X'7B7D')"
+                )
+                try db.execute(
+                    sql: """
+                        INSERT INTO ocr_revisions (id, source_id, snapshot_id, payload, created_at)
+                        VALUES ('rev-v15', 'src-v15', 'snap-v15', X'7B7D', ?)
+                        """,
+                    arguments: [now]
+                )
+                try db.execute(
+                    sql: "INSERT INTO ocr_active (snapshot_id, revision_id) VALUES ('snap-v15', 'rev-v15')"
+                )
+            }
+        }
+
+        let database = try LibraryDatabase(rootURL: root)
+        XCTAssertEqual(try database.schemaMetadata()["database_schema"], "16")
+        try database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_jobs"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_job_pages"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_revisions"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_active"), 1)
+            XCTAssertEqual(
+                try String.fetchOne(
+                    db,
+                    sql: "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'ocr_jobs_snapshot'"
+                ),
+                "ocr_jobs_snapshot"
+            )
+        }
+
+        try database.pool.write { db in
+            try db.execute(sql: "DELETE FROM sources WHERE id = 'src-v15'")
+        }
+        try database.pool.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_jobs"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_job_pages"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_revisions"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_active"), 0)
+        }
+    }
+
     private func prepareVersion5AuditFixture(at root: URL) throws {
         let layout = ApplicationSupportLayout(rootURL: root)
         try layout.prepare()

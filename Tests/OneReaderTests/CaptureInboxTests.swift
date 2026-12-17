@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 import XCTest
@@ -534,6 +535,32 @@ final class CaptureInboxTests: XCTestCase {
         model.setOrganization(.reading, for: [inboxSpace])
         model.selectCollection(.reading)
         XCTAssertEqual(model.visibleSpaces.count, 2)
+    }
+
+    func testRejectSymlinksRethrowsUnexpectedOSErrors() throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanUp() }
+
+        let cycleRoot = fixture.root.appendingPathComponent("cycle", isDirectory: true)
+        try FileManager.default.createDirectory(at: cycleRoot, withIntermediateDirectories: true)
+        let linkA = cycleRoot.appendingPathComponent("a")
+        let linkB = cycleRoot.appendingPathComponent("b")
+        try FileManager.default.createSymbolicLink(at: linkA, withDestinationURL: linkB)
+        try FileManager.default.createSymbolicLink(at: linkB, withDestinationURL: linkA)
+        let cycleStore = CaptureStagingStore(rootURL: linkA.appendingPathComponent("store", isDirectory: true))
+        XCTAssertThrowsError(try cycleStore.receipt(id: UUID().uuidString.lowercased())) { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .ELOOP)
+        }
+
+        if geteuid() != 0 {
+            try fixture.staging.prepare()
+            let readyURL = fixture.staging.rootURL.appendingPathComponent("ready", isDirectory: true)
+            XCTAssertEqual(chmod(readyURL.path, 0o000), 0)
+            defer { _ = chmod(readyURL.path, 0o755) }
+            XCTAssertThrowsError(try fixture.staging.receipt(id: UUID().uuidString.lowercased())) { error in
+                XCTAssertEqual((error as? POSIXError)?.code, .EACCES)
+            }
+        }
     }
 
     private func waitFor(_ condition: @MainActor () -> Bool) async throws {

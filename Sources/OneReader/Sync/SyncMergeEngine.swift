@@ -1,7 +1,13 @@
 import Foundation
 import GRDB
+import OSLog
 
 struct SyncMergeEngine: Sendable {
+    private static let logger = Logger(
+        subsystem: "io.github.zzqDeco.OneReader",
+        category: "SyncMergeEngine"
+    )
+
     let database: LibraryDatabase
     let blobArchiver: SnapshotBlobArchiver
 
@@ -96,6 +102,48 @@ struct SyncMergeEngine: Sendable {
         let orderedDeletes = batch.deletes.sorted { lhs, rhs in
             lhs.key.type.applyOrder > rhs.key.type.applyOrder
         }
+
+        // Pre-verify any local managed snapshot blobs outside the SQLite write lock so
+        // SHA-256 hashing of large containers never stalls DB writers/readers.
+        var preverifiedDigests = Set(installedBlobEnvelopes.map(\.1.digest))
+        var candidateBlobDigests = Set<String>()
+        var referencedSnapshotIDs = Set<String>()
+        for envelope in orderedUpserts where !envelope.isDeleted {
+            switch envelope.payload {
+            case .snapshot(let snapshot)? where SnapshotBlobArchiver.isValidHexDigest(snapshot.digest):
+                candidateBlobDigests.insert(snapshot.digest)
+            case .source(let source)? where source.managedState != .removed:
+                if let snapshotID = source.latestSnapshotID {
+                    referencedSnapshotIDs.insert(snapshotID)
+                }
+            default:
+                break
+            }
+        }
+        if !referencedSnapshotIDs.isEmpty {
+            let snapshotIDsToLookup = referencedSnapshotIDs
+            let existingDigests: [String] = try database.pool.read { db in
+                var digests: [String] = []
+                for snapshotID in snapshotIDsToLookup {
+                    if let digest = try String.fetchOne(
+                        db,
+                        sql: "SELECT digest FROM snapshots WHERE id = ?",
+                        arguments: [snapshotID]
+                    ) {
+                        digests.append(digest)
+                    }
+                }
+                return digests
+            }
+            candidateBlobDigests.formUnion(existingDigests)
+        }
+        for digest in candidateBlobDigests where !preverifiedDigests.contains(digest) {
+            if SnapshotBlobArchiver.isValidHexDigest(digest),
+               blobArchiver.hasVerifiedLocalBlob(digest: digest) {
+                preverifiedDigests.insert(digest)
+            }
+        }
+        let verifiedLocalBlobDigests = preverifiedDigests
 
         try database.pool.write { db in
             let localDeviceID = try LibraryDatabase.syncDeviceID(in: db)
@@ -215,6 +263,7 @@ struct SyncMergeEngine: Sendable {
                     envelope: envelope,
                     payload: payload,
                     localDeviceID: localDeviceID,
+                    verifiedLocalBlobDigests: verifiedLocalBlobDigests,
                     tagIDRemap: &tagIDRemap,
                     upsertedCanonicalTagLinks: &batchUpsertedCanonicalTagLinks,
                     in: db,
@@ -376,6 +425,7 @@ struct SyncMergeEngine: Sendable {
         envelope: SyncEnvelope,
         payload: SyncPayload,
         localDeviceID: String,
+        verifiedLocalBlobDigests: Set<String>,
         tagIDRemap: inout [String: String],
         upsertedCanonicalTagLinks: inout Set<String>,
         in db: Database,
@@ -493,7 +543,7 @@ struct SyncMergeEngine: Sendable {
                 sql: "SELECT digest FROM snapshots WHERE id = ?",
                 arguments: [snapshotID]
                ),
-               blobArchiver.hasVerifiedLocalBlob(digest: digest) {
+               verifiedLocalBlobDigests.contains(digest) {
                 effectiveManagedState = source.managedState
             } else {
                 effectiveManagedState = .processing
@@ -601,7 +651,7 @@ struct SyncMergeEngine: Sendable {
             }
 
             let canonicalPath = try SnapshotBlobArchiver.canonicalManagedRelativePath(forDigest: snapshot.digest)
-            let hasLocalBlob = blobArchiver.hasVerifiedLocalBlob(digest: snapshot.digest)
+            let hasLocalBlob = verifiedLocalBlobDigests.contains(snapshot.digest)
 
             try db.execute(
                 sql: """
@@ -789,7 +839,21 @@ struct SyncMergeEngine: Sendable {
                 arguments: [progressPayload.spaceID]
             ) {
                 let data: Data = existingRow["payload_json"]
-                localProgress = try? LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: data)
+                do {
+                    localProgress = try LibraryDatabase.syncJSONDecoder.decode(ReadingProgress.self, from: data)
+                } catch {
+                    Self.logger.error(
+                        "Failed to decode local ReadingProgress for space \(progressPayload.spaceID, privacy: .public); preserving local row without overwriting: \(error.localizedDescription, privacy: .public)"
+                    )
+                    result.errors.append(
+                        LibraryDatabaseError.corruptValue(
+                            table: "reading_progress",
+                            column: "payload_json",
+                            value: progressPayload.spaceID
+                        ).localizedDescription
+                    )
+                    return .skipped
+                }
             } else {
                 localProgress = nil
             }
@@ -1272,14 +1336,14 @@ struct SyncMergeEngine: Sendable {
                         in: db
                     ) != nil
                     let aliasTagWasDeleted = batchDeletedTagIDs.contains(tagID) || hasTagTombstone
-                    let canonicalHasActiveOrNewerVersion: Bool = {
-                        if let version = try? LibraryDatabase.syncRecordVersion(for: canonicalLinkKey, in: db) {
-                            return version.updatedAt.timeIntervalSince1970
-                                >= tombstone.deletedAt.timeIntervalSince1970 - 0.0005
-                        }
-                        return false
-                    }()
-                    let canonicalHasPendingLocalUpsert = (try? Bool.fetchOne(
+                    let canonicalHasActiveOrNewerVersion: Bool
+                    if let version = try LibraryDatabase.syncRecordVersion(for: canonicalLinkKey, in: db) {
+                        canonicalHasActiveOrNewerVersion = SyncDateCoding.microseconds(from: version.updatedAt)
+                            >= SyncDateCoding.microseconds(from: tombstone.deletedAt)
+                    } else {
+                        canonicalHasActiveOrNewerVersion = false
+                    }
+                    let canonicalHasPendingLocalUpsert = try Bool.fetchOne(
                         db,
                         sql: """
                             SELECT EXISTS(
@@ -1292,7 +1356,7 @@ struct SyncMergeEngine: Sendable {
                             canonicalLinkID,
                             SyncChangeKind.upsert.rawValue,
                         ]
-                    )) == true
+                    ) ?? true
                     if !upsertedInBatch
                         && !aliasTagWasDeleted
                         && !canonicalHasActiveOrNewerVersion
