@@ -408,22 +408,11 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                     if let serverRecord = error.serverRecord {
                         do {
                             let envelope = try CloudKitRecordCodec.decode(record: serverRecord)
+                            // Reconcile all server conflicts (including retained soft-delete records
+                            // colliding with pending upserts or deletes) atomically via
+                            // `SyncMergeEngine.apply` below so `systemFields` are preserved and newer
+                            // local upserts/tombstones win before re-enqueueing.
                             serverConflictEnvelopes.append(envelope)
-                            if let key = try? CloudKitRecordCodec.key(from: recordID),
-                               (try? database.pendingSyncChange(for: key))?.changeKind == .delete,
-                               let systemFields = envelope.systemFields {
-                                let tombstone = try? database.syncTombstone(for: key)
-                                let existing = try? database.syncRecordVersion(for: key)
-                                try? database.saveSyncRecordVersion(
-                                    SyncRecordVersion(
-                                        key: key,
-                                        updatedAt: tombstone?.deletedAt ?? existing?.updatedAt ?? envelope.updatedAt,
-                                        deviceID: tombstone?.deviceID ?? existing?.deviceID ?? envelope.modifiedByDeviceID,
-                                        contentHash: existing?.contentHash ?? "",
-                                        systemFields: systemFields
-                                    )
-                                )
-                            }
                         } catch let decodeError {
                             let message = "解析冲突的服务端 CloudKit 记录失败（\(recordID.recordName)）：\(decodeError.localizedDescription)"
                             Self.logger.error("\(message, privacy: .public)")

@@ -2542,6 +2542,234 @@ final class CloudKitSyncTests: XCTestCase {
         let roundTripped = try JSONDecoder.translation.decode(DateBox.self, from: reencoded)
         XCTAssertEqual(roundTripped.timestamp.timeIntervalSince1970, fractional.timestamp.timeIntervalSince1970, accuracy: 0.000_001)
     }
+
+    func testSoftDeletePreservesServerSystemFieldsForSubsequentTagLinkReadd() async throws {
+        let (db, lib) = try makeTestLibrary(name: "soft-delete-sf")
+        try db.setCloudSyncEnabled(true)
+        let dir = try makeTempDir(prefix: "soft-delete-sf")
+        let doc = try makeFile(in: dir, name: "a.md", contents: "# A\nBody")
+        let imp = try await lib.importLocalSource(at: doc)
+        let t1 = Date.now.addingTimeInterval(-30)
+        let t2 = Date.now.addingTimeInterval(-10)
+        let sf1 = Data("ck-system-fields-v1".utf8)
+        let sf2 = Data("ck-system-fields-v2-deleted".utf8)
+        let ann = Annotation(
+            id: "ann-sd-1",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .note,
+            locator: Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"]),
+            anchorState: .current,
+            selectedText: nil,
+            note: "note",
+            color: nil,
+            createdAt: t1,
+            updatedAt: t1
+        )
+        try db.saveAnnotation(ann)
+        let tagID = try await db.createNotesTag(name: "sync-tag")
+        let linkKey = SyncRecordKey(
+            type: .annotationTagLink,
+            recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: tagID)
+        )
+        try await db.pool.write { database in
+            try database.execute(
+                sql: "INSERT INTO annotation_tag_links (annotation_id, tag_id) VALUES (?, ?)",
+                arguments: [ann.id, tagID]
+            )
+            try LibraryDatabase.saveSyncRecordVersion(
+                SyncRecordVersion(key: linkKey, updatedAt: t1, deviceID: "dev-a", contentHash: "h1", systemFields: sf1),
+                in: database
+            )
+        }
+
+        let engine = SyncMergeEngine(database: db)
+        let deleteResult = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: linkKey,
+                updatedAt: t2,
+                modifiedByDeviceID: "dev-b",
+                isDeleted: true,
+                payload: nil,
+                systemFields: sf2
+            )
+        ]))
+        XCTAssertEqual(deleteResult.appliedCount, 1)
+        let linkExistsAfterDelete = try await db.pool.read { database in
+            try Bool.fetchOne(
+                database,
+                sql: "SELECT EXISTS(SELECT 1 FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?)",
+                arguments: [ann.id, tagID]
+            ) == true
+        }
+        XCTAssertFalse(linkExistsAfterDelete)
+        let savedVersion = try XCTUnwrap(try db.syncRecordVersion(for: linkKey))
+        XCTAssertEqual(savedVersion.systemFields, sf2)
+        XCTAssertEqual(savedVersion.contentHash, "")
+
+        // Re-adding the tag link must pick up `sf2` on the outgoing envelope so CloudKit accepts overwrite.
+        try await db.editNote(id: ann.id, expectedUpdatedAt: t1, note: "note", tagIDs: [tagID])
+        let outgoing = try XCTUnwrap(try db.buildOutgoingSyncEnvelope(for: linkKey))
+        XCTAssertEqual(outgoing.systemFields, sf2)
+        XCTAssertFalse(outgoing.isDeleted)
+    }
+
+    func testReplayingOlderSoftDeletePreservesNewerPendingTagLinkUpsertAndRefreshesSystemFields() async throws {
+        let (db, lib) = try makeTestLibrary(name: "soft-delete-race")
+        try db.setCloudSyncEnabled(true)
+        let dir = try makeTempDir(prefix: "soft-delete-race")
+        let doc = try makeFile(in: dir, name: "a.md", contents: "# A\nBody")
+        let imp = try await lib.importLocalSource(at: doc)
+        let t1 = Date.now.addingTimeInterval(-30)
+        let t2 = Date.now.addingTimeInterval(-10)
+        let sf1 = Data("ck-system-fields-stale".utf8)
+        let sf2 = Data("ck-system-fields-soft-delete".utf8)
+        let ann = Annotation(
+            id: "ann-race-1",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .note,
+            locator: Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"]),
+            anchorState: .current,
+            selectedText: nil,
+            note: "note",
+            color: nil,
+            createdAt: t1,
+            updatedAt: t1
+        )
+        try db.saveAnnotation(ann)
+        let tagID = try await db.createNotesTag(name: "race-tag")
+        let linkKey = SyncRecordKey(
+            type: .annotationTagLink,
+            recordID: SyncRecordKey.tagLinkID(annotationID: ann.id, tagID: tagID)
+        )
+        try db.saveSyncRecordVersion(
+            SyncRecordVersion(key: linkKey, updatedAt: t1, deviceID: "dev-a", contentHash: "h1", systemFields: sf1)
+        )
+
+        // Device A re-adds the tag link at t3 (~now > t2) while holding stale `sf1`.
+        try await db.editNote(id: ann.id, expectedUpdatedAt: t1, note: "note", tagIDs: [tagID])
+
+        // Replaying the server's older soft-delete (from `serverRecordChanged`) must keep the link
+        // and pending upsert, and refresh `systemFields` to `sf2` for retry.
+        let engine = SyncMergeEngine(database: db)
+        let replay = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: linkKey,
+                updatedAt: t2,
+                modifiedByDeviceID: "dev-b",
+                isDeleted: true,
+                payload: nil,
+                systemFields: sf2
+            )
+        ]))
+        XCTAssertEqual(replay.conflictsResolved, 1)
+        XCTAssertEqual(replay.skippedCount, 1)
+        let linkStillExists = try await db.pool.read { database in
+            try Bool.fetchOne(
+                database,
+                sql: "SELECT EXISTS(SELECT 1 FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?)",
+                arguments: [ann.id, tagID]
+            ) == true
+        }
+        XCTAssertTrue(linkStillExists)
+        XCTAssertEqual(try db.pendingSyncChange(for: linkKey)?.changeKind, .upsert)
+        XCTAssertNil(try db.syncTombstone(for: linkKey))
+        XCTAssertEqual(try db.syncRecordVersion(for: linkKey)?.systemFields, sf2)
+        XCTAssertEqual(try db.buildOutgoingSyncEnvelope(for: linkKey)?.systemFields, sf2)
+
+        // Conversely, a backfill-enqueued pending upsert (enqueued_at = now, entity updated_at = t1 < t2)
+        // must NOT resurrect a record deleted at t2, and must still save `sf2`.
+        let staleTagID = try await db.createNotesTag(name: "stale-tag")
+        let staleAnn = Annotation(
+            id: "ann-stale-1",
+            spaceID: imp.space.id,
+            sourceID: imp.source.id,
+            snapshotID: imp.snapshot.id,
+            kind: .note,
+            locator: Locator(sourceID: imp.source.id, snapshotID: imp.snapshot.id, adapterID: "markdown", payload: ["startLine": "1"]),
+            anchorState: .current,
+            selectedText: nil,
+            note: "stale",
+            color: nil,
+            createdAt: t1,
+            updatedAt: t1
+        )
+        try db.saveAnnotation(staleAnn)
+        let staleKey = SyncRecordKey(
+            type: .annotationTagLink,
+            recordID: SyncRecordKey.tagLinkID(annotationID: staleAnn.id, tagID: staleTagID)
+        )
+        try await db.pool.write { database in
+            try database.execute(
+                sql: "INSERT INTO annotation_tag_links (annotation_id, tag_id) VALUES (?, ?)",
+                arguments: [staleAnn.id, staleTagID]
+            )
+            try LibraryDatabase.enqueuePendingSyncChange(in: database, key: staleKey, kind: .upsert, at: .now)
+        }
+        let staleReplay = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: staleKey,
+                updatedAt: t2,
+                modifiedByDeviceID: "dev-b",
+                isDeleted: true,
+                payload: nil,
+                systemFields: sf2
+            )
+        ]))
+        XCTAssertEqual(staleReplay.appliedCount, 1)
+        XCTAssertNil(try db.pendingSyncChange(for: staleKey))
+        XCTAssertEqual(try db.syncRecordVersion(for: staleKey)?.systemFields, sf2)
+    }
+
+    func testNewerLocalTombstonePreservesServerSystemFieldsAgainstOlderUpsertAndSoftDelete() async throws {
+        let (db, lib) = try makeTestLibrary(name: "tombstone-sf")
+        try db.setCloudSyncEnabled(true)
+        let dir = try makeTempDir(prefix: "tombstone-sf")
+        let doc = try makeFile(in: dir, name: "a.md", contents: "# A\nBody")
+        let imp = try await lib.importLocalSource(at: doc)
+        let t1 = Date.now.addingTimeInterval(-30)
+        let t2 = Date.now.addingTimeInterval(-20)
+        let t3 = Date.now.addingTimeInterval(-5)
+        let sfUpsert = Data("ck-sf-older-upsert".utf8)
+        let sfDelete = Data("ck-sf-older-delete".utf8)
+        let key = SyncRecordKey(type: .readingSpace, recordID: imp.space.id)
+
+        try await db.pool.write { database in
+            try LibraryDatabase.recordLocalSyncDelete(in: database, key: key, at: t3)
+        }
+
+        let engine = SyncMergeEngine(database: db)
+        let upsertConflict = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: key,
+                updatedAt: t1,
+                modifiedByDeviceID: "dev-b",
+                payload: .readingSpace(imp.space),
+                systemFields: sfUpsert
+            )
+        ]))
+        XCTAssertEqual(upsertConflict.skippedCount, 1)
+        XCTAssertEqual(try db.pendingSyncChange(for: key)?.changeKind, .delete)
+        XCTAssertEqual(try db.syncRecordVersion(for: key)?.systemFields, sfUpsert)
+
+        let deleteConflict = try engine.apply(batch: SyncRemoteBatch(upserts: [
+            SyncEnvelope(
+                key: key,
+                updatedAt: t2,
+                modifiedByDeviceID: "dev-b",
+                isDeleted: true,
+                payload: nil,
+                systemFields: sfDelete
+            )
+        ]))
+        XCTAssertEqual(deleteConflict.skippedCount, 1)
+        XCTAssertEqual(try db.pendingSyncChange(for: key)?.changeKind, .delete)
+        XCTAssertEqual(try db.syncTombstone(for: key)?.deletedAt.timeIntervalSince1970 ?? 0, t3.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(try db.syncRecordVersion(for: key)?.systemFields, sfDelete)
+    }
 }
 
 private actor CountingStartTestTransport: CloudSyncTransport {

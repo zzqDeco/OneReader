@@ -384,14 +384,100 @@ extension LibraryDatabase {
 
     func pendingSyncChange(for key: SyncRecordKey) throws -> SyncPendingChange? {
         try pool.read { db in
-            guard let row = try Row.fetchOne(
+            try Self.pendingSyncChange(for: key, in: db)
+        }
+    }
+
+    static func pendingSyncChange(for key: SyncRecordKey, in db: Database) throws -> SyncPendingChange? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT * FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
+            arguments: [key.type.rawValue, key.recordID]
+        ) else {
+            return nil
+        }
+        return Self.decodePendingSyncChange(row)
+    }
+
+    /// Returns the canonical local record timestamp matching `buildOutgoingSyncEnvelope(for:)`,
+    /// or `nil` when the record does not exist locally (or is removed / a content-addressed blob).
+    static func localRecordUpdatedAt(for key: SyncRecordKey, in db: Database) throws -> Date? {
+        switch key.type {
+        case .readingSpace:
+            return try Date.fetchOne(
                 db,
-                sql: "SELECT * FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
-                arguments: [key.type.rawValue, key.recordID]
-            ) else {
+                sql: "SELECT updated_at FROM reading_spaces WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .source:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM sources WHERE id = ? AND managed_state != 'removed'",
+                arguments: [key.recordID]
+            )
+        case .snapshot:
+            return try Date.fetchOne(
+                db,
+                sql: """
+                    SELECT sn.observed_at FROM snapshots sn
+                    JOIN sources s ON s.id = sn.source_id
+                    WHERE sn.id = ? AND s.managed_state != 'removed'
+                    """,
+                arguments: [key.recordID]
+            )
+        case .snapshotBlob:
+            return nil
+        case .spaceSource:
+            guard let (spaceID, sourceID) = SyncRecordKey.parseSpaceSourceID(key.recordID) else {
                 return nil
             }
-            return Self.decodePendingSyncChange(row)
+            return try Date.fetchOne(
+                db,
+                sql: """
+                    SELECT ss.added_at FROM space_sources ss
+                    JOIN sources s ON s.id = ss.source_id
+                    WHERE ss.space_id = ? AND ss.source_id = ? AND s.managed_state != 'removed'
+                    """,
+                arguments: [spaceID, sourceID]
+            )
+        case .readingProgress:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM reading_progress WHERE space_id = ?",
+                arguments: [key.recordID]
+            )
+        case .readingHistory:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT opened_at FROM reading_history WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .annotation:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM annotations WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .annotationTag:
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT COALESCE(updated_at, created_at) FROM annotation_tags WHERE id = ?",
+                arguments: [key.recordID]
+            )
+        case .annotationTagLink:
+            guard let (annotationID, tagID) = SyncRecordKey.parseTagLinkID(key.recordID),
+                  try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM annotation_tag_links WHERE annotation_id = ? AND tag_id = ?)",
+                    arguments: [annotationID, tagID]
+                  ) == true else {
+                return nil
+            }
+            return try Date.fetchOne(
+                db,
+                sql: "SELECT updated_at FROM annotations WHERE id = ?",
+                arguments: [annotationID]
+            )
         }
     }
 

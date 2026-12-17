@@ -228,6 +228,8 @@ struct SyncMergeEngine: Sendable {
                     )
                     try applyDelete(
                         tombstone,
+                        remoteSystemFields: envelope.systemFields,
+                        localDeviceID: localDeviceID,
                         upsertedCanonicalTagLinks: batchUpsertedCanonicalTagLinks,
                         batchDeletedTagIDs: batchDeletedTagIDs,
                         in: db,
@@ -254,6 +256,19 @@ struct SyncMergeEngine: Sendable {
                     than: envelope.updatedAt,
                     existingDeviceID: envelope.modifiedByDeviceID
                    ) {
+                    if let systemFields = envelope.systemFields {
+                        let existing = try LibraryDatabase.syncRecordVersion(for: envelope.key, in: db)
+                        try LibraryDatabase.saveSyncRecordVersion(
+                            SyncRecordVersion(
+                                key: envelope.key,
+                                updatedAt: tombstone.deletedAt,
+                                deviceID: tombstone.deviceID,
+                                contentHash: existing?.contentHash ?? "",
+                                systemFields: systemFields
+                            ),
+                            in: db
+                        )
+                    }
                     result.skippedCount += 1
                     resolvedDeferredKeys.append(envelope.key)
                     continue
@@ -295,6 +310,8 @@ struct SyncMergeEngine: Sendable {
             for tombstone in orderedDeletes {
                 try applyDelete(
                     tombstone,
+                    remoteSystemFields: nil,
+                    localDeviceID: localDeviceID,
                     upsertedCanonicalTagLinks: batchUpsertedCanonicalTagLinks,
                     batchDeletedTagIDs: batchDeletedTagIDs,
                     in: db,
@@ -531,6 +548,8 @@ struct SyncMergeEngine: Sendable {
             if source.managedState == .removed {
                 try applyDelete(
                     SyncTombstone(key: envelope.key, deletedAt: envelope.updatedAt, deviceID: envelope.modifiedByDeviceID),
+                    remoteSystemFields: envelope.systemFields,
+                    localDeviceID: localDeviceID,
                     in: db,
                     result: &result
                 )
@@ -1291,23 +1310,101 @@ struct SyncMergeEngine: Sendable {
 
     private func applyDelete(
         _ tombstone: SyncTombstone,
+        remoteSystemFields: Data? = nil,
+        localDeviceID: String,
         upsertedCanonicalTagLinks: Set<String> = [],
         batchDeletedTagIDs: Set<String> = [],
         in db: Database,
         result: inout SyncApplyResult
     ) throws {
-        if let version = try LibraryDatabase.syncRecordVersion(for: tombstone.key, in: db),
+        let existingVersion = try LibraryDatabase.syncRecordVersion(for: tombstone.key, in: db)
+
+        // Reconcile any newer pending local upsert (e.g., an offline edit or re-added
+        // annotation-tag link that raced a retained remote soft-delete) before replaying
+        // the tombstone, while refreshing `systemFields` so the retry overwrites CloudKit.
+        if let pending = try LibraryDatabase.pendingSyncChange(for: tombstone.key, in: db),
+           pending.changeKind == .upsert,
+           let localUpdatedAt = try LibraryDatabase.localRecordUpdatedAt(for: tombstone.key, in: db),
+           SyncEnvelope.isNewer(
+            candidateDate: localUpdatedAt,
+            candidateDeviceID: localDeviceID,
+            than: tombstone.deletedAt,
+            existingDeviceID: tombstone.deviceID
+           ) {
+            try preserveLocalWinner(
+                key: tombstone.key,
+                localUpdatedAt: localUpdatedAt,
+                localDeviceID: localDeviceID,
+                remoteSystemFields: remoteSystemFields,
+                in: db,
+                result: &result
+            )
+            result.skippedCount += 1
+            return
+        }
+
+        if let localTombstone = try LibraryDatabase.syncTombstone(for: tombstone.key, in: db),
+           SyncEnvelope.isNewer(
+            candidateDate: localTombstone.deletedAt,
+            candidateDeviceID: localTombstone.deviceID,
+            than: tombstone.deletedAt,
+            existingDeviceID: tombstone.deviceID
+           ) {
+            if let remoteSystemFields {
+                try LibraryDatabase.saveSyncRecordVersion(
+                    SyncRecordVersion(
+                        key: tombstone.key,
+                        updatedAt: localTombstone.deletedAt,
+                        deviceID: localTombstone.deviceID,
+                        contentHash: existingVersion?.contentHash ?? "",
+                        systemFields: remoteSystemFields
+                    ),
+                    in: db
+                )
+            }
+            result.skippedCount += 1
+            return
+        }
+
+        if let version = existingVersion,
            SyncEnvelope.isNewer(
             candidateDate: version.updatedAt,
             candidateDeviceID: version.deviceID,
             than: tombstone.deletedAt,
             existingDeviceID: tombstone.deviceID
            ) {
+            if let remoteSystemFields {
+                try LibraryDatabase.saveSyncRecordVersion(
+                    SyncRecordVersion(
+                        key: version.key,
+                        updatedAt: version.updatedAt,
+                        deviceID: version.deviceID,
+                        contentHash: version.contentHash,
+                        systemFields: remoteSystemFields
+                    ),
+                    in: db
+                )
+            }
             result.skippedCount += 1
             return
         }
 
         try LibraryDatabase.saveSyncTombstone(tombstone, in: db)
+        if let remoteSystemFields {
+            // Preserve the CloudKit change tag of the retained soft-delete record so a
+            // subsequent re-add (such as re-attaching a tag link) overwrites cleanly.
+            // Use an empty `contentHash` so a live upsert can never be skipped as identical.
+            try LibraryDatabase.saveSyncRecordVersion(
+                SyncRecordVersion(
+                    key: tombstone.key,
+                    updatedAt: tombstone.deletedAt,
+                    deviceID: tombstone.deviceID,
+                    contentHash: "",
+                    systemFields: remoteSystemFields
+                ),
+                in: db
+            )
+        }
         try db.execute(
             sql: "DELETE FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
             arguments: [tombstone.key.type.rawValue, tombstone.key.recordID]
