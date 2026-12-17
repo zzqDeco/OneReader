@@ -120,7 +120,7 @@ Visual and performance evidence is local-only under `.onereader/acceptance/`:
 - `ui-redesign-iphone-exact-c6dc636.png` is a 1,284 x 2,778 physical-device
   screenshot captured directly by Xcode 27 after the exact branch head was
   Apple Development signed, installed, launched, and observed alive on the same
-  paired iPhone 13 Pro Max. Version 0.3.1 (4), Team `92ULR275Z5`, and the arm64
+  paired iPhone 13 Pro Max. Version 0.3.1 (4), the local Personal Team (redacted), and the arm64
   iPhoneOS signature were independently inspected.
 
 The real `WKWebView` tests cover exact capture/reload/restore, a delayed outgoing

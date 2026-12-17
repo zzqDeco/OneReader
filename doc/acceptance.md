@@ -376,8 +376,8 @@ a build gate only and does not substitute for the physical-device record.
 
 On 2026-09-04, branch head `c6dc636` was built for `generic/platform=iOS` with
 Xcode 27 beta 6 as a thin arm64 iPhoneOS application. Version 0.3.1 (4) passed
-strict on-disk signature verification with Apple Development identity
-`FPLS2UYBK7` and Team `92ULR275Z5`. It was installed over the existing
+strict on-disk signature verification with a local Apple Development signing
+identity and Personal Team (identifiers redacted). It was installed over the existing
 `io.github.zzqDeco.OneReader` application on the paired iPhone 13 Pro Max,
 launched successfully, and its process remained present on a later device
 process query. Xcode 27 `devicectl device capture screenshot` then produced the

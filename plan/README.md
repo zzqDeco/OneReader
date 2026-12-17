@@ -17,7 +17,8 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 
 | Document | Purpose | Status |
 | --- | --- | --- |
-| [v0.5.0 release](release-v0.5.0.plan.md) | Version 0.5.0 (8) release preparation, macOS & physical iPhone acceptance, and first immutable `release/v0.5.0` archive publication | Active |
+| [P0 audit remediation](p0-audit-remediation.plan.md) | Fix high-severity correctness, overly defensive network/adapter/agent, packaging, and privacy-redaction findings from the post-v0.5.0 audit | Active |
+| [v0.5.0 release](release-v0.5.0.plan.md) | Version 0.5.0 (8) release preparation, macOS & physical iPhone acceptance, and first immutable `release/v0.5.0` archive publication | Delivered |
 | [Trunk-based main and release archives](trunk-based-release-workflow.plan.md) | Retire `dev`, enforce linear-history `main` PRs, and switch releases to immutable `release/vX.Y.Z` archive branches | Delivered |
 | [Native CloudKit sync](cloudkit-sync.plan.md) | Native `CKSyncEngine` cross-device full-library sync, Schema v15, SHA-256 blob assets, deterministic merge, and entitlement-safe UI | Delivered |
 | [v0.4.0 release](release-v0.4.0.plan.md) | Version 0.4.0 (7) release preparation, physical iPhone & macOS acceptance, protected promotion, and asset verification | Delivered |
