@@ -39,8 +39,23 @@ extension AppModel {
 
     func renameSource(_ sourceID: String, displayName: String) {
         guard let database else { return }
+        let previousName = source(id: sourceID)?.displayName
         do {
             try database.renameSource(id: sourceID, displayName: displayName)
+            let containingSpaces = try database.spaceIDs(containing: sourceID)
+            if containingSpaces.count == 1,
+               let soleSpaceID = containingSpaces.first,
+               sourceIDs(in: soleSpaceID) == [sourceID],
+               let space = spaces.first(where: { $0.id == soleSpaceID }),
+               let previousName {
+                let previousStem = (previousName as NSString).deletingPathExtension
+                if space.title == previousName || (!previousStem.isEmpty && space.title == previousStem) {
+                    let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        try database.renameSpace(id: soleSpaceID, title: trimmed)
+                    }
+                }
+            }
             try reloadLibraryState(preservingSelection: true)
             sourcePendingRename = nil
             notesCenter?.invalidate()

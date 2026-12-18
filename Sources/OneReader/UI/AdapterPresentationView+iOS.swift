@@ -17,6 +17,8 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
     let onSelectionChange: (ReaderSelection?) -> Void
     let onPositionChange: (ReadingPositionUpdate) -> Void
     var highlights: [Annotation] = []
+    var clearSelectionToken = UUID()
+    var onHighlightTap: ((String) -> Void)? = nil
 
     private var isCode: Bool { kind == .code }
 
@@ -51,6 +53,9 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
         textView.adjustsFontForContentSizeCategory = true
         textView.accessibilityLabel = isCode ? "代码阅读内容" : "文本阅读内容"
         textView.accessibilityIdentifier = isCode ? "reader-code-view" : "reader-text-view"
+        textView.onHighlightTap = onHighlightTap
+        textView.installHighlightTapIfNeeded()
+        context.coordinator.appliedClearSelectionToken = clearSelectionToken
         context.coordinator.observeCaptureRequests(for: textView)
         apply(to: textView, coordinator: context.coordinator)
         return textView
@@ -59,6 +64,13 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
     func updateUIView(_ textView: ReaderTextView, context: Context) {
         context.coordinator.parent = self
         textView.displaysCode = isCode
+        textView.onHighlightTap = onHighlightTap
+        if context.coordinator.appliedClearSelectionToken != clearSelectionToken {
+            context.coordinator.appliedClearSelectionToken = clearSelectionToken
+            if textView.selectedRange.length > 0 {
+                textView.selectedTextRange = nil
+            }
+        }
         apply(to: textView, coordinator: context.coordinator)
         textView.setNeedsLayout()
     }
@@ -83,6 +95,8 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
             contentIdentity,
             String(preferences.fontSize),
             String(preferences.lineSpacing),
+            String(Int(preferences.lineWidth.rounded())),
+            preferences.fontFamily.rawValue,
             preferences.theme.rawValue,
             resourceRootURL?.standardizedFileURL.path ?? "",
             documentBaseURL?.standardizedFileURL.path ?? "",
@@ -97,7 +111,7 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
                     ofSize: max(10, preferences.fontSize - 2),
                     weight: .regular
                 )
-                : readerSerifFont(ofSize: preferences.fontSize)
+                : readerProseFont(ofSize: preferences.fontSize)
             let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: baseFont)
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineSpacing = preferences.lineSpacing
@@ -106,6 +120,7 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
                 var renderer = NativeMarkdownRenderer(
                     fontSize: font.pointSize,
                     lineSpacing: preferences.lineSpacing,
+                    fontFamily: preferences.fontFamily,
                     resourceRootURL: resourceRootURL,
                     documentBaseURL: documentBaseURL,
                     maximumImageWidth: maximumImageWidth
@@ -181,10 +196,17 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
         )
     }
 
-    private func readerSerifFont(ofSize size: CGFloat) -> UIFont {
-        let system = UIFont.systemFont(ofSize: size)
-        guard let descriptor = system.fontDescriptor.withDesign(.serif) else { return system }
-        return UIFont(descriptor: descriptor, size: size)
+    private func readerProseFont(ofSize size: CGFloat) -> UIFont {
+        switch preferences.fontFamily {
+        case .monospaced:
+            return UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        case .sansSerif:
+            return UIFont.systemFont(ofSize: size)
+        case .serif:
+            let system = UIFont.systemFont(ofSize: size)
+            guard let descriptor = system.fontDescriptor.withDesign(.serif) else { return system }
+            return UIFont(descriptor: descriptor, size: size)
+        }
     }
 
     private func applyAnchor(to textView: ReaderTextView, coordinator: Coordinator) {
@@ -287,6 +309,7 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
         var baseRenderedString: NSAttributedString?
         var highlightsSignature: String?
         var appliedHighlightRanges: [NSRange] = []
+        var appliedClearSelectionToken: UUID?
         var isApplyingAnchor = false
         var isApplyingContent = false
         private var lastPositionSignature: String?
@@ -763,8 +786,53 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
 }
 
 final class ReaderTextView: UITextView {
+    private final class SimultaneousTapDelegate: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool { true }
+    }
+
     var pendingAnchor: ((ReaderTextView) -> Void)?
+    var onHighlightTap: ((String) -> Void)?
+    private let highlightTapDelegate = SimultaneousTapDelegate()
+    private var highlightTapInstalled = false
     private var anchorScheduled = false
+
+    func installHighlightTapIfNeeded() {
+        guard !highlightTapInstalled else { return }
+        highlightTapInstalled = true
+        let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleHighlightTap(_:)))
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = highlightTapDelegate
+        addGestureRecognizer(recognizer)
+    }
+
+    @objc private func handleHighlightTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended,
+              selectedRange.length == 0,
+              textStorage.length > 0 else { return }
+        var point = recognizer.location(in: self)
+        point.x -= textContainerInset.left
+        point.y -= textContainerInset.top
+        var fraction: CGFloat = 0
+        let glyphIndex = layoutManager.glyphIndex(
+            for: point,
+            in: textContainer,
+            fractionOfDistanceThroughGlyph: &fraction
+        )
+        guard glyphIndex < layoutManager.numberOfGlyphs else { return }
+        let glyphRect = layoutManager.boundingRect(
+            forGlyphRange: NSRange(location: glyphIndex, length: 1),
+            in: textContainer
+        )
+        guard glyphRect.contains(point) else { return }
+        let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+        guard charIndex < textStorage.length,
+              let id = textStorage.attribute(.oneReaderHighlightAnnotationID, at: charIndex, effectiveRange: nil) as? String,
+              !id.isEmpty else { return }
+        onHighlightTap?(id)
+    }
 
     func schedulePendingAnchor() {
         guard pendingAnchor != nil, !anchorScheduled, bounds.width > 0, bounds.height > 0 else { return }
@@ -1005,6 +1073,8 @@ struct ManagedPDFPresentation: UIViewRepresentable {
     var ocrRevision: OCRRevision? = nil
     var ocrTextSelectionEnabled = false
     var highlights: [Annotation] = []
+    var clearSelectionToken = UUID()
+    var onHighlightTap: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -1014,15 +1084,23 @@ struct ManagedPDFPresentation: UIViewRepresentable {
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.backgroundColor = .clear
+        view.onHighlightTap = onHighlightTap
+        view.installHighlightTapIfNeeded()
         view.onViewportLayout = { [weak coordinator = context.coordinator] view in
             coordinator?.updateZoom(in: view)
         }
+        context.coordinator.appliedClearSelectionToken = clearSelectionToken
         context.coordinator.observe(view)
         return view
     }
 
     func updateUIView(_ view: ReadingPDFView, context: Context) {
         context.coordinator.parent = self
+        view.onHighlightTap = onHighlightTap
+        if context.coordinator.appliedClearSelectionToken != clearSelectionToken {
+            context.coordinator.appliedClearSelectionToken = clearSelectionToken
+            view.clearSelection()
+        }
         context.coordinator.ocrOverlay.install(in: view, revision: ocrRevision,
             selectable: ocrTextSelectionEnabled, locator: documentLocator, onSelection: onSelectionChange)
         if context.coordinator.loadedURL != url {
@@ -1117,6 +1195,7 @@ struct ManagedPDFPresentation: UIViewRepresentable {
         var loadedURL: URL?
         var appliedAnchorSignature: String?
         var appliedHighlightsSignature: String?
+        var appliedClearSelectionToken: UUID?
         var isApplyingAnchor = false
         let zoomController = PDFZoomController()
         private var zoomPublishTask: Task<Void, Never>?
@@ -1237,6 +1316,8 @@ struct ControlledWebPresentation: UIViewRepresentable {
     let onSelectionChange: (ReaderSelection?) -> Void
     let onPositionChange: (ReadingPositionUpdate) -> Void
     var highlights: [Annotation] = []
+    var clearSelectionToken = UUID()
+    var onHighlightTap: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -1284,16 +1365,25 @@ struct ControlledWebPresentation: UIViewRepresentable {
         view.isOpaque = false
         view.backgroundColor = .clear
         view.scrollView.backgroundColor = .clear
+        context.coordinator.appliedClearSelectionToken = clearSelectionToken
         context.coordinator.observeCaptureRequests(for: view)
         return view
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
         context.coordinator.parent = self
+        if context.coordinator.appliedClearSelectionToken != clearSelectionToken {
+            context.coordinator.appliedClearSelectionToken = clearSelectionToken
+            view.evaluateJavaScript("window.getSelection()?.removeAllRanges();")
+        }
         context.coordinator.schemeHandler?.updateRootURL(document.baseURL)
         let renderID = [
             document.id,
-            String(describing: preferences),
+            String(preferences.fontSize),
+            String(Int(preferences.lineWidth.rounded())),
+            String(preferences.lineSpacing),
+            preferences.theme.rawValue,
+            preferences.fontFamily.rawValue,
             colorScheme == .dark ? "dark" : "light",
             document.baseURL?.standardizedFileURL.path ?? "",
         ].joined(separator: ":")
@@ -1324,16 +1414,18 @@ struct ControlledWebPresentation: UIViewRepresentable {
 
     private var styledHTML: String {
         let isDark = colorScheme == .dark
-        let foreground = isDark ? "#E8E6E1" : "#22211E"
-        let secondary = isDark ? "#AAA7A0" : "#66625B"
-        let border = isDark ? "#3A3B3C" : "#D8D2C7"
-        let muted = isDark ? "#202224" : "#F1EEE6"
-        let background = isDark ? "#161719" : "#FBFAF6"
+        let isSepia = !isDark && preferences.theme == .sepia
+        let foreground = isDark ? "#E8E6E1" : (isSepia ? "#2F271E" : "#22211E")
+        let secondary = isDark ? "#AAA7A0" : (isSepia ? "#6B5E4E" : "#66625B")
+        let border = isDark ? "#3A3B3C" : (isSepia ? "#D5C7A9" : "#D8D2C7")
+        let muted = isDark ? "#202224" : (isSepia ? "#EAE0C8" : "#F1EEE6")
+        let background = isDark ? "#161719" : (isSepia ? "#F4EDDC" : "#FBFAF6")
+        let fontStack = preferences.fontFamily.cssFontStack
         let style = """
             <style id="onereader-reader-theme">
             :root { color-scheme: \(isDark ? "dark" : "light"); }
             * { box-sizing: border-box; }
-            body { color: \(foreground); background: \(background); font: \(preferences.fontSize)px/\(1.52 + preferences.lineSpacing / 32) ui-serif, Georgia, serif; max-width: \(min(preferences.lineWidth, ReaderTheme.proseMaxWidth))px; margin: 0 auto; padding: 28px 22px 80px; overflow-wrap: anywhere; }
+            body { color: \(foreground); background: \(background); font: \(preferences.fontSize)px/\(1.52 + preferences.lineSpacing / 32) \(fontStack); max-width: \(min(preferences.lineWidth, ReaderTheme.proseMaxWidth))px; margin: 0 auto; padding: 28px 22px 80px; overflow-wrap: anywhere; }
             h1, h2, h3 { line-height: 1.22; letter-spacing: -0.015em; margin: 1.45em 0 .55em; }
             h1:first-child, h2:first-child { margin-top: 0; }
             p, ul, ol { margin: 0 0 1em; }
@@ -1478,8 +1570,37 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 if ((typeof window.__oneReaderAnchorDepth === 'number' && window.__oneReaderAnchorDepth > 0) || window.__oneReaderApplyingAnchor === true) return;
                 const selection = window.getSelection();
                 const text = selection ? selection.toString() : '';
-                const path = selection && selection.rangeCount ? pathFor(selection.getRangeAt(0).startContainer) : '';
-                window.webkit.messageHandlers.oneReaderSelection.postMessage({ text, path });
+                let path = '';
+                let prefix = '';
+                let suffix = '';
+                if (selection && selection.rangeCount && text.trim().length > 0) {
+                  const range = selection.getRangeAt(0);
+                  path = pathFor(range.startContainer);
+                  try {
+                    if (document.body) {
+                      const before = document.createRange();
+                      before.selectNodeContents(document.body);
+                      before.setEnd(range.startContainer, range.startOffset);
+                      prefix = before.toString().slice(-32);
+                      const after = document.createRange();
+                      after.selectNodeContents(document.body);
+                      after.setStart(range.endContainer, range.endOffset);
+                      suffix = after.toString().slice(0, 32);
+                    }
+                  } catch (_) {}
+                }
+                window.webkit.messageHandlers.oneReaderSelection.postMessage({ text, path, prefix, suffix });
+              }, { passive: true });
+              document.addEventListener('click', (event) => {
+                const selection = window.getSelection();
+                if (selection && selection.toString().trim().length > 0) return;
+                const target = event.target && event.target.closest ? event.target.closest('mark[data-onereader-highlight-id]') : null;
+                if (!target) return;
+                const rawIDs = (target.getAttribute('data-onereader-highlight-id') || '').trim();
+                const firstID = rawIDs.split(/\\s+/)[0] || '';
+                if (firstID) {
+                  window.webkit.messageHandlers.oneReaderSelection.postMessage({ highlightID: firstID });
+                }
               }, { passive: true });
             })();
             """
@@ -1551,6 +1672,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
         var pendingAnchorID: String?
         var appliedAnchorID: String?
         var appliedHighlightsSignature: String?
+        var appliedClearSelectionToken: UUID?
         private weak var observedWebView: WKWebView?
         private var lastPath: String?
         private var lastOutlinePath: String?
@@ -1781,13 +1903,19 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 )
                 return
             }
-            guard message.name == Self.selectionHandlerName,
-                  let text = body["text"] as? String,
+            guard message.name == Self.selectionHandlerName else { return }
+            if let highlightID = body["highlightID"] as? String, !highlightID.isEmpty {
+                parent.onHighlightTap?(highlightID)
+                return
+            }
+            guard let text = body["text"] as? String,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 parent.onSelectionChange(nil)
                 return
             }
             let path = body["path"] as? String
+            let prefix = (body["prefix"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let suffix = (body["suffix"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             var payload = parent.document.locator.payload
             if let path, !path.isEmpty { payload["domPath"] = path }
             let locator = Locator(
@@ -1796,7 +1924,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 adapterID: parent.document.locator.adapterID,
                 payload: payload,
                 structuralPath: path ?? parent.document.locator.structuralPath,
-                textQuote: TextQuote(prefix: nil, exact: text, suffix: nil),
+                textQuote: TextQuote(prefix: prefix, exact: text, suffix: suffix),
                 fingerprint: AdapterUtilities.sha256(text)
             )
             parent.onSelectionChange(ReaderSelection(text: text, locator: locator))

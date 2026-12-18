@@ -58,7 +58,7 @@ extension AppModel {
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await openNotesEntry(entry)
+                try await openNotesEntry(entry, origin: .workspaceAnnotation)
             } catch is CancellationError {
                 return
             } catch {

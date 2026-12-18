@@ -9,16 +9,47 @@ final class NotesExportTests: XCTestCase {
         let expected = #"""
         # Book
 
+        [返回索引](./index.md)
+
+        ## 高亮 · 第 3 行
+
+        - 所属空间：Space
+        - 状态：当前版本
+        - 时间：1970-01-01T00:00:00Z
+        - 更新：1970-01-01T00:00:01Z
+
+        [在本机 OneReader 查看原文](onereader://notes/v1?library=library-id&annotation=note-1&source=source-1&snapshot=snapshot-1)
+
+        ### 摘录
+
+        > excerpt
+
+        ### 用户笔记
+
+        > note
+
+        ---
+        """# + "\n"
+        XCTAssertEqual(NotesMarkdownExporter.renderSource([note], snapshot: snapshot), expected)
+    }
+
+    func testTechnicalMetadataOptionIncludesDiagnosticIDs() {
+        let note = entry(id: "note-1")
+        let options = NotesExportOptions(includeNotes: true, includeWebURLs: false, includeTechnicalMetadata: true)
+        let snapshot = NotesExportSnapshot(libraryID: "library-id", entries: [note], options: options, capturedAt: Date(timeIntervalSince1970: 0))
+        let expected = #"""
+        # Book
+
         来源 ID：source\-1
 
         [返回索引](./index.md)
 
-        ## 高亮 · onereader\.markdown
+        ## 高亮 · 第 3 行
 
         - 标注 ID：note\-1
         - 所属空间：Space（space\-1）
         - 快照：snapshot\-1
-        - 定位状态：current · 当前快照
+        - 定位状态：当前版本
         - 创建：1970-01-01T00:00:00Z
         - 更新：1970-01-01T00:00:01Z
         - 标签：

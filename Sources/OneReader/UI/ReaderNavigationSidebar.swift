@@ -39,7 +39,7 @@ struct ReaderNavigationSidebar: View {
                 Text(model.selectedSpace?.title ?? "阅读空间")
                     .font(.headline)
                     .lineLimit(2)
-                Text("\(model.selectedSpaceSources.count) 个来源")
+                Text(spaceSubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -169,9 +169,11 @@ struct ReaderNavigationSidebar: View {
                         .listRowBackground(source.id == model.selectedSourceID ? ReaderTheme.accentMuted : Color.clear)
                         .accessibilityAddTraits(source.id == model.selectedSourceID ? .isSelected : [])
                         .contextMenu {
-                            Button(role == .primary ? "设为参考附件" : "设为主读材料") {
-                                let nextRole: SpaceSourceRole = role == .primary ? .reference : .primary
-                                model.setSourceRole(nextRole, for: source.id)
+                            if model.selectedSpaceSources.count > 1 {
+                                Button(role == .primary ? "设为参考附件" : "设为主读材料") {
+                                    let nextRole: SpaceSourceRole = role == .primary ? .reference : .primary
+                                    model.setSourceRole(nextRole, for: source.id)
+                                }
                             }
                             Button("重命名来源…") {
                                 model.requestSourceRename(source)
@@ -406,8 +408,8 @@ struct ReaderNavigationSidebar: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(3)
-                            Text("\(sourceLabel(hit.sourceID)) · 版本 \(hit.snapshotID.prefix(12))")
-                                .font(.caption2.monospaced())
+                            Text(searchHitSubtitle(hit))
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                         .contentShape(Rectangle())
@@ -416,7 +418,7 @@ struct ReaderNavigationSidebar: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel(
                         "\(hit.title.isEmpty ? hit.locator.conciseDescription : hit.title)，"
-                        + "来源 \(sourceLabel(hit.sourceID))，版本 \(hit.snapshotID.prefix(12))，"
+                        + "\(searchHitSubtitle(hit))，"
                         + hit.context.replacingOccurrences(of: "[", with: "")
                             .replacingOccurrences(of: "]", with: "")
                     )
@@ -450,8 +452,24 @@ struct ReaderNavigationSidebar: View {
         }
     }
 
+    private var spaceSubtitle: String {
+        if model.selectedSpaceSources.count == 1, let sole = model.selectedSpaceSources.first {
+            return sole.originKind.displayName
+        }
+        return "\(model.selectedSpaceSources.count) 个来源"
+    }
+
+    private func searchHitSubtitle(_ hit: ContentSearchHit) -> String {
+        var parts = [sourceLabel(hit.sourceID), hit.locator.conciseDescription]
+        if let latest = model.source(id: hit.sourceID)?.latestSnapshotID,
+           latest != hit.snapshotID {
+            parts.append("旧版")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private func sourceLabel(_ sourceID: String) -> String {
-        model.source(id: sourceID)?.displayName ?? sourceID
+        model.source(id: sourceID)?.displayName ?? "未命名来源"
     }
 }
 
@@ -495,7 +513,7 @@ private struct RouteUnitRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("第 \(index) 步，\(unit.title)，\(state.rawValue)")
+        .accessibilityLabel("第 \(index) 步，\(unit.title)，\(state.localizedTitle)")
     }
 }
 

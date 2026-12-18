@@ -102,7 +102,8 @@ final class ReaderFeatureIntegrationTests: XCTestCase {
         XCTAssertFalse(model.isBootstrapComplete)
         XCTAssertNil(model.captureCoordinator)
         await model.bootstrap()
-        try await waitUntil { model.presentationDocument != nil && model.isAnnotationPreview }
+        try await waitUntil { model.presentationDocument != nil && model.isReadingWorkspaceOpen }
+        XCTAssertFalse(model.isAnnotationPreview)
         XCTAssertNotNil(model.notesCenter)
         XCTAssertNotNil(model.captureCoordinator)
         XCTAssertEqual(model.captureJobs.map(\.id), [fixture.receipt.id])

@@ -1,3 +1,8 @@
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 import SwiftUI
 
 struct ReaderSurfaceView: View {
@@ -7,6 +12,7 @@ struct ReaderSurfaceView: View {
     @State private var pdfZoomRequest: PDFZoomRequest?
     @State private var pdfZoomRequestToken: UUID?
     @State private var pdfZoomFactor = 1.0
+    @State private var isAppearancePresented = false
 
     let onShowNavigation: (() -> Void)?
     let onShowAssistance: (() -> Void)?
@@ -23,17 +29,33 @@ struct ReaderSurfaceView: View {
         VStack(spacing: 0) {
             if model.isAnnotationPreview {
                 ReaderSurfaceAdaptiveActions(horizontalSpacing: 12) {
-                    Label("原快照回看 · 不改变阅读进度", systemImage: "clock.arrow.circlepath")
+                    Label("正在查看旧版原文 · 不会覆盖当前阅读进度", systemImage: "clock.arrow.circlepath")
                         .font(.caption)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button(action: model.openNotesCenter) {
-                        ReaderActionLabel(title: "返回笔记", systemImage: "arrow.uturn.backward")
+                    Button(action: model.exitHistoricalPreview) {
+                        ReaderActionLabel(title: "切回最新版继续读", systemImage: "arrow.clockwise")
                     }
                     .font(.caption)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    if model.historicalPreviewOrigin == .notesCenter {
+                        Button(action: model.openNotesCenter) {
+                            ReaderActionLabel(title: "返回笔记中心", systemImage: "arrow.uturn.backward")
+                        }
+                        .font(.caption)
+                    }
                 }
                 .padding(12)
                 .background(ReaderTheme.teal.opacity(0.1))
+            } else if model.syncPinnedSnapshotID != nil {
+                Label("新版本内容正在后台同步，下载完成后将自动切换", systemImage: "icloud.and.arrow.down")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(ReaderTheme.mutedFill.opacity(0.6))
             }
             if !usesCompactLayout {
                 readerHeader
@@ -50,12 +72,39 @@ struct ReaderSurfaceView: View {
                 readerFooter
             }
         }
-        .background(ReaderTheme.paper)
+        .background(model.preferences.theme == .sepia ? ReaderTheme.sepiaPaper : ReaderTheme.paper)
         .navigationTitle(model.presentationDocument?.title ?? model.selectedSpace?.title ?? "OneReader")
         .sheet(isPresented: $model.isOCRPanelPresented) {
             OCRReaderPanel(controller: model.ocrController).environmentObject(model)
         }
+        .sheet(item: $model.editingAnnotationEntry) { entry in
+            if let notesCenter = model.notesCenter {
+                NotesAnnotationEditor(entry: entry, model: notesCenter)
+            }
+        }
 #if os(iOS)
+        .sheet(
+            isPresented: Binding(
+                get: { usesCompactLayout && isAppearancePresented },
+                set: { isAppearancePresented = $0 }
+            )
+        ) {
+            NavigationStack {
+                ReaderAppearancePanel(
+                    showsLineWidth: false,
+                    showsTypography: supportsProseTypography
+                )
+                .environmentObject(model)
+                .navigationTitle("阅读外观")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { isAppearancePresented = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if usesCompactLayout {
                 VStack(spacing: 0) {
@@ -75,6 +124,11 @@ struct ReaderSurfaceView: View {
             pdfZoomRequest = nil
             pdfZoomRequestToken = nil
             pdfZoomFactor = 1
+        }
+        .onChange(of: model.externalPDFZoomRequest?.id) { _, _ in
+            guard let request = model.externalPDFZoomRequest,
+                  model.presentationDocument?.surface == .pdfKit else { return }
+            requestPDFZoom(request.action)
         }
     }
 
@@ -110,12 +164,10 @@ struct ReaderSurfaceView: View {
 
     private var readerHeaderActions: some View {
         ReaderSurfaceAdaptiveActions(horizontalSpacing: 12) {
-            readerAppearanceActions
-#if os(iOS)
             if model.presentationDocument?.surface == .pdfKit {
                 pdfZoomControls
             }
-#endif
+            readerAppearanceActions
         }
     }
 
@@ -145,32 +197,28 @@ struct ReaderSurfaceView: View {
                 .help("明确在外部应用中打开原始来源")
                 .accessibilityLabel("打开原始来源")
             }
-            Menu {
-                if model.isBilingualReadingAvailable {
-                    Button("双语对照") {
-                        model.inspectorTab = .translation
-                        model.isInspectorPresented = true
-                    }
-                    Divider()
-                }
-                Picker("主题", selection: $model.preferences.theme) {
-                    ForEach(ReaderThemePreference.allCases) { theme in
-                        Text(theme.title).tag(theme)
-                    }
-                }
-                Divider()
-                Button("放大文字") {
-                    model.preferences.fontSize = min(30, model.preferences.fontSize + 1)
-                }
-                Button("缩小文字") {
-                    model.preferences.fontSize = max(12, model.preferences.fontSize - 1)
-                }
+            Button {
+                isAppearancePresented.toggle()
             } label: {
                 Label("阅读外观", systemImage: "textformat.size")
                     .labelStyle(.iconOnly)
                     .frame(minWidth: ReaderChromeMetrics.actionHeight,
                         minHeight: ReaderChromeMetrics.actionHeight)
                     .contentShape(Rectangle())
+            }
+            .popover(
+                isPresented: Binding(
+                    get: { !usesCompactLayout && isAppearancePresented },
+                    set: { isAppearancePresented = $0 }
+                ),
+                arrowEdge: .top
+            ) {
+                ReaderAppearancePanel(
+                    showsLineWidth: true,
+                    showsTypography: supportsProseTypography
+                )
+                .environmentObject(model)
+                .frame(width: 320)
             }
             .accessibilityLabel("阅读外观")
             .help("阅读外观")
@@ -235,7 +283,12 @@ struct ReaderSurfaceView: View {
                 },
                 ocrRevision: model.ocrDisplayRevision,
                 ocrTextSelectionEnabled: model.ocrTextSelectionEnabled,
-                highlights: model.currentSourceHighlights
+                highlights: model.currentSourceHighlights,
+                clearSelectionToken: model.clearSelectionRequestID,
+                onHighlightTap: { highlightID in
+                    guard model.currentPresentationToken == presentationToken else { return }
+                    model.activeHighlightID = highlightID
+                }
             )
             .id(presentationToken)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -246,16 +299,38 @@ struct ReaderSurfaceView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 14)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if let highlight = model.activeHighlightAnnotation {
+                    activeHighlightBar(for: highlight)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 14)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
         }
     }
 
     private func contextualSelectionBar(for selection: ReaderSelection) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            if model.canCreateHighlight {
+                HStack(spacing: 6) {
+                    ForEach(HighlightColor.allCases) { color in
+                        highlightColorDot(
+                            color,
+                            isSelected: model.preferences.defaultHighlightColor == color
+                        ) {
+                            model.addHighlight(color: color)
+                            model.clearActiveSelection()
+                        }
+                    }
+                }
+
+                Divider()
+                    .frame(height: 14)
+            }
+
             Button {
                 model.addHighlight()
-                model.currentSelection = nil
+                model.clearActiveSelection()
             } label: {
                 Label("高亮", systemImage: "highlighter")
                     .font(.callout.weight(.medium))
@@ -266,6 +341,22 @@ struct ReaderSurfaceView: View {
             .help(highlightHelp)
             .accessibilityLabel("高亮")
             .accessibilityIdentifier("reader-selection-highlight-button")
+
+            Divider()
+                .frame(height: 14)
+
+            Button {
+                Self.copyToPasteboard(selection.text)
+                model.clearActiveSelection()
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+                    .font(.callout.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+            .help("复制所选文本")
+            .accessibilityLabel("复制所选文本")
+            .accessibilityIdentifier("reader-selection-copy-button")
 
             Divider()
                 .frame(height: 14)
@@ -304,7 +395,7 @@ struct ReaderSurfaceView: View {
                 .frame(height: 14)
 
             Button {
-                model.currentSelection = nil
+                model.clearActiveSelection()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
@@ -330,6 +421,128 @@ struct ReaderSurfaceView: View {
         .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("reader-selection-bar")
+    }
+
+    private func activeHighlightBar(for highlight: Annotation) -> some View {
+        let currentColor = HighlightColor.resolved(from: highlight.color)
+        let copyText = highlight.selectedText ?? highlight.note ?? ""
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                ForEach(HighlightColor.allCases) { color in
+                    highlightColorDot(color, isSelected: currentColor == color) {
+                        model.updateAnnotationColor(highlight.id, color: color)
+                    }
+                }
+            }
+
+            Divider()
+                .frame(height: 14)
+
+            Button {
+                model.beginEditingAnnotation(highlight)
+            } label: {
+                Label(
+                    highlight.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? "改笔记" : "加笔记",
+                    systemImage: "note.text"
+                )
+                .font(.callout.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(EditorialPalette.teal)
+            .accessibilityLabel("编辑高亮笔记")
+
+            if !copyText.isEmpty {
+                Divider()
+                    .frame(height: 14)
+
+                Button {
+                    Self.copyToPasteboard(copyText)
+                    model.activeHighlightID = nil
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                        .font(.callout.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.primary)
+                .accessibilityLabel("复制高亮摘录")
+            }
+
+            Divider()
+                .frame(height: 14)
+
+            Button(role: .destructive) {
+                model.deleteAnnotation(highlight)
+                model.activeHighlightID = nil
+            } label: {
+                Label("删除", systemImage: "trash")
+                    .font(.callout.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.red)
+            .accessibilityLabel("删除高亮")
+
+            Divider()
+                .frame(height: 14)
+
+            Button {
+                model.activeHighlightID = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭高亮操作栏")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            EditorialPalette.raised,
+            in: RoundedRectangle(cornerRadius: EditorialPalette.panelRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: EditorialPalette.panelRadius, style: .continuous)
+                .strokeBorder(.separator.opacity(0.48), lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("reader-highlight-bar")
+    }
+
+    private func highlightColorDot(
+        _ color: HighlightColor,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Circle()
+                .fill(InlineHighlightSupport.swatchColor(for: color))
+                .frame(width: 16, height: 16)
+                .overlay {
+                    if isSelected {
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.75), lineWidth: 1.8)
+                            .padding(-2.5)
+                    }
+                }
+                .frame(minWidth: 22, minHeight: 22)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(color.title)高亮")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .help("\(color.title)高亮")
+    }
+
+    private static func copyToPasteboard(_ value: String) {
+#if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+#else
+        UIPasteboard.general.string = value
+#endif
     }
 
     private var readerFooter: some View {
@@ -368,13 +581,6 @@ struct ReaderSurfaceView: View {
                     readerAnnotationActions
                 }
             })
-
-            if let selection = model.currentSelection {
-                Text("已选择 \(selection.text.count) 个字符")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 
@@ -417,6 +623,7 @@ struct ReaderSurfaceView: View {
 
             Button {
                 model.addHighlight()
+                model.clearActiveSelection()
             } label: {
                 ReaderActionLabel(title: "高亮", systemImage: "highlighter")
             }
@@ -439,9 +646,16 @@ struct ReaderSurfaceView: View {
         .buttonStyle(.bordered)
     }
 
-#if os(iOS)
     private var pdfZoomControls: some View {
+#if os(macOS)
+        ReaderSurfacePDFZoomControls(
+            zoomFactor: pdfZoomFactor,
+            controlHeight: ReaderChromeMetrics.actionHeight,
+            onAction: requestPDFZoom
+        )
+#else
         ReaderSurfacePDFZoomControls(zoomFactor: pdfZoomFactor, onAction: requestPDFZoom)
+#endif
     }
 
     private func requestPDFZoom(_ action: PDFZoomAction) {
@@ -449,6 +663,14 @@ struct ReaderSurfaceView: View {
         pdfZoomRequest = PDFZoomRequest(action: action)
     }
 
+    private var supportsProseTypography: Bool {
+        switch model.presentationDocument?.surface {
+        case .nativeMarkdown, .nativeText, .nativeCode, .sanitizedWeb, nil: true
+        case .pdfKit, .nativeImage, .quickLook: false
+        }
+    }
+
+#if os(iOS)
     private var compactReaderBar: some View {
         ReaderSurfaceCompactBar {
             ReaderSurfaceCompactAction(title: "目录", systemImage: "list.bullet") {
@@ -468,6 +690,10 @@ struct ReaderSurfaceView: View {
             ) {
                 model.selectNextNode()
             }
+            ReaderSurfaceCompactAction(title: "外观", systemImage: "textformat.size") {
+                isAppearancePresented = true
+            }
+            .accessibilityIdentifier("reader-appearance")
             ReaderSurfaceCompactAction(title: "笔记", systemImage: "note.text") {
                 onShowAssistance?()
             }
@@ -493,6 +719,94 @@ struct ReaderSurfaceView: View {
 #else
         false
 #endif
+    }
+}
+
+/// Shared live appearance controls used in the desktop popover and compact iPhone sheet.
+struct ReaderAppearancePanel: View {
+    @EnvironmentObject private var model: AppModel
+    let showsLineWidth: Bool
+    let showsTypography: Bool
+
+    var body: some View {
+        Form {
+            Section("主题") {
+                Picker("主题", selection: $model.preferences.theme) {
+                    ForEach(ReaderThemePreference.allCases) { theme in
+                        Text(theme.title).tag(theme)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            if showsTypography {
+                Section("排版") {
+                    Picker("字体", selection: $model.preferences.fontFamily) {
+                        ForEach(ReaderFontFamily.allCases) { family in
+                            Text(family.title).tag(family)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("字号")
+                            Spacer()
+                            Button {
+                                model.preferences.fontSize = max(12, model.preferences.fontSize - 1)
+                            } label: {
+                                Image(systemName: "textformat.size.smaller")
+                                    .frame(minWidth: 28, minHeight: 28)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("缩小字号")
+                            Text("\(Int(model.preferences.fontSize)) pt")
+                                .font(.callout.monospacedDigit())
+                                .frame(minWidth: 44)
+                            Button {
+                                model.preferences.fontSize = min(30, model.preferences.fontSize + 1)
+                            } label: {
+                                Image(systemName: "textformat.size.larger")
+                                    .frame(minWidth: 28, minHeight: 28)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel("放大字号")
+                        }
+                        Slider(value: $model.preferences.fontSize, in: 12...30, step: 1)
+                    }
+
+                    LabeledContent("行距 \(Int(model.preferences.lineSpacing)) pt") {
+                        Slider(value: $model.preferences.lineSpacing, in: 0...18, step: 1)
+                    }
+
+                    if showsLineWidth {
+                        LabeledContent("行宽 \(Int(min(max(model.preferences.lineWidth, 520), ReaderTheme.proseMaxWidth))) pt") {
+                            Slider(
+                                value: Binding(
+                                    get: { min(max(model.preferences.lineWidth, 520), ReaderTheme.proseMaxWidth) },
+                                    set: { model.preferences.lineWidth = $0 }
+                                ),
+                                in: 520...ReaderTheme.proseMaxWidth,
+                                step: 20
+                            )
+                        }
+                    }
+                }
+            }
+
+            if model.isBilingualReadingAvailable {
+                Section {
+                    Button {
+                        model.inspectorTab = .translation
+                        model.isInspectorPresented = true
+                    } label: {
+                        Label("打开双语对照", systemImage: "character.book.closed")
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 
@@ -657,6 +971,7 @@ private struct ReaderSurfaceAdaptiveLayout: Layout {
 
 struct ReaderSurfacePDFZoomControls: View {
     let zoomFactor: Double
+    var controlHeight: CGFloat = 44
     let onAction: (PDFZoomAction) -> Void
 
     var body: some View {
@@ -672,23 +987,23 @@ struct ReaderSurfacePDFZoomControls: View {
         HStack(spacing: 8) {
             Button { onAction(.zoomOut) } label: {
                 Image(systemName: "minus.magnifyingglass")
-                    .font(.body)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .font(controlHeight < 40 ? .callout : .body)
+                    .frame(minWidth: controlHeight, minHeight: controlHeight)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("缩小 PDF")
             .accessibilityIdentifier("pdf-zoom-out")
             Text("\(Int((zoomFactor * 100).rounded()))%")
-                .font(.callout.monospacedDigit())
+                .font((controlHeight < 40 ? Font.caption : Font.callout).monospacedDigit())
                 .fixedSize(horizontal: true, vertical: true)
-                .frame(minWidth: 52)
+                .frame(minWidth: controlHeight < 40 ? 42 : 52)
                 .accessibilityLabel("PDF 缩放比例")
                 .accessibilityValue("\(Int((zoomFactor * 100).rounded()))%")
                 .accessibilityIdentifier("pdf-zoom-percentage")
             Button { onAction(.zoomIn) } label: {
                 Image(systemName: "plus.magnifyingglass")
-                    .font(.body)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .font(controlHeight < 40 ? .callout : .body)
+                    .frame(minWidth: controlHeight, minHeight: controlHeight)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("放大 PDF")
@@ -699,10 +1014,10 @@ struct ReaderSurfacePDFZoomControls: View {
     var fitWidthControl: some View {
         Button { onAction(.fitWidth) } label: {
             Text("适合宽度")
-                .font(.callout)
+                .font(controlHeight < 40 ? .caption : .callout)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 8)
-                .frame(minHeight: 44)
+                .frame(minHeight: controlHeight)
                 .contentShape(Rectangle())
         }
         .accessibilityIdentifier("pdf-fit-width")

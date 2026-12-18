@@ -41,16 +41,22 @@ private struct ReadingAppearanceSettings: View {
             }
 
             Section("排版") {
+                Picker("字体", selection: $model.preferences.fontFamily) {
+                    ForEach(ReaderFontFamily.allCases) { family in
+                        Text(family.title).tag(family)
+                    }
+                }
+                .pickerStyle(.segmented)
                 LabeledContent("字号 \(Int(model.preferences.fontSize)) pt") {
                     Slider(value: $model.preferences.fontSize, in: 12...30, step: 1)
                 }
-                LabeledContent("行宽 \(Int(min(model.preferences.lineWidth, ReaderTheme.proseMaxWidth))) pt") {
+                LabeledContent("行宽 \(Int(min(max(model.preferences.lineWidth, 520), ReaderTheme.proseMaxWidth))) pt") {
                     Slider(
                         value: Binding(
-                            get: { min(model.preferences.lineWidth, ReaderTheme.proseMaxWidth) },
+                            get: { min(max(model.preferences.lineWidth, 520), ReaderTheme.proseMaxWidth) },
                             set: { model.preferences.lineWidth = $0 }
                         ),
-                        in: 480...ReaderTheme.proseMaxWidth,
+                        in: 520...ReaderTheme.proseMaxWidth,
                         step: 20
                     )
                 }
@@ -63,11 +69,9 @@ private struct ReadingAppearanceSettings: View {
                 LabeledContent("默认缩放 \(Int(model.preferences.pdfScale * 100))%") {
                     Slider(value: $model.preferences.pdfScale, in: 0.5...2.5, step: 0.05)
                 }
-#if os(iOS)
-                Text("100% 表示适合阅读区域宽度。阅读时可用双指或 PDF 缩放按钮调整。")
+                Text("100% 表示适合阅读区域宽度。阅读时可用双指缩放、快捷键或 PDF 缩放按钮调整。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-#endif
             }
         }
         .formStyle(.grouped)

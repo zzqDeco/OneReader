@@ -127,7 +127,7 @@ struct OCRReaderPanel: View {
                             .accessibilityIdentifier("ocr-start")
                     }
                     if let job = controller.job {
-                        Text("已完成 \(job.completedPages.count) 页 · 失败 \(job.failedPages.count) 页 · \(job.state.rawValue)")
+                        Text("已完成 \(job.completedPages.count) 页 · 失败 \(job.failedPages.count) 页 · \(job.state.localizedTitle)")
                             .font(.caption.monospacedDigit())
                         if !job.failedPages.isEmpty {
                             DisclosureGroup("\(job.failedPages.count) 页未完成 · 查看原因") {
@@ -241,6 +241,19 @@ struct OCRReaderPanel: View {
 #else
         UIPasteboard.general.string = value
 #endif
+    }
+}
+
+private extension OCRJobState {
+    var localizedTitle: String {
+        switch self {
+        case .running: "识别中"
+        case .completed: "已完成"
+        case .partial: "部分完成"
+        case .cancelled: "已取消"
+        case .interrupted: "已中断"
+        case .failed: "失败"
+        }
     }
 }
 
