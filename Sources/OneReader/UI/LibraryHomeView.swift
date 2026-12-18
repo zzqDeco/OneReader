@@ -459,6 +459,10 @@ private struct SpaceBookCard: View {
         model.sourceIDs(in: space.id).compactMap(model.source(id:))
     }
 
+    private var isEffectivelyFavorite: Bool {
+        model.isSpaceEffectivelyFavorite(space.id)
+    }
+
     var body: some View {
         Button {
             if isSelecting { onSelect() } else { model.openSpace(space.id) }
@@ -469,7 +473,7 @@ private struct SpaceBookCard: View {
                     symbol: leadingSymbol,
                     color: ReaderTheme.coverColor(for: space.id),
                     progress: model.progressFraction(for: space.id),
-                    isFavorite: space.isFavorite
+                    isFavorite: isEffectivelyFavorite
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -494,7 +498,7 @@ private struct SpaceBookCard: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button(space.isFavorite ? "取消收藏" : "收藏") {
+            Button(isEffectivelyFavorite ? "取消收藏" : "收藏") {
                 model.toggleSpaceFavorite(space.id)
             }
             Button("重命名空间…") {
@@ -516,7 +520,29 @@ private struct SpaceBookCard: View {
 
     private var cardDetail: String {
         let progress = Int(model.progressFraction(for: space.id) * 100)
+        if sources.count == 1, let sole = sources.first {
+            let label = singleSourceKindLabel(sole)
+            return progress > 0 ? "\(label) · \(progress)%" : label
+        }
         return progress > 0 ? "\(sources.count) 个来源 · \(progress)%" : "\(sources.count) 个来源"
+    }
+
+    private func singleSourceKindLabel(_ source: Source) -> String {
+        switch source.originKind {
+        case .githubRepository: return "GitHub 仓库"
+        case .remoteURL: return "网页快照"
+        case .localDirectory: return "本地目录"
+        case .localFile:
+            let ext = (source.displayName as NSString).pathExtension.lowercased()
+            switch ext {
+            case "pdf": return "PDF"
+            case "epub": return "EPUB"
+            case "md", "markdown": return "Markdown"
+            case "txt": return "纯文本"
+            case "html", "htm": return "网页"
+            default: return "本地文件"
+            }
+        }
     }
 
     private var leadingSymbol: String {

@@ -487,9 +487,85 @@ struct ReaderActivityItem: Identifiable, Equatable, Sendable {
     }
 }
 
+enum HistoricalPreviewOrigin: Equatable, Sendable {
+    case notesCenter
+    case workspaceAnnotation
+    case evidenceCitation
+    case externalRoute
+}
+
+enum RevisionDisplayMode: Equatable, Sendable {
+    case live
+    case historicalPreview(snapshotID: String, origin: HistoricalPreviewOrigin)
+    case syncPinned(snapshotID: String, pendingSnapshotID: String)
+
+    var pinnedSnapshotID: String? {
+        switch self {
+        case .live: nil
+        case .historicalPreview(let snapshotID, _),
+             .syncPinned(let snapshotID, _): snapshotID
+        }
+    }
+}
+
+enum HighlightColor: String, CaseIterable, Identifiable, Codable, Sendable {
+    case amber
+    case sage
+    case sky
+    case rose
+    case violet
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .amber: "琥珀"
+        case .sage: "松绿"
+        case .sky: "晴蓝"
+        case .rose: "珊瑚"
+        case .violet: "雾紫"
+        }
+    }
+
+    static func resolved(from raw: String?) -> HighlightColor {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "sage", "green": .sage
+        case "sky", "blue": .sky
+        case "rose", "pink", "red": .rose
+        case "violet", "purple": .violet
+        default: .amber
+        }
+    }
+}
+
+enum ReaderFontFamily: String, CaseIterable, Identifiable, Codable, Sendable {
+    case serif
+    case sansSerif
+    case monospaced
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .serif: "衬线"
+        case .sansSerif: "无衬线"
+        case .monospaced: "等宽"
+        }
+    }
+
+    var cssFontStack: String {
+        switch self {
+        case .serif: #"ui-serif, Georgia, "Songti SC", serif"#
+        case .sansSerif: #"-apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif"#
+        case .monospaced: #"ui-monospace, SFMono-Regular, Menlo, monospace"#
+        }
+    }
+}
+
 enum ReaderThemePreference: String, CaseIterable, Identifiable, Codable, Sendable {
     case system
     case paper
+    case sepia
     case dark
 
     var id: String { rawValue }
@@ -498,6 +574,7 @@ enum ReaderThemePreference: String, CaseIterable, Identifiable, Codable, Sendabl
         switch self {
         case .system: "跟随系统"
         case .paper: "纸张"
+        case .sepia: "护眼"
         case .dark: "深色"
         }
     }
@@ -511,6 +588,37 @@ struct ReaderPreferences: Codable, Equatable, Sendable {
     var lineSpacing: Double = 7
     var theme: ReaderThemePreference = .system
     var pdfScale: Double = 1
+    var fontFamily: ReaderFontFamily = .serif
+    var defaultHighlightColor: HighlightColor = .amber
+
+    init(
+        fontSize: Double = 17,
+        lineWidth: Double = 760,
+        lineSpacing: Double = 7,
+        theme: ReaderThemePreference = .system,
+        pdfScale: Double = 1,
+        fontFamily: ReaderFontFamily = .serif,
+        defaultHighlightColor: HighlightColor = .amber
+    ) {
+        self.fontSize = fontSize
+        self.lineWidth = lineWidth
+        self.lineSpacing = lineSpacing
+        self.theme = theme
+        self.pdfScale = pdfScale
+        self.fontFamily = fontFamily
+        self.defaultHighlightColor = defaultHighlightColor
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 17
+        lineWidth = try container.decodeIfPresent(Double.self, forKey: .lineWidth) ?? 760
+        lineSpacing = try container.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 7
+        theme = try container.decodeIfPresent(ReaderThemePreference.self, forKey: .theme) ?? .system
+        pdfScale = try container.decodeIfPresent(Double.self, forKey: .pdfScale) ?? 1
+        fontFamily = try container.decodeIfPresent(ReaderFontFamily.self, forKey: .fontFamily) ?? .serif
+        defaultHighlightColor = try container.decodeIfPresent(HighlightColor.self, forKey: .defaultHighlightColor) ?? .amber
+    }
 }
 
 enum PDFZoomAction: Equatable, Sendable {

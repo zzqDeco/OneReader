@@ -127,8 +127,7 @@ final class AppModel: ObservableObject {
     @Published var isInspectorPresented = false
     @Published var isNotesCenterPresented = false
     @Published private(set) var notesCenter: NotesCenterModel?
-    @Published private(set) var annotationPreviewSnapshotID: String?
-    private var isSyncPinnedHistoricalSnapshot = false
+    @Published private(set) var revisionDisplayMode: RevisionDisplayMode = .live
     private var notesOpenGeneration = UUID()
     private var pendingNotesOpenURL: URL?
 
@@ -141,7 +140,17 @@ final class AppModel: ObservableObject {
     @Published private(set) var activity: [ReaderActivityItem] = []
     @Published private(set) var agentRuns: [AgentRun] = []
     @Published private(set) var evidenceAnswer: EvidenceAnswer?
-    @Published var currentSelection: ReaderSelection?
+    @Published var currentSelection: ReaderSelection? {
+        didSet {
+            if currentSelection?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                activeHighlightID = nil
+            }
+        }
+    }
+    @Published var activeHighlightID: String?
+    @Published var editingAnnotationEntry: NotesEntry?
+    @Published private(set) var clearSelectionRequestID = UUID()
+    @Published private(set) var externalPDFZoomRequest: PDFZoomRequest?
     let readingPositionDisplayState = ReadingPositionDisplayState()
     let bilingualReading = BilingualReadingModel()
     private(set) var currentPositionLocator: Locator? {
@@ -226,8 +235,13 @@ final class AppModel: ObservableObject {
     var workspaceGeneration = UUID()
     var contentTask: Task<Void, Never>?
     var searchTask: Task<Void, Never>?
+    private var inspectorAnnotationOpenTask: Task<Void, Never>?
+    private var inspectorAnnotationOpenID = UUID()
+    private var annotationEditorLoadTask: Task<Void, Never>?
+    private var annotationEditorGeneration = UUID()
     private var positionSaveTask: Task<Void, Never>?
     private var pendingPositionUpdate: PendingReadingPosition?
+    private var pinnedPositionDisplayLabel: String?
     private var activeReadingPositionCaptureTargetID = UUID()
     private var importTasks: [UUID: Task<Void, Never>] = [:]
     private var refreshTasks: [String: Task<Void, Never>] = [:]
@@ -264,6 +278,8 @@ final class AppModel: ObservableObject {
     deinit {
         contentTask?.cancel()
         searchTask?.cancel()
+        inspectorAnnotationOpenTask?.cancel()
+        annotationEditorLoadTask?.cancel()
         unifiedSearchTask?.cancel()
         positionSaveTask?.cancel()
         syncLifecycleTask?.cancel()
@@ -320,13 +336,39 @@ final class AppModel: ObservableObject {
         return source(id: selectedSourceID)
     }
 
+    var pinnedSnapshotID: String? {
+        revisionDisplayMode.pinnedSnapshotID
+    }
+
+    var annotationPreviewSnapshotID: String? {
+        guard case .historicalPreview(let snapshotID, _) = revisionDisplayMode else { return nil }
+        return snapshotID
+    }
+
+    var syncPinnedSnapshotID: String? {
+        guard case .syncPinned(let snapshotID, _) = revisionDisplayMode else { return nil }
+        return snapshotID
+    }
+
+    var historicalPreviewOrigin: HistoricalPreviewOrigin? {
+        guard case .historicalPreview(_, let origin) = revisionDisplayMode else { return nil }
+        return origin
+    }
+
     var selectedSnapshot: SourceSnapshot? {
         guard let source = selectedSource,
-              let snapshotID = annotationPreviewSnapshotID ?? source.latestSnapshotID else { return nil }
+              let snapshotID = pinnedSnapshotID ?? source.latestSnapshotID else { return nil }
         return snapshots.first { $0.id == snapshotID }
     }
 
     var isAnnotationPreview: Bool { annotationPreviewSnapshotID != nil }
+
+    var isPinnedToNonLatestSnapshot: Bool { pinnedSnapshotID != nil }
+
+    var activeHighlightAnnotation: Annotation? {
+        guard let activeHighlightID, let sourceID = selectedSourceID else { return nil }
+        return annotations.first { $0.id == activeHighlightID && $0.sourceID == sourceID }
+    }
 
     var presentationDocument: PresentationDocument? {
         guard case .ready(let document) = presentationState else { return nil }
@@ -366,7 +408,11 @@ final class AppModel: ObservableObject {
 
     var currentPositionDescription: String? {
         if isAnnotationPreview, let locator = currentPositionLocator {
-            return "原快照回看 · \(Self.positionDescription(for: locator))"
+            let detail = pinnedPositionDisplayLabel ?? Self.positionDescription(for: locator)
+            return "原快照回看 · \(detail)"
+        }
+        if syncPinnedSnapshotID != nil, let locator = currentPositionLocator {
+            return pinnedPositionDisplayLabel ?? Self.positionDescription(for: locator)
         }
         guard let sourceID = selectedSourceID else { return nil }
         if let pendingPositionUpdate,
@@ -396,7 +442,7 @@ final class AppModel: ObservableObject {
     var currentSourceHighlights: [Annotation] {
         guard let sourceID = selectedSourceID else { return [] }
         let activeSnapshotID = selectedSnapshot?.id
-        let previewingHistoricalSnapshot = isAnnotationPreview
+        let previewingHistoricalSnapshot = isPinnedToNonLatestSnapshot
         return annotations.filter { annotation in
             guard annotation.sourceID == sourceID,
                   annotation.locator.sourceID == sourceID,
@@ -789,7 +835,7 @@ final class AppModel: ObservableObject {
                 do {
                     guard let database else { throw NotesError.differentLibrary }
                     let entry = try await database.notesEntry(route: route)
-                    try await openNotesEntry(entry)
+                    try await openNotesEntry(entry, origin: .externalRoute)
                 } catch {
                     notice = AppNotice(title: "无法打开笔记回链", message: error.localizedDescription)
                 }
@@ -815,20 +861,30 @@ final class AppModel: ObservableObject {
         _ sourceID: String,
         locator: Locator?,
         captureOutgoingPosition: Bool,
-        annotationSnapshotID: String? = nil
+        revisionMode: RevisionDisplayMode = .live,
+        allowLocatorFallback: Bool = false
     ) {
         guard let spaceID = selectedSpaceID,
               sourceIDs(in: spaceID).contains(sourceID),
               let source = source(id: sourceID),
-              let snapshotID = annotationSnapshotID ?? source.latestSnapshotID,
               let database,
               let coordinator else { return }
+
+        let effectiveMode: RevisionDisplayMode
+        switch revisionMode {
+        case .historicalPreview(let snapID, _) where snapID == source.latestSnapshotID:
+            effectiveMode = .live
+        default:
+            effectiveMode = revisionMode
+        }
+        guard let snapshotID = effectiveMode.pinnedSnapshotID ?? source.latestSnapshotID else { return }
 
         if captureOutgoingPosition {
             flushReadingPosition()
         }
-        annotationPreviewSnapshotID = annotationSnapshotID
-        isSyncPinnedHistoricalSnapshot = false
+        revisionDisplayMode = effectiveMode
+        activeHighlightID = nil
+        cancelPendingAnnotationEditorLoad()
         let requestedLocator = locator ?? currentProgress.sourcePositions[sourceID]?.locator
         bilingualReading.sourceWillChange(spaceID: spaceID, sourceID: sourceID, snapshotID: snapshotID)
         if selectedSourceID != sourceID || selectedSnapshot?.id != snapshotID {
@@ -841,6 +897,7 @@ final class AppModel: ObservableObject {
         } else {
             ocrDisplayRevision = try? database.activeOCRRevision(snapshotID: snapshotID)
         }
+        pinnedPositionDisplayLabel = nil
         currentPositionLocator = nil
         presentationState = .loading
         currentObservation = nil
@@ -878,7 +935,7 @@ final class AppModel: ObservableObject {
                 }
                 let target = try await resolvedTarget(
                     requestedLocator,
-                    allowFallbackOnOrphaned: locator == nil,
+                    allowFallbackOnOrphaned: locator == nil || allowLocatorFallback,
                     plan: plan,
                     nodes: nodes,
                     coordinator: coordinator
@@ -916,7 +973,7 @@ final class AppModel: ObservableObject {
                     message: "基础阅读界面已准备好。",
                     state: .completed
                 )
-                if annotationSnapshotID == nil {
+                if effectiveMode == .live {
                     startIndexing(plan: plan, spaceID: spaceID)
                 }
             } catch is CancellationError {
@@ -965,15 +1022,82 @@ final class AppModel: ObservableObject {
     func openLocator(_ locator: Locator) {
         guard let spaceID = selectedSpaceID,
               sourceIDs(in: spaceID).contains(locator.sourceID) else { return }
-        openSource(locator.sourceID, locator: locator, captureOutgoingPosition: true,
-                   annotationSnapshotID: isAnnotationPreview ? locator.snapshotID : nil)
+        let mode: RevisionDisplayMode
+        if case .historicalPreview(_, let origin) = revisionDisplayMode {
+            mode = .historicalPreview(snapshotID: locator.snapshotID, origin: origin)
+        } else if case .syncPinned(_, let pendingSnapshotID) = revisionDisplayMode {
+            mode = .syncPinned(snapshotID: locator.snapshotID, pendingSnapshotID: pendingSnapshotID)
+        } else {
+            mode = .live
+        }
+        openSource(
+            locator.sourceID,
+            locator: locator,
+            captureOutgoingPosition: true,
+            revisionMode: mode
+        )
     }
 
     func openEvidenceCitation(_ locator: Locator) {
-        // A completed answer describes this immutable revision, even when the
-        // source has since changed. Historical preview also isolates progress.
-        openSource(locator.sourceID, locator: locator, captureOutgoingPosition: true,
-                   annotationSnapshotID: locator.snapshotID)
+        // A completed answer describes this immutable revision. Stay live when it
+        // matches the current snapshot; pin to historical preview when older.
+        let isLatest = source(id: locator.sourceID)?.latestSnapshotID == locator.snapshotID
+        let mode: RevisionDisplayMode = isLatest
+            ? .live
+            : .historicalPreview(snapshotID: locator.snapshotID, origin: .evidenceCitation)
+        openSource(
+            locator.sourceID,
+            locator: locator,
+            captureOutgoingPosition: true,
+            revisionMode: mode
+        )
+    }
+
+    func openInspectorAnnotation(_ annotation: Annotation) {
+        guard isReadingWorkspaceOpen,
+              let spaceID = selectedSpaceID else { return }
+        inspectorAnnotationOpenTask?.cancel()
+        inspectorAnnotationOpenID = UUID()
+        let requestID = inspectorAnnotationOpenID
+        let workspace = workspaceGeneration
+        inspectorAnnotationOpenTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.inspectorAnnotationOpenID == requestID {
+                    self.inspectorAnnotationOpenTask = nil
+                }
+            }
+            do {
+                let entry = try await self.notesEntry(for: annotation)
+                try Task.checkCancellation()
+                guard self.isReadingWorkspaceOpen,
+                      self.selectedSpaceID == spaceID,
+                      self.workspaceGeneration == workspace,
+                      self.inspectorAnnotationOpenID == requestID,
+                      let entry else { return }
+                try await self.openNotesEntry(entry, origin: .workspaceAnnotation)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.isReadingWorkspaceOpen,
+                      self.selectedSpaceID == spaceID,
+                      self.workspaceGeneration == workspace,
+                      self.inspectorAnnotationOpenID == requestID else { return }
+                self.notice = AppNotice(title: "无法打开标注", message: error.localizedDescription)
+            }
+        }
+    }
+
+    func exitHistoricalPreview() {
+        guard let sourceID = selectedSourceID, isAnnotationPreview else { return }
+        let resumeLocator = currentPositionLocator
+        openSource(
+            sourceID,
+            locator: resumeLocator,
+            captureOutgoingPosition: false,
+            revisionMode: .live,
+            allowLocatorFallback: true
+        )
     }
 
     func openNotesCenter() { isNotesCenterPresented = true }
@@ -982,7 +1106,7 @@ final class AppModel: ObservableObject {
         try await database?.notesEntry(id: annotation.id)
     }
 
-    func openNotesEntry(_ staleEntry: NotesEntry) async throws {
+    func openNotesEntry(_ staleEntry: NotesEntry, origin: HistoricalPreviewOrigin = .notesCenter) async throws {
         notesOpenGeneration = UUID()
         let generation = notesOpenGeneration
         let workspace = workspaceGeneration
@@ -1002,8 +1126,8 @@ final class AppModel: ObservableObject {
             throw NotesError.unavailableSource
         }
         let annotation = entry.annotation
-        // Never silently resolve against latest. Historical content and evidence
-        // keep their snapshot, even if a new source version exists.
+        // Always resolve against the annotation's immutable snapshot first so
+        // historical evidence is never silently relabeled against a newer edition.
         let resolution = try await coordinator.resolve(annotation.locator, against: annotation.snapshotID)
         try Task.checkCancellation()
         guard notesOpenGeneration == generation, workspaceGeneration == workspace else { throw CancellationError() }
@@ -1017,8 +1141,16 @@ final class AppModel: ObservableObject {
         try reloadLibraryState(preservingSelection: true)
         try loadSpaceState(spaceID: targetSpaceID)
         isNotesCenterPresented = false
-        openSource(annotation.sourceID, locator: locator, captureOutgoingPosition: false,
-                   annotationSnapshotID: annotation.snapshotID)
+        let isLatest = source(id: annotation.sourceID)?.latestSnapshotID == annotation.snapshotID
+        let mode: RevisionDisplayMode = isLatest
+            ? .live
+            : .historicalPreview(snapshotID: annotation.snapshotID, origin: origin)
+        openSource(
+            annotation.sourceID,
+            locator: locator,
+            captureOutgoingPosition: false,
+            revisionMode: mode
+        )
     }
 
     func revealReaderNavigation(_ tab: WorkspaceNavigationTab) {
@@ -1069,10 +1201,11 @@ final class AppModel: ObservableObject {
         fromBilingual: Bool = false
     ) {
         let locator = update.locator
-        if isAnnotationPreview {
+        if isPinnedToNonLatestSnapshot {
             guard presentationToken == contentGeneration,
                   selectedSourceID == locator.sourceID,
-                  annotationPreviewSnapshotID == locator.snapshotID else { return }
+                  pinnedSnapshotID == locator.snapshotID else { return }
+            pinnedPositionDisplayLabel = update.displayLabel
             currentPositionLocator = locator
             return
         }
@@ -1111,7 +1244,7 @@ final class AppModel: ObservableObject {
     }
 
     func flushReadingPosition() {
-        guard !isAnnotationPreview else { return }
+        guard !isPinnedToNonLatestSnapshot else { return }
         // Commit the latest coalesced update before asking the presentation for
         // an exact boundary capture. A synchronous WebKit fallback must not be
         // overwritten by an older pending sample after the notification returns.
@@ -1295,15 +1428,115 @@ final class AppModel: ObservableObject {
         saveAnnotation(kind: .bookmark, selectedText: nil, note: nil)
     }
 
-    func addHighlight() {
+    func addHighlight(color: HighlightColor? = nil) {
         guard let selection = currentSelection,
               !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let color {
+            preferences.defaultHighlightColor = color
+        }
         saveAnnotation(
             kind: .highlight,
             locator: selection.locator,
             selectedText: selection.text,
-            note: nil
+            note: nil,
+            color: (color ?? preferences.defaultHighlightColor).rawValue
         )
+    }
+
+    func updateAnnotationColor(_ annotationID: String, color: HighlightColor) {
+        guard let database,
+              var target = annotations.first(where: { $0.id == annotationID }) else { return }
+        target.color = color.rawValue
+        target.updatedAt = .now
+        preferences.defaultHighlightColor = color
+        do {
+            try database.saveAnnotation(target)
+            loadAnnotations()
+            notesCenter?.invalidate()
+        } catch {
+            notice = AppNotice(title: "无法更新高亮颜色", message: error.localizedDescription)
+        }
+    }
+
+    func clearActiveSelection() {
+        currentSelection = nil
+        activeHighlightID = nil
+        clearSelectionRequestID = UUID()
+    }
+
+    private func cancelPendingAnnotationEditorLoad() {
+        annotationEditorLoadTask?.cancel()
+        annotationEditorLoadTask = nil
+        annotationEditorGeneration = UUID()
+        editingAnnotationEntry = nil
+    }
+
+    func beginEditingAnnotation(_ annotation: Annotation) {
+        guard isReadingWorkspaceOpen,
+              let spaceID = selectedSpaceID,
+              let sourceID = selectedSourceID,
+              annotation.sourceID == sourceID else { return }
+        annotationEditorLoadTask?.cancel()
+        annotationEditorGeneration = UUID()
+        let editGeneration = annotationEditorGeneration
+        let workspace = workspaceGeneration
+        let presentation = contentGeneration
+        annotationEditorLoadTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.annotationEditorGeneration == editGeneration {
+                    self.annotationEditorLoadTask = nil
+                }
+            }
+            do {
+                let entry = try await self.notesEntry(for: annotation)
+                try Task.checkCancellation()
+                guard self.isReadingWorkspaceOpen,
+                      self.selectedSpaceID == spaceID,
+                      self.selectedSourceID == sourceID,
+                      self.workspaceGeneration == workspace,
+                      self.contentGeneration == presentation,
+                      self.annotationEditorGeneration == editGeneration else { return }
+                self.editingAnnotationEntry = entry
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.isReadingWorkspaceOpen,
+                      self.selectedSpaceID == spaceID,
+                      self.selectedSourceID == sourceID,
+                      self.workspaceGeneration == workspace,
+                      self.contentGeneration == presentation,
+                      self.annotationEditorGeneration == editGeneration else { return }
+                self.notice = AppNotice(title: "无法读取标注", message: error.localizedDescription)
+            }
+        }
+    }
+
+    func zoomInReader() {
+        guard isReadingWorkspaceOpen else { return }
+        if presentationDocument?.surface == .pdfKit {
+            externalPDFZoomRequest = PDFZoomRequest(action: .zoomIn)
+        } else {
+            preferences.fontSize = min(30, preferences.fontSize + 1)
+        }
+    }
+
+    func zoomOutReader() {
+        guard isReadingWorkspaceOpen else { return }
+        if presentationDocument?.surface == .pdfKit {
+            externalPDFZoomRequest = PDFZoomRequest(action: .zoomOut)
+        } else {
+            preferences.fontSize = max(12, preferences.fontSize - 1)
+        }
+    }
+
+    func resetReaderZoom() {
+        guard isReadingWorkspaceOpen else { return }
+        if presentationDocument?.surface == .pdfKit {
+            externalPDFZoomRequest = PDFZoomRequest(action: .fitWidth)
+        } else {
+            preferences.fontSize = 17
+        }
     }
 
     func addNote(_ text: String) {
@@ -1330,10 +1563,43 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func isExclusiveSingleSource(_ sourceID: String, in spaceID: String) -> Bool {
+        guard sourceIDs(in: spaceID) == [sourceID] else { return false }
+        if let database, let containing = try? database.spaceIDs(containing: sourceID) {
+            return containing == [spaceID]
+        }
+        var containingCount = 0
+        for candidate in spaces where sourceIDs(in: candidate.id).contains(sourceID) {
+            containingCount += 1
+            if containingCount > 1 { return false }
+        }
+        return containingCount == 1
+    }
+
+    func isSpaceEffectivelyFavorite(_ spaceID: String) -> Bool {
+        guard let space = spaces.first(where: { $0.id == spaceID }) else { return false }
+        if space.isFavorite { return true }
+        let ids = sourceIDs(in: spaceID)
+        if ids.count == 1,
+           let soleID = ids.first,
+           isExclusiveSingleSource(soleID, in: spaceID),
+           source(id: soleID)?.isFavorite == true {
+            return true
+        }
+        return false
+    }
+
     func toggleSpaceFavorite(_ spaceID: String) {
-        guard let space = spaces.first(where: { $0.id == spaceID }), let database else { return }
+        guard spaces.contains(where: { $0.id == spaceID }), let database else { return }
+        let ids = sourceIDs(in: spaceID)
+        let nextFavorite = !isSpaceEffectivelyFavorite(spaceID)
         do {
-            try database.updateSpace(id: spaceID, isFavorite: !space.isFavorite)
+            try database.updateSpace(id: spaceID, isFavorite: nextFavorite)
+            if ids.count == 1,
+               let soleSourceID = ids.first,
+               try database.spaceIDs(containing: soleSourceID) == [spaceID] {
+                try database.updateSourceFavorite(id: soleSourceID, isFavorite: nextFavorite)
+            }
             try reloadLibraryState(preservingSelection: true)
         } catch {
             notice = AppNotice(title: "无法更新收藏", message: error.localizedDescription)
@@ -1342,8 +1608,15 @@ final class AppModel: ObservableObject {
 
     func toggleSourceFavorite(_ sourceID: String) {
         guard let source = source(id: sourceID), let database else { return }
+        let nextFavorite = !source.isFavorite
         do {
-            try database.updateSourceFavorite(id: sourceID, isFavorite: !source.isFavorite)
+            try database.updateSourceFavorite(id: sourceID, isFavorite: nextFavorite)
+            let containingSpaces = try database.spaceIDs(containing: sourceID)
+            if containingSpaces.count == 1,
+               let soleSpaceID = containingSpaces.first,
+               sourceIDs(in: soleSpaceID) == [sourceID] {
+                try database.updateSpace(id: soleSpaceID, isFavorite: nextFavorite)
+            }
             try reloadLibraryState(preservingSelection: true)
         } catch {
             notice = AppNotice(title: "无法更新收藏", message: error.localizedDescription)
@@ -2169,7 +2442,8 @@ final class AppModel: ObservableObject {
         kind: AnnotationKind,
         locator explicitLocator: Locator? = nil,
         selectedText: String?,
-        note: String?
+        note: String?,
+        color explicitColor: String? = nil
     ) {
         guard let database,
               let spaceID = selectedSpaceID,
@@ -2192,6 +2466,9 @@ final class AppModel: ObservableObject {
         } else {
             locator = currentPositionLocator ?? document.locator
         }
+        let resolvedColor: String? = kind == .highlight
+            ? (explicitColor ?? preferences.defaultHighlightColor.rawValue)
+            : nil
         let annotation = Annotation(
             id: UUID().uuidString.lowercased(),
             spaceID: spaceID,
@@ -2202,7 +2479,7 @@ final class AppModel: ObservableObject {
             anchorState: .current,
             selectedText: selectedText,
             note: note,
-            color: kind == .highlight ? "yellow" : nil,
+            color: resolvedColor,
             createdAt: .now,
             updatedAt: .now
         )
@@ -2210,8 +2487,10 @@ final class AppModel: ObservableObject {
             try database.saveAnnotation(annotation)
             loadAnnotations()
             notesCenter?.invalidate()
-            inspectorTab = .annotations
-            isInspectorPresented = true
+            if kind == .note {
+                inspectorTab = .annotations
+                isInspectorPresented = true
+            }
         } catch {
             notice = AppNotice(title: "无法保存标注", message: error.localizedDescription)
         }
@@ -2232,7 +2511,7 @@ final class AppModel: ObservableObject {
     private func recordPositionAndHistory(locator: Locator) {
         guard let database, let spaceID = selectedSpaceID else { return }
         currentPositionLocator = locator
-        guard !isAnnotationPreview else { return }
+        guard !isPinnedToNonLatestSnapshot else { return }
         let existing = currentProgress.sourcePositions[locator.sourceID]
         if var existing, existing.locator == locator {
             // The exact position is already durable. In particular, a relocated
@@ -2302,8 +2581,12 @@ final class AppModel: ObservableObject {
     func transitionWorkspace(to _: String?) {
         flushReadingPosition()
         notesOpenGeneration = UUID()
-        annotationPreviewSnapshotID = nil
-        isSyncPinnedHistoricalSnapshot = false
+        inspectorAnnotationOpenTask?.cancel()
+        inspectorAnnotationOpenTask = nil
+        inspectorAnnotationOpenID = UUID()
+        cancelPendingAnnotationEditorLoad()
+        revisionDisplayMode = .live
+        activeHighlightID = nil
         workspaceGeneration = UUID()
         contentGeneration = UUID()
         contentTask?.cancel()
@@ -2311,6 +2594,7 @@ final class AppModel: ObservableObject {
         positionSaveTask?.cancel()
         agentTask?.cancel()
         currentSelection = nil
+        pinnedPositionDisplayLabel = nil
         currentPositionLocator = nil
         evidenceAnswer = nil
         evidenceQAHistory = []
@@ -2996,14 +3280,14 @@ final class AppModel: ObservableObject {
         guard spaceSourceIDs.contains(openSourceID) else {
             positionSaveTask?.cancel()
             pendingPositionUpdate = nil
-            isSyncPinnedHistoricalSnapshot = false
+            pinnedPositionDisplayLabel = nil
+            revisionDisplayMode = .live
             if let nextSourceID = spaceSourceIDs.first {
                 openSource(nextSourceID, locator: nil, captureOutgoingPosition: false)
             } else {
                 contentTask?.cancel()
                 contentGeneration = UUID()
                 selectedSourceID = nil
-                annotationPreviewSnapshotID = nil
                 adapterPlan = nil
                 contentNodes = []
                 presentationState = .empty
@@ -3037,30 +3321,40 @@ final class AppModel: ObservableObject {
             && presentationDocument?.locator.snapshotID != latestSnapshotID
 
         if latestContentAvailable {
-            if (snapshotChanged && annotationPreviewSnapshotID == nil)
-                || isSyncPinnedHistoricalSnapshot
-                || (blobJustMaterialized && annotationPreviewSnapshotID == nil) {
+            if (snapshotChanged && revisionDisplayMode == .live)
+                || syncPinnedSnapshotID != nil
+                || (blobJustMaterialized && revisionDisplayMode == .live) {
+                let resumeLocator = currentPositionLocator
                 positionSaveTask?.cancel()
                 pendingPositionUpdate = nil
-                isSyncPinnedHistoricalSnapshot = false
+                pinnedPositionDisplayLabel = nil
+                revisionDisplayMode = .live
                 openSource(
                     openSourceID,
-                    locator: nil,
+                    locator: resumeLocator,
                     captureOutgoingPosition: false,
-                    annotationSnapshotID: nil
+                    revisionMode: .live,
+                    allowLocatorFallback: true
                 )
             }
         } else if snapshotChanged,
-                  annotationPreviewSnapshotID == nil,
+                  revisionDisplayMode == .live,
                   let previousOpenSnapshotID,
                   snapshots.contains(where: { $0.id == previousOpenSnapshotID }) {
             // The remote source moved to a newer snapshot whose immutable blob has not finished
-            // downloading yet. Explicitly pin the live presentation to its historical snapshot so
-            // `selectedSnapshot`, annotations, and reading positions stay revision-consistent.
+            // downloading yet. Explicitly pin the live presentation to its prior snapshot so
+            // `selectedSnapshot`, annotations, and reading positions stay revision-consistent
+            // without presenting a misleading historical-note review banner.
             positionSaveTask?.cancel()
+            if pendingPositionUpdate?.update.locator.sourceID == openSourceID {
+                pinnedPositionDisplayLabel = pendingPositionUpdate?.update.displayLabel
+            }
             pendingPositionUpdate = nil
-            annotationPreviewSnapshotID = previousOpenSnapshotID
-            isSyncPinnedHistoricalSnapshot = true
+            revisionDisplayMode = .syncPinned(
+                snapshotID: previousOpenSnapshotID,
+                pendingSnapshotID: latestSnapshotID
+            )
+            refreshReadingPositionDisplay()
         }
     }
 

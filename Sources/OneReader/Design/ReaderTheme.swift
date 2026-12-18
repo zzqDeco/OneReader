@@ -73,7 +73,8 @@ enum ReaderTheme {
     )
 #endif
 
-    static let proseMaxWidth: CGFloat = 720
+    static let sepiaPaper = Color(red: 0.957, green: 0.929, blue: 0.863)
+    static let proseMaxWidth: CGFloat = 960
     static let compactInset: CGFloat = 22
     static let panelRadius: CGFloat = 12
     static let coverRadius: CGFloat = 10

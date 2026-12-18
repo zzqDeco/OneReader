@@ -1912,9 +1912,12 @@ final class CloudKitSyncTests: XCTestCase {
             newlyMaterializedSnapshotIDs: pendingApply.newlyMaterializedSnapshotIDs
         )
 
-        // Because v2's blob is NOT on disk yet, Model B pins `selectedSnapshot` to v1 so
-        // presentation, selectedSnapshot, and bookmark creation stay revision-consistent!
-        XCTAssertEqual(modelB.annotationPreviewSnapshotID, impV1.snapshot.id)
+        // Because v2's blob is NOT on disk yet, Model B pins `selectedSnapshot` to v1 via
+        // `.syncPinned` so presentation, selectedSnapshot, and bookmark creation stay
+        // revision-consistent without showing a historical-note review banner.
+        XCTAssertEqual(modelB.syncPinnedSnapshotID, impV1.snapshot.id)
+        XCTAssertFalse(modelB.isAnnotationPreview)
+        XCTAssertNil(modelB.annotationPreviewSnapshotID)
         XCTAssertEqual(modelB.selectedSnapshot?.id, impV1.snapshot.id)
         XCTAssertEqual(modelB.presentationDocument?.locator.snapshotID, impV1.snapshot.id)
 
@@ -1929,11 +1932,12 @@ final class CloudKitSyncTests: XCTestCase {
         // Wait for Model B's automatic sync reload to unpin and render the new v2 snapshot!
         for _ in 0..<50 {
             if modelB.presentationDocument?.locator.snapshotID == candidateV2.snapshot.id
-                && modelB.annotationPreviewSnapshotID == nil {
+                && modelB.syncPinnedSnapshotID == nil {
                 break
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+        XCTAssertNil(modelB.syncPinnedSnapshotID)
         XCTAssertNil(modelB.annotationPreviewSnapshotID)
         XCTAssertEqual(modelB.selectedSnapshot?.id, candidateV2.snapshot.id)
         XCTAssertEqual(modelB.presentationDocument?.locator.snapshotID, candidateV2.snapshot.id)

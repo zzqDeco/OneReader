@@ -206,16 +206,67 @@ struct Locator: Codable, Hashable, Sendable {
         if let pageIndex = pdfPageIndex {
             return "第 \(pageIndex + 1) 页"
         }
-        if let path = relativePath {
-            if let startLine = lineRange?.lowerBound {
-                let endLine = lineRange?.upperBound ?? startLine
-                return endLine == startLine
-                    ? "\(path):\(startLine)"
-                    : "\(path):\(startLine)-\(endLine)"
+        if let rawPath = relativePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPath.isEmpty,
+           rawPath != "." {
+            let displayPath = Self.readableRelativePath(rawPath, adapterID: adapterID)
+            if let range = lineRange {
+                let lineLabel = range.lowerBound == range.upperBound
+                    ? "第 \(range.lowerBound) 行"
+                    : "第 \(range.lowerBound)–\(range.upperBound) 行"
+                return "\(displayPath) · \(lineLabel)"
             }
-            return path
+            if let percent = scrollPercentageDescription {
+                return "\(displayPath) · \(percent)"
+            }
+            return displayPath
         }
-        return structuralPath ?? adapterID
+        if let range = lineRange {
+            return range.lowerBound == range.upperBound
+                ? "第 \(range.lowerBound) 行"
+                : "第 \(range.lowerBound)–\(range.upperBound) 行"
+        }
+        if let structuralPath = structuralPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !structuralPath.isEmpty,
+           !Self.isRawDOMSelector(structuralPath) {
+            return structuralPath
+        }
+        if let percent = scrollPercentageDescription {
+            return "阅读进度 \(percent)"
+        }
+        return adapterID == "onereader.quicklook" ? "来源位置" : "正文位置"
+    }
+
+    private var scrollPercentageDescription: String? {
+        guard let fraction = payload["scrollFraction"].flatMap(Double.init),
+              fraction.isFinite else { return nil }
+        return "\(Int((min(max(fraction, 0), 1) * 100).rounded()))%"
+    }
+
+    private static func readableRelativePath(_ path: String, adapterID: String) -> String {
+        guard adapterID == "onereader.epub" else { return path }
+        let ignoredPrefixes = ["OEBPS/", "OPS/", "EPUB/", "Text/", "xhtml/", "html/"]
+        var cleaned = path
+        while cleaned.hasPrefix("/") { cleaned.removeFirst() }
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in ignoredPrefixes where cleaned.lowercased().hasPrefix(prefix.lowercased()) {
+                cleaned = String(cleaned.dropFirst(prefix.count))
+                changed = true
+            }
+        }
+        let stem = (cleaned as NSString).deletingPathExtension
+        return stem.isEmpty ? cleaned : stem
+    }
+
+    private static func isRawDOMSelector(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        return lower == "body"
+            || lower.hasPrefix("body >")
+            || lower.hasPrefix("html >")
+            || lower.contains(":nth-of-type(")
+            || lower.contains(":nth-child(")
     }
 
     var relativePath: String? {
@@ -359,6 +410,17 @@ enum UnitProgressState: String, Codable, Sendable {
     case completed
     case skipped
     case needsReview
+
+    var localizedTitle: String {
+        switch self {
+        case .unseen: "未开始"
+        case .previewed: "已浏览"
+        case .reading: "阅读中"
+        case .completed: "已完成"
+        case .skipped: "已跳过"
+        case .needsReview: "待回顾"
+        }
+    }
 }
 
 struct UnitProgress: Codable, Hashable, Sendable {

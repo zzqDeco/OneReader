@@ -65,6 +65,7 @@ struct NativeMarkdownRenderer: MarkupVisitor {
 
     let fontSize: CGFloat
     let lineSpacing: CGFloat
+    let fontFamily: ReaderFontFamily
     let resourceRootURL: URL?
     let documentBaseURL: URL?
     let maximumImageWidth: CGFloat
@@ -81,12 +82,14 @@ struct NativeMarkdownRenderer: MarkupVisitor {
     init(
         fontSize: CGFloat,
         lineSpacing: CGFloat,
+        fontFamily: ReaderFontFamily = .serif,
         resourceRootURL: URL? = nil,
         documentBaseURL: URL? = nil,
         maximumImageWidth: CGFloat = 680
     ) {
         self.fontSize = fontSize
         self.lineSpacing = lineSpacing
+        self.fontFamily = fontFamily
         self.resourceRootURL = resourceRootURL
         self.documentBaseURL = documentBaseURL
         self.maximumImageWidth = maximumImageWidth
@@ -724,15 +727,22 @@ struct NativeMarkdownRenderer: MarkupVisitor {
         ofSize size: CGFloat,
         weight: PlatformFont.Weight = .regular
     ) -> PlatformFont {
-        let system = PlatformFont.systemFont(ofSize: size, weight: weight)
-        guard let descriptor = system.fontDescriptor.withDesign(.serif) else {
-            return system
-        }
+        switch fontFamily {
+        case .monospaced:
+            return PlatformFont.monospacedSystemFont(ofSize: size, weight: weight)
+        case .sansSerif:
+            return PlatformFont.systemFont(ofSize: size, weight: weight)
+        case .serif:
+            let system = PlatformFont.systemFont(ofSize: size, weight: weight)
+            guard let descriptor = system.fontDescriptor.withDesign(.serif) else {
+                return system
+            }
 #if os(macOS)
-        return PlatformFont(descriptor: descriptor, size: size) ?? system
+            return PlatformFont(descriptor: descriptor, size: size) ?? system
 #else
-        return PlatformFont(descriptor: descriptor, size: size)
+            return PlatformFont(descriptor: descriptor, size: size)
 #endif
+        }
     }
 
     private func trimTrailingNewlines(_ value: NSMutableAttributedString) {
