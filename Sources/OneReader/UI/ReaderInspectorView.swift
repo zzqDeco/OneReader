@@ -150,13 +150,7 @@ struct ReaderInspectorView: View {
             } else {
                 List(model.annotations) { annotation in
                     Button {
-                        Task {
-                            do {
-                                if let entry = try await model.notesEntry(for: annotation) {
-                                    await model.notesCenter?.open(entry)
-                                }
-                            } catch { model.notice = AppNotice(title: "无法打开标注", message: error.localizedDescription) }
-                        }
+                        model.openInspectorAnnotation(annotation)
                     } label: {
                         AnnotationRow(annotation: annotation, status: annotationStatus(annotation))
                     }
@@ -533,7 +527,9 @@ private struct AnnotationRow: View {
     }
 
     private var color: Color {
-        annotation.kind == .highlight ? ReaderTheme.orange : ReaderTheme.teal
+        annotation.kind == .highlight
+            ? InlineHighlightSupport.swatchColor(for: HighlightColor.resolved(from: annotation.color))
+            : ReaderTheme.teal
     }
 }
 

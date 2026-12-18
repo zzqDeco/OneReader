@@ -135,17 +135,62 @@ enum PDFViewportAnchor {
 @MainActor
 class ReadingPDFView: PDFView {
     var pendingAnchor: ((PDFView) -> Void)?
-#if os(iOS)
     var onViewportLayout: ((PDFView) -> Void)?
-#endif
+    var onHighlightTap: ((String) -> Void)?
     private var anchorScheduled = false
 
 #if os(macOS)
     override func layout() {
         super.layout()
+        onViewportLayout?(self)
         schedulePendingAnchor()
     }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        guard currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard let page = page(for: point, nearest: false) else { return }
+        let pagePoint = convert(point, to: page)
+        if let hit = page.annotation(at: pagePoint),
+           hit.userName == InlineHighlightSupport.pdfAnnotationUserName,
+           let id = hit.contents, !id.isEmpty {
+            onHighlightTap?(id)
+        }
+    }
 #else
+    private final class SimultaneousTapDelegate: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool { true }
+    }
+
+    private let highlightTapDelegate = SimultaneousTapDelegate()
+    private var highlightTapInstalled = false
+
+    func installHighlightTapIfNeeded() {
+        guard !highlightTapInstalled else { return }
+        highlightTapInstalled = true
+        let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleHighlightTap(_:)))
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = highlightTapDelegate
+        addGestureRecognizer(recognizer)
+    }
+
+    @objc private func handleHighlightTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended,
+              currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true else { return }
+        let point = recognizer.location(in: self)
+        guard let page = page(for: point, nearest: false) else { return }
+        let pagePoint = convert(point, to: page)
+        if let hit = page.annotation(at: pagePoint),
+           hit.userName == InlineHighlightSupport.pdfAnnotationUserName,
+           let id = hit.contents, !id.isEmpty {
+            onHighlightTap?(id)
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         onViewportLayout?(self)

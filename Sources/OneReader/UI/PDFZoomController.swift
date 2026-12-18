@@ -1,6 +1,9 @@
-#if os(iOS)
-import PDFKit
+#if os(macOS)
+import AppKit
+#else
 import UIKit
+#endif
+import PDFKit
 
 /// PDFKit owns the live pinch scale. Only a changed default, a width change,
 /// or a new explicit command may write the scale back to the mounted view.
@@ -90,6 +93,7 @@ final class PDFZoomController {
     func alignHorizontally(_ page: PDFPage, in view: PDFView, onlyIfFitting: Bool = false) {
         let displayed = view.convert(page.bounds(for: view.displayBox), from: page)
         guard !onlyIfFitting || displayed.width <= view.bounds.width + 0.5 else { return }
+#if os(iOS)
         var ancestor = view.documentView?.superview
         while let current = ancestor {
             if let scroll = current as? UIScrollView {
@@ -106,6 +110,20 @@ final class PDFZoomController {
             }
             ancestor = current.superview
         }
+#else
+        guard let documentView = view.documentView,
+              let scroll = documentView.enclosingScrollView else { return }
+        let clip = scroll.contentView
+        let pageInDoc = documentView.convert(displayed, from: view)
+        let visibleWidth = clip.bounds.width
+        let maximum = max(0, documentView.bounds.width - visibleWidth)
+        let x = min(max(pageInDoc.midX - visibleWidth / 2, 0), maximum)
+        guard x.isFinite else { return }
+        if abs(clip.bounds.origin.x - x) > 0.5 {
+            clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
+            scroll.reflectScrolledClipView(clip)
+        }
+#endif
     }
 
     private func fitScale(for page: PDFPage, in view: PDFView) -> CGFloat? {
@@ -125,4 +143,3 @@ final class PDFZoomController {
         return Double(view.scaleFactor / fitWidthScale)
     }
 }
-#endif

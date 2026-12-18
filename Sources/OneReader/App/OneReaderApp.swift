@@ -126,6 +126,26 @@ public struct OneReaderScene: Scene {
                     model.revealReaderNavigation(.search)
                 }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("放大") {
+                    model.zoomInReader()
+                }
+                .keyboardShortcut("=", modifiers: [.command])
+                .disabled(!model.isReadingWorkspaceOpen || model.presentationDocument == nil)
+
+                Button("缩小") {
+                    model.zoomOutReader()
+                }
+                .keyboardShortcut("-", modifiers: [.command])
+                .disabled(!model.isReadingWorkspaceOpen || model.presentationDocument == nil)
+
+                Button("实际大小 / 适合宽度") {
+                    model.resetReaderZoom()
+                }
+                .keyboardShortcut("0", modifiers: [.command])
+                .disabled(!model.isReadingWorkspaceOpen || model.presentationDocument == nil)
             }
             CommandMenu("窗口布局") {
                 Button("紧凑窗口") {
