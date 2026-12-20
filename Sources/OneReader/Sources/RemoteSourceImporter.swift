@@ -696,26 +696,32 @@ actor RemoteSourceImporter {
         defaultBranch: String,
         allowedAPIHosts: Set<String>
     ) async throws -> GitHubSnapshotCommit {
-        let primaryRef = coordinate.requestedRef ?? defaultBranch
-        do {
+        guard let requestedRef = coordinate.requestedRef else {
             return try await fetchGitHubCommit(
                 coordinate: coordinate,
-                ref: primaryRef,
+                ref: defaultBranch,
                 allowedAPIHosts: allowedAPIHosts
             )
-        } catch let error as RemoteSourceError {
-            if let requestedRef = coordinate.requestedRef,
-               requestedRef.hasPrefix(defaultBranch + "/"),
-               case .httpStatus(let code) = error,
-               code == 404 || code == 422 {
+        }
+        let segments = requestedRef.split(separator: "/").map(String.init)
+        var lastError: Error?
+        for count in stride(from: segments.count, through: 1, by: -1) {
+            let candidateRef = segments.prefix(count).joined(separator: "/")
+            do {
                 return try await fetchGitHubCommit(
                     coordinate: coordinate,
-                    ref: defaultBranch,
+                    ref: candidateRef,
                     allowedAPIHosts: allowedAPIHosts
                 )
+            } catch let error as RemoteSourceError {
+                if case .httpStatus(let code) = error, code == 404 || code == 422 {
+                    lastError = error
+                    continue
+                }
+                throw error
             }
-            throw error
         }
+        throw lastError ?? RemoteSourceError.invalidGitHubMetadata
     }
 
     private func fetchGitHubCommit(

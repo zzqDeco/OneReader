@@ -11,6 +11,7 @@ architecture document.
 | Versioned derived translation cache and transactional commit | [Translation persistence](Sources/OneReader/Persistence/TranslationPersistence.swift.md) |
 | Reader annotations, progress, presentation, and preferences | [Reader workspace models](Sources/OneReader/Domain/ReaderWorkspaceModels.swift.md) |
 | Application state, evidence preview and intent continuation | [App model](Sources/OneReader/App/AppModel.swift.md) |
+| In-reader find orchestration and contained link navigation | [Reader find and links](Sources/OneReader/App/AppModel+ReaderFind.swift.md) |
 | Capture/import and Space organization contracts | [Capture models](Sources/OneReader/Domain/CaptureModels.swift.md) |
 | Atomic capture handoff | [Capture staging](Sources/OneReader/Persistence/CaptureStagingStore.swift.md) |
 | Inbox migration and attempt fencing | [Capture persistence](Sources/OneReader/Persistence/CapturePersistence.swift.md) |

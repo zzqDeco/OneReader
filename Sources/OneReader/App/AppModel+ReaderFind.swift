@@ -167,14 +167,42 @@ extension AppModel {
         limit: Int
     ) async throws -> [ContentSearchHit] {
         switch document.surface {
-        case .nativeText, .nativeMarkdown, .nativeCode:
-            return try findMatchesInText(
-                query: needle,
-                content: document.content ?? "",
-                baseLocator: document.locator,
-                title: document.title,
-                limit: limit
-            )
+        case .nativeText, .nativeCode:
+            let content = document.content ?? ""
+            let baseLocator = document.locator
+            let title = document.title
+            let worker = Task.detached(priority: .userInitiated) {
+                try Self.findMatchesInText(
+                    query: needle,
+                    content: content,
+                    baseLocator: baseLocator,
+                    title: title,
+                    limit: limit
+                )
+            }
+            return try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+        case .nativeMarkdown:
+            let content = document.content ?? ""
+            let baseLocator = document.locator
+            let title = document.title
+            let worker = Task.detached(priority: .userInitiated) {
+                try Self.findMatchesInMarkdown(
+                    query: needle,
+                    content: content,
+                    baseLocator: baseLocator,
+                    title: title,
+                    limit: limit
+                )
+            }
+            return try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
         case .pdfKit:
             if let plan,
                let coordinator,
@@ -208,13 +236,23 @@ extension AppModel {
         case .sanitizedWeb:
             if document.locator.adapterID == HTMLAdapter.id
                 || document.locator.adapterID == WebSnapshotAdapter.id {
-                return try findMatchesInHTML(
-                    query: needle,
-                    html: document.content ?? "",
-                    baseLocator: document.locator,
-                    title: document.title,
-                    limit: limit
-                )
+                let html = document.content ?? ""
+                let baseLocator = document.locator
+                let title = document.title
+                let worker = Task.detached(priority: .userInitiated) {
+                    try Self.findMatchesInHTML(
+                        query: needle,
+                        html: html,
+                        baseLocator: baseLocator,
+                        title: title,
+                        limit: limit
+                    )
+                }
+                return try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
             }
             guard let plan, let coordinator else { return [] }
             if plan.primaryAdapterID == DirectoryAdapter.id,
@@ -248,7 +286,7 @@ extension AppModel {
         }
     }
 
-    private static func findMatchesInHTML(
+    nonisolated private static func findMatchesInHTML(
         query needle: String,
         html: String,
         baseLocator: Locator,
@@ -309,7 +347,93 @@ extension AppModel {
         return hits
     }
 
-    private static func findMatchesInText(
+    nonisolated static func findMatchesInMarkdown(
+        query needle: String,
+        content: String,
+        baseLocator: Locator,
+        title: String,
+        limit: Int
+    ) throws -> [ContentSearchHit] {
+        guard !content.isEmpty else { return [] }
+        try Task.checkCancellation()
+        var renderer = NativeMarkdownRenderer(
+            fontSize: 16,
+            lineSpacing: 6,
+            resourceRootURL: nil,
+            documentBaseURL: nil
+        )
+        let rendered = renderer.render(content)
+        let renderedText = rendered.string
+        guard !renderedText.isEmpty else { return [] }
+        var searchRange = renderedText.startIndex..<renderedText.endIndex
+        var hits: [ContentSearchHit] = []
+        let sourceUTF16 = content.utf16
+        while hits.count < limit,
+              let range = renderedText.range(of: needle, options: [.caseInsensitive], range: searchRange) {
+            try Task.checkCancellation()
+            let nsRenderedRange = NSRange(range, in: renderedText)
+            let excerpt = AdapterUtilities.excerpt(from: renderedText, matching: range)
+            let prefixStart = renderedText.index(
+                range.lowerBound,
+                offsetBy: -32,
+                limitedBy: renderedText.startIndex
+            ) ?? renderedText.startIndex
+            let suffixEnd = renderedText.index(
+                range.upperBound,
+                offsetBy: 32,
+                limitedBy: renderedText.endIndex
+            ) ?? renderedText.endIndex
+            let prefixText = String(renderedText[prefixStart..<range.lowerBound])
+            let suffixText = String(renderedText[range.upperBound..<suffixEnd])
+            var payload = baseLocator.payload
+            ["positionKind", "textViewportOffsetY", "textViewportX", "renderedStartUTF16", "startUTF16", "endUTF16", "startLine"]
+                .forEach { payload[$0] = nil }
+            payload["renderedStartUTF16"] = String(nsRenderedRange.location)
+            if let sourceRange = MarkdownSourceMap.sourceRange(
+                forRenderedRange: nsRenderedRange,
+                in: rendered
+            ) {
+                payload["startUTF16"] = String(sourceRange.location)
+                payload["endUTF16"] = String(NSMaxRange(sourceRange))
+                let clampedOffset = min(max(0, sourceRange.location), sourceUTF16.count)
+                let utf16Index = sourceUTF16.index(sourceUTF16.startIndex, offsetBy: clampedOffset)
+                let line = content[..<utf16Index].unicodeScalars.reduce(1) { count, scalar in
+                    count + (scalar == "\n" ? 1 : 0)
+                }
+                payload["startLine"] = String(line)
+            }
+            let locator = Locator(
+                sourceID: baseLocator.sourceID,
+                snapshotID: baseLocator.snapshotID,
+                adapterID: baseLocator.adapterID,
+                schemaVersion: baseLocator.schemaVersion,
+                payload: payload,
+                structuralPath: baseLocator.relativePath ?? baseLocator.structuralPath,
+                textQuote: TextQuote(
+                    prefix: prefixText.isEmpty ? nil : prefixText,
+                    exact: String(renderedText[range]),
+                    suffix: suffixText.isEmpty ? nil : suffixText
+                ),
+                fingerprint: AdapterUtilities.sha256(excerpt)
+            )
+            hits.append(
+                ContentSearchHit(
+                    id: "\(locator.stableID):find:\(hits.count)",
+                    sourceID: baseLocator.sourceID,
+                    snapshotID: baseLocator.snapshotID,
+                    adapterID: baseLocator.adapterID,
+                    locator: locator,
+                    title: title,
+                    context: excerpt,
+                    rank: 1 / Double(hits.count + 1)
+                )
+            )
+            searchRange = range.upperBound..<renderedText.endIndex
+        }
+        return hits
+    }
+
+    nonisolated private static func findMatchesInText(
         query needle: String,
         content: String,
         baseLocator: Locator,
@@ -538,7 +662,7 @@ extension AppModel {
                 && node.locator.snapshotID == baseLocator.snapshotID
                 && node.locator.relativePath == target.path
         }) {
-            openLocator(matchingNode.locator)
+            openLocator(Self.applyingFragment(target.fragment, to: matchingNode.locator))
         }
     }
 

@@ -618,6 +618,8 @@ final class ReaderUXWave2Tests: XCTestCase {
             .write(to: repo.appendingPathComponent("guide.md"))
         try Data("<html><body><p>Alpha token one.</p><p>Beta token two.</p><p>Gamma token three.</p></body></html>".utf8)
             .write(to: repo.appendingPathComponent("page.html"))
+        try Data("<html><body><h2 id=\"intro\">Intro</h2><p>Target HTML section.</p></body></html>".utf8)
+            .write(to: repo.appendingPathComponent("other.html"))
 
         let suite = "OneReaderTests.Wave2.CodexFixes.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -659,6 +661,17 @@ final class ReaderUXWave2Tests: XCTestCase {
         }
         XCTAssertTrue(model.readerFindMatches[1].locator.textQuote?.prefix?.contains("Beta") == true)
 
+        // Local directory HTML link with #fragment preserves fragment on opened locator.
+        let htmlBase = try XCTUnwrap(model.presentationDocument?.locator)
+        let htmlFragmentLink = try XCTUnwrap(
+            URL(string: "onereader-content:/other.html#intro")
+        )
+        model.openPresentationLink(htmlFragmentLink, from: htmlBase)
+        try await waitUntil(timeout: .seconds(5)) {
+            model.presentationDocument?.locator.relativePath == "other.html"
+        }
+        XCTAssertEqual(model.presentationDocument?.locator.payload["fragment"], "intro")
+
         // Switching to another document in the same directory invalidates old find results.
         let readmeNode = try XCTUnwrap(model.contentNodes.first { $0.locator.relativePath == "README.md" })
         model.openNode(readmeNode)
@@ -666,6 +679,109 @@ final class ReaderUXWave2Tests: XCTestCase {
             model.presentationDocument?.locator.relativePath == "README.md"
         }
         XCTAssertTrue(model.readerFindMatches.isEmpty)
+    }
+
+    func testMarkdownFindSearchesRenderedTextAndExcludesRawLinkURLs() throws {
+        let content = """
+        # Title
+
+        Read the [Visible Guide](https://hidden.example/secret-slug) and **bold** phrase.
+        """
+        let baseLocator = Locator(
+            sourceID: "src-md",
+            snapshotID: "snap-md",
+            adapterID: MarkdownAdapter.id,
+            payload: ["path": "doc.md"]
+        )
+        let hiddenHits = try AppModel.findMatchesInMarkdown(
+            query: "secret-slug",
+            content: content,
+            baseLocator: baseLocator,
+            title: "doc.md",
+            limit: 50
+        )
+        XCTAssertTrue(hiddenHits.isEmpty, "Raw Markdown link destinations must not appear as rendered find hits")
+
+        let labelHits = try AppModel.findMatchesInMarkdown(
+            query: "Visible Guide",
+            content: content,
+            baseLocator: baseLocator,
+            title: "doc.md",
+            limit: 50
+        )
+        XCTAssertEqual(labelHits.count, 1)
+        XCTAssertEqual(labelHits[0].locator.textQuote?.exact, "Visible Guide")
+        XCTAssertNotNil(labelHits[0].locator.payload["startUTF16"])
+        XCTAssertNotNil(labelHits[0].locator.payload["renderedStartUTF16"])
+
+        let formattedHits = try AppModel.findMatchesInMarkdown(
+            query: "bold phrase",
+            content: content,
+            baseLocator: baseLocator,
+            title: "doc.md",
+            limit: 50
+        )
+        XCTAssertEqual(formattedHits.count, 1)
+        XCTAssertEqual(formattedHits[0].locator.textQuote?.exact, "bold phrase")
+    }
+
+    func testGitHubTreeSubdirectoryUnderNonDefaultBranchResolvesLongestValidRefPrefix() async throws {
+        let root = try makeTempDir("GitHubBranchSubdir")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = try makeGitHubArchive(root: root, name: "feature.zip", body: "# Feature Docs")
+        let featureCommit = String(repeating: "f", count: 40)
+
+        let database = try LibraryDatabase(rootURL: root.appendingPathComponent("Library"))
+        let library = try ManagedLibrary(
+            database: database,
+            storagePolicy: LibraryStoragePolicy(
+                largeImportThreshold: .max,
+                minimumFreeCapacity: 0,
+                capacityProvider: { _ in .max }
+            )
+        )
+
+        let paths = LockedBox([String]())
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Wave2MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        Wave2MockURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? url.path
+            paths.withLock { $0.append(path) }
+            if url.host == "api.github.com", path == "/repos/owner/repo" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(#"{"name":"repo","default_branch":"main"}"#.utf8)
+                )
+            }
+            if url.host == "api.github.com", path == "/repos/owner/repo/commits/feature" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data("{\"sha\":\"\(featureCommit)\"}".utf8)
+                )
+            }
+            if url.host == "codeload.github.com", path == "/owner/repo/zip/\(featureCommit)" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/zip"])!,
+                    archive
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { Wave2MockURLProtocol.handler = nil }
+
+        let importer = RemoteSourceImporter(library: library, session: session, hostValidator: { _ in })
+        let subdirURL = try XCTUnwrap(URL(string: "https://github.com/owner/repo/tree/feature/docs"))
+        let imported = try await importer.importGitHubRepository(from: subdirURL)
+        XCTAssertEqual(imported.snapshot.revision, featureCommit)
+
+        let requested = paths.withLock { $0 }
+        XCTAssertTrue(requested.contains("/repos/owner/repo/commits/feature%2Fdocs"))
+        XCTAssertTrue(requested.contains("/repos/owner/repo/commits/feature"))
+        XCTAssertFalse(requested.contains("/repos/owner/repo/commits/main"))
     }
 
 #if os(macOS)
@@ -677,7 +793,7 @@ final class ReaderUXWave2Tests: XCTestCase {
         let nav = Wave2WebNavProbe()
         webView.navigationDelegate = nav
         webView.loadHTMLString(
-            "<html><body><p>alpha</p><p>beta</p><p>he<b>llo</b> world</p></body></html>",
+            "<html><body><p>alpha</p><p>beta</p><p>he<b>llo</b> world</p><p>line1<br>line2</p></body></html>",
             baseURL: nil
         )
         try await waitUntil(timeout: .seconds(5)) { nav.didFinish }
@@ -704,6 +820,19 @@ final class ReaderUXWave2Tests: XCTestCase {
         _ = try await webView.evaluateJavaScript(ControlledWebPresentation.anchorScript(for: inlineLocator))
         let inlineSelected = try await webView.evaluateJavaScript("window.getSelection().toString()") as? String
         XCTAssertEqual(inlineSelected, "hello world")
+
+        let brLocator = Locator(
+            sourceID: "s",
+            snapshotID: "snap",
+            adapterID: HTMLAdapter.id,
+            textQuote: TextQuote(prefix: nil, exact: "line1 line2", suffix: nil)
+        )
+        _ = try await webView.evaluateJavaScript(ControlledWebPresentation.anchorScript(for: brLocator))
+        let brSelected = try await webView.evaluateJavaScript("window.getSelection().toString()") as? String
+        XCTAssertEqual(
+            brSelected?.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " "),
+            "line1 line2"
+        )
     }
 #endif
 

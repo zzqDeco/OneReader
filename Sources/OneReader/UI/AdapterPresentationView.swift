@@ -1500,13 +1500,21 @@ struct ControlledWebPresentation: NSViewRepresentable {
                     while (cur && cur !== document.body && inlineTags.has(cur.tagName)) cur = cur.parentElement;
                     return cur || document.body;
                   }
-                  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
                   const normChars = [];
                   const charMap = [];
                   let prevBlock = null;
                   let prevWasSpace = true;
                   let node;
                   while ((node = walker.nextNode())) {
+                    if (node.nodeType === Node.ELEMENT_NODE) {
+                      if (node.tagName === 'BR' && !prevWasSpace) {
+                        normChars.push(' ');
+                        charMap.push(null);
+                        prevWasSpace = true;
+                      }
+                      continue;
+                    }
                     const value = node.nodeValue || '';
                     if (!value) continue;
                     const block = closestBlock(node.parentElement);
