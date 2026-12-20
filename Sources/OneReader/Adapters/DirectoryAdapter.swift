@@ -285,6 +285,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
         case "epub": EPUBAdapter.id
         case "md", "markdown", "mdown", "mkd": MarkdownAdapter.id
         case "html", "htm", "xhtml": HTMLAdapter.id
+        case let ext where ImageAdapter.extensions.contains(ext): ImageAdapter.id
         case let ext where CodeAdapter.extensions.contains(ext): CodeAdapter.id
         case "txt", "text", "log": PlainTextAdapter.id
         default: QuickLookAdapter.id
@@ -297,6 +298,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
         case EPUBAdapter.id: "application/epub+zip"
         case MarkdownAdapter.id: "text/markdown"
         case HTMLAdapter.id: "text/html"
+        case ImageAdapter.id: ImageAdapter.mediaType(for: (path as NSString).pathExtension)
         case CodeAdapter.id: "text/x-source"
         case PlainTextAdapter.id: "text/plain"
         default: nil

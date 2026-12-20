@@ -418,7 +418,13 @@ struct WorkspaceView: View {
     @ViewBuilder
     private var syncToolbarButton: some View {
         Button {
-            if model.syncStatus.isEnabled && model.syncStatus.availability.isUsable {
+            let hasError: Bool
+            if case .error = model.syncStatus.phase {
+                hasError = true
+            } else {
+                hasError = false
+            }
+            if model.syncStatus.isEnabled && model.syncStatus.availability.isUsable && !hasError {
                 model.triggerManualSync()
             } else {
                 model.selectedSettingsTab = .sync

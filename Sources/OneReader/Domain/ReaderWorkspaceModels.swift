@@ -170,7 +170,10 @@ enum ReaderContentNavigation {
     ]
 
     static func isVisible(_ node: ContentNode) -> Bool {
-        if node.locator.adapterID == ImageAdapter.id || node.locator.adapterID == OCRAdapter.id { return true }
+        if (node.locator.adapterID == ImageAdapter.id || node.locator.adapterID == OCRAdapter.id),
+           node.locator.relativePath == nil {
+            return true
+        }
         let path = (node.locator.relativePath ?? node.locator.structuralPath ?? "")
             .lowercased()
         let pathExtension = (path as NSString).pathExtension
@@ -209,6 +212,18 @@ enum ReaderContentNavigation {
                samePath($0.element.locator)
                    && ($0.element.locator.payload["domPath"] == outlinePath
                        || $0.element.locator.structuralPath == outlinePath)
+           }) {
+            return match.offset
+        }
+        if let fragment = locator.payload["fragment"],
+           !fragment.isEmpty,
+           let match = candidates.first(where: { candidate in
+               samePath(candidate.element.locator)
+                   && candidate.element.locator.payload["fragment"] == fragment
+                   && (locator.payload["href"] == nil
+                       || candidate.element.locator.payload["href"] == locator.payload["href"])
+                   && (locator.payload["spineIndex"] == nil
+                       || candidate.element.locator.payload["spineIndex"] == locator.payload["spineIndex"])
            }) {
             return match.offset
         }
@@ -337,14 +352,37 @@ enum WebReadingPositionCapture {
             textQuote: evidenceQuote,
             fingerprint: normalizedQuote.map(AdapterUtilities.sha256) ?? base.fingerprint
         )
-        let percentage = Int((normalizedFraction ?? 0) * 100)
+        let effectiveFraction: Double?
+        let displayDetail: String
+        if base.adapterID == EPUBAdapter.id,
+           let rawOffset = Double(payload["bookCharOffset"] ?? ""),
+           let rawItemLength = Double(payload["itemCharLength"] ?? ""),
+           let rawTotal = Double(payload["bookCharTotal"] ?? ""),
+           rawOffset.isFinite, rawItemLength.isFinite, rawTotal.isFinite,
+           rawOffset >= 0, rawItemLength > 0, rawTotal > 0 {
+            let chapterFraction = normalizedFraction ?? 0
+            let bookFraction = min(max((rawOffset + chapterFraction * rawItemLength) / rawTotal, 0), 1)
+            effectiveFraction = bookFraction
+            let bookPercent = Int((bookFraction * 100).rounded())
+            if let spineIndex = Int(payload["spineIndex"] ?? ""),
+               let spineTotal = Int(payload["spineTotal"] ?? ""),
+               spineTotal > 0 {
+                displayDetail = "第 \(spineIndex + 1) / \(spineTotal) 章 · 全书 \(bookPercent)%"
+            } else {
+                displayDetail = "全书 \(bookPercent)%"
+            }
+        } else {
+            effectiveFraction = normalizedFraction
+            let percentage = Int((normalizedFraction ?? 0) * 100)
+            displayDetail = "阅读到 \(percentage)%"
+        }
         return ReadingPositionUpdate(
             locator: locator,
-            progressFraction: normalizedFraction,
+            progressFraction: effectiveFraction,
             granularity: .dom,
             displayLabel: ReadingPositionUpdate.label(
                 for: locator,
-                detail: "阅读到 \(percentage)%"
+                detail: displayDetail
             )
         )
     }

@@ -177,6 +177,16 @@ final class AppModel: ObservableObject {
     @Published var searchScope: ReaderSearchScope = .space
     @Published private(set) var searchResults: [ContentSearchHit] = []
     @Published private(set) var isSearching = false
+    @Published var isReaderFindPresented = false
+    @Published var readerFindQuery = ""
+    @Published var readerFindFocusToken = UUID()
+    @Published var readerFindMatches: [ContentSearchHit] = []
+    @Published var readerFindCurrentIndex = 0
+    @Published var isReaderFindSearching = false
+    var readerFindTask: Task<Void, Never>?
+    var readerFindGeneration = UUID()
+    @Published var inspectorNoteDraft = ""
+    @Published var inspectorQuestionDraft = ""
     @Published var unifiedSearchResults = UnifiedLibrarySearchResults()
     @Published var isUnifiedSearching = false
     var unifiedSearchTask: Task<Void, Never>?
@@ -278,6 +288,7 @@ final class AppModel: ObservableObject {
     deinit {
         contentTask?.cancel()
         searchTask?.cancel()
+        readerFindTask?.cancel()
         inspectorAnnotationOpenTask?.cancel()
         annotationEditorLoadTask?.cancel()
         unifiedSearchTask?.cancel()
@@ -890,6 +901,7 @@ final class AppModel: ObservableObject {
         if selectedSourceID != sourceID || selectedSnapshot?.id != snapshotID {
             ocrController.reset()
             ocrTextSelectionEnabled = false
+            resetReaderFindResults()
         }
         selectedSourceID = sourceID
         if let revisionID = requestedLocator?.payload["ocrRevisionID"] {
@@ -955,6 +967,9 @@ final class AppModel: ObservableObject {
                 contentNodes = nodes
                 presentationState = .ready(document)
                 currentObservation = observation
+                if isReaderFindPresented, !canSearchCurrentPresentation {
+                    dismissReaderFind()
+                }
                 if !availableNavigationTabs.contains(navigationTab) {
                     navigationTab = .outline
                 }
@@ -993,6 +1008,10 @@ final class AppModel: ObservableObject {
 
     func openNode(_ node: ContentNode) {
         openLocator(node.locator)
+    }
+
+    func updateReadyPresentationDocument(_ document: PresentationDocument) {
+        presentationState = .ready(document)
     }
 
     func prepareBilingualReading(useSelection: Bool) {
@@ -1712,10 +1731,6 @@ final class AppModel: ObservableObject {
                     message: "新阅读版本已保存；旧引用已重新定位或标记为待确认。",
                     state: .completed
                 )
-                if activeProvider != nil,
-                   selectedSpaceID.map({ sourceIDs(in: $0).contains(sourceID) }) == true {
-                    launchAgentPipeline()
-                }
             } catch is CancellationError {
                 if let revisionLease {
                     await agentRuntime.abortSourceRevisionRefresh(lease: revisionLease)
@@ -2248,9 +2263,6 @@ final class AppModel: ObservableObject {
             } else {
                 removePending(id: pending.id)
             }
-            if activeProvider != nil {
-                launchAgentPipeline()
-            }
         } catch let error as LibraryStorageError {
             if case .largeImportRequiresConfirmation(let byteCount) = error,
                !allowLargeImport {
@@ -2591,6 +2603,9 @@ final class AppModel: ObservableObject {
         contentGeneration = UUID()
         contentTask?.cancel()
         searchTask?.cancel()
+        dismissReaderFind()
+        inspectorNoteDraft = ""
+        inspectorQuestionDraft = ""
         positionSaveTask?.cancel()
         agentTask?.cancel()
         currentSelection = nil

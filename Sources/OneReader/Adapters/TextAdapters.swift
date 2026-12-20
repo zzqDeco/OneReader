@@ -542,16 +542,38 @@ enum TextAdapterCore {
         while hits.count < limit,
               let range = text.range(of: needle, options: [.caseInsensitive], range: searchRange) {
             try Task.checkCancellation()
-            let prefix = text[..<range.lowerBound]
-            let line = 1 + lineBreakCount(prefix)
+            let prefixSlice = text[..<range.lowerBound]
+            let line = 1 + lineBreakCount(prefixSlice)
             let quote = AdapterUtilities.excerpt(from: text, matching: range)
+            let prefixStart = text.index(
+                range.lowerBound,
+                offsetBy: -32,
+                limitedBy: text.startIndex
+            ) ?? text.startIndex
+            let suffixEnd = text.index(
+                range.upperBound,
+                offsetBy: 32,
+                limitedBy: text.endIndex
+            ) ?? text.endIndex
+            let prefixText = String(text[prefixStart..<range.lowerBound])
+            let suffixText = String(text[range.upperBound..<suffixEnd])
+            let nsRange = NSRange(range, in: text)
             let locator = Locator(
                 sourceID: context.source.id,
                 snapshotID: context.snapshot.id,
                 adapterID: adapterID,
-                payload: ["path": locatorPath(context), "startLine": String(line)],
+                payload: [
+                    "path": locatorPath(context),
+                    "startLine": String(line),
+                    "startUTF16": String(nsRange.location),
+                    "endUTF16": String(NSMaxRange(nsRange)),
+                ],
                 structuralPath: locatorPath(context),
-                textQuote: TextQuote(prefix: nil, exact: String(text[range]), suffix: nil),
+                textQuote: TextQuote(
+                    prefix: prefixText.isEmpty ? nil : prefixText,
+                    exact: String(text[range]),
+                    suffix: suffixText.isEmpty ? nil : suffixText
+                ),
                 fingerprint: AdapterUtilities.sha256(quote)
             )
             hits.append(

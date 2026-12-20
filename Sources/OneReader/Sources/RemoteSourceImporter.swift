@@ -50,6 +50,13 @@ enum RemoteSourceError: LocalizedError, Equatable {
 struct GitHubRepositoryCoordinate: Codable, Hashable, Sendable {
     let owner: String
     let repository: String
+    let requestedRef: String?
+
+    init(owner: String, repository: String, requestedRef: String? = nil) {
+        self.owner = owner
+        self.repository = repository
+        self.requestedRef = requestedRef
+    }
 
     var slug: String { "\(owner)/\(repository)" }
 }
@@ -319,21 +326,11 @@ actor RemoteSourceImporter {
         ) else {
             throw RemoteSourceError.invalidGitHubMetadata
         }
-        let commitPayload = try await fetchData(
-            try Self.githubAPIURL([
-                "repos", coordinate.owner, coordinate.repository,
-                "commits", metadata.defaultBranch,
-            ]),
-            allowedHosts: allowedAPIHosts,
-            maximumBytes: 2 * 1_024 * 1_024,
-            accept: "application/vnd.github+json"
+        let commit = try await resolveGitHubCommit(
+            coordinate: coordinate,
+            defaultBranch: metadata.defaultBranch,
+            allowedAPIHosts: allowedAPIHosts
         )
-        guard let commit = try? JSONDecoder().decode(
-            GitHubSnapshotCommit.self,
-            from: commitPayload.data
-        ), Self.isFullGitSHA(commit.sha) else {
-            throw RemoteSourceError.invalidGitHubCommit
-        }
 
         let temporaryRoot = fileManager.temporaryDirectory.appendingPathComponent(
             "OneReader-GitHub-\(UUID().uuidString.lowercased())",
@@ -391,21 +388,11 @@ actor RemoteSourceImporter {
         ) else {
             throw RemoteSourceError.invalidGitHubMetadata
         }
-        let commitPayload = try await fetchData(
-            try Self.githubAPIURL([
-                "repos", coordinate.owner, coordinate.repository,
-                "commits", metadata.defaultBranch,
-            ]),
-            allowedHosts: allowedAPIHosts,
-            maximumBytes: 2 * 1_024 * 1_024,
-            accept: "application/vnd.github+json"
+        let commit = try await resolveGitHubCommit(
+            coordinate: coordinate,
+            defaultBranch: metadata.defaultBranch,
+            allowedAPIHosts: allowedAPIHosts
         )
-        guard let commit = try? JSONDecoder().decode(
-            GitHubSnapshotCommit.self,
-            from: commitPayload.data
-        ), Self.isFullGitSHA(commit.sha) else {
-            throw RemoteSourceError.invalidGitHubCommit
-        }
 
         let temporaryRoot = fileManager.temporaryDirectory.appendingPathComponent(
             "OneReader-GitHub-Refresh-\(UUID().uuidString.lowercased())",
@@ -686,7 +673,72 @@ actor RemoteSourceImporter {
               !repository.isEmpty, repository != ".", repository != ".." else {
             throw RemoteSourceError.invalidGitHubMetadata
         }
-        return GitHubRepositoryCoordinate(owner: owner, repository: repository)
+        let requestedRef: String?
+        if isTreeRef {
+            let refParts = parts.dropFirst(3).map { $0.removingPercentEncoding ?? $0 }
+            guard !refParts.isEmpty,
+                  refParts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\\") }) else {
+                throw RemoteSourceError.invalidGitHubMetadata
+            }
+            requestedRef = refParts.joined(separator: "/")
+        } else {
+            requestedRef = nil
+        }
+        return GitHubRepositoryCoordinate(
+            owner: owner,
+            repository: repository,
+            requestedRef: requestedRef
+        )
+    }
+
+    private func resolveGitHubCommit(
+        coordinate: GitHubRepositoryCoordinate,
+        defaultBranch: String,
+        allowedAPIHosts: Set<String>
+    ) async throws -> GitHubSnapshotCommit {
+        let primaryRef = coordinate.requestedRef ?? defaultBranch
+        do {
+            return try await fetchGitHubCommit(
+                coordinate: coordinate,
+                ref: primaryRef,
+                allowedAPIHosts: allowedAPIHosts
+            )
+        } catch let error as RemoteSourceError {
+            if let requestedRef = coordinate.requestedRef,
+               requestedRef.hasPrefix(defaultBranch + "/"),
+               case .httpStatus(let code) = error,
+               code == 404 || code == 422 {
+                return try await fetchGitHubCommit(
+                    coordinate: coordinate,
+                    ref: defaultBranch,
+                    allowedAPIHosts: allowedAPIHosts
+                )
+            }
+            throw error
+        }
+    }
+
+    private func fetchGitHubCommit(
+        coordinate: GitHubRepositoryCoordinate,
+        ref: String,
+        allowedAPIHosts: Set<String>
+    ) async throws -> GitHubSnapshotCommit {
+        let commitPayload = try await fetchData(
+            try Self.githubAPIURL([
+                "repos", coordinate.owner, coordinate.repository,
+                "commits", ref,
+            ]),
+            allowedHosts: allowedAPIHosts,
+            maximumBytes: 2 * 1_024 * 1_024,
+            accept: "application/vnd.github+json"
+        )
+        guard let commit = try? JSONDecoder().decode(
+            GitHubSnapshotCommit.self,
+            from: commitPayload.data
+        ), Self.isFullGitSHA(commit.sha) else {
+            throw RemoteSourceError.invalidGitHubCommit
+        }
+        return commit
     }
 
     private static func validateWebURL(_ url: URL) throws {

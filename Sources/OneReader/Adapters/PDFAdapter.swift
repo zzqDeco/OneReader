@@ -130,32 +130,73 @@ struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
         var hits: [ContentSearchHit] = []
         for pageIndex in 0..<document.pageCount where hits.count < limit {
             try Task.checkCancellation()
-            guard let text = document.page(at: pageIndex)?.string,
-                  let range = text.range(of: needle, options: [.caseInsensitive]) else {
+            guard let page = document.page(at: pageIndex),
+                  let text = page.string,
+                  !text.isEmpty else {
                 continue
             }
-            let quote = AdapterUtilities.excerpt(from: text, matching: range)
-            let locator = Locator(
-                sourceID: context.source.id,
-                snapshotID: context.snapshot.id,
-                adapterID: descriptor.id,
-                payload: ["pageIndex": String(pageIndex)],
-                structuralPath: "page/\(pageIndex)",
-                textQuote: TextQuote(prefix: nil, exact: String(text[range]), suffix: nil),
-                fingerprint: AdapterUtilities.sha256(quote)
-            )
-            hits.append(
-                ContentSearchHit(
-                    id: "\(locator.stableID):search",
+            var searchRange = text.startIndex..<text.endIndex
+            var matchOrdinal = 0
+            while hits.count < limit,
+                  let range = text.range(of: needle, options: [.caseInsensitive], range: searchRange) {
+                try Task.checkCancellation()
+                let quote = AdapterUtilities.excerpt(from: text, matching: range)
+                let prefixStart = text.index(
+                    range.lowerBound,
+                    offsetBy: -32,
+                    limitedBy: text.startIndex
+                ) ?? text.startIndex
+                let suffixEnd = text.index(
+                    range.upperBound,
+                    offsetBy: 32,
+                    limitedBy: text.endIndex
+                ) ?? text.endIndex
+                let prefixText = String(text[prefixStart..<range.lowerBound])
+                let suffixText = String(text[range.upperBound..<suffixEnd])
+                let nsRange = NSRange(range, in: text)
+                var payload: [String: String] = [
+                    "pageIndex": String(pageIndex),
+                    "pageTextStartUTF16": String(nsRange.location),
+                    "pageTextEndUTF16": String(NSMaxRange(nsRange)),
+                ]
+                if let selection = page.selection(for: nsRange) {
+                    let bounds = selection.bounds(for: page)
+                    if !bounds.isNull, !bounds.isInfinite,
+                       bounds.width.isFinite, bounds.height.isFinite,
+                       bounds.width > 0, bounds.height > 0 {
+                        payload["rect"] = [bounds.minX, bounds.minY, bounds.width, bounds.height]
+                            .map { String(Double($0)) }
+                            .joined(separator: ",")
+                    }
+                }
+                let locator = Locator(
                     sourceID: context.source.id,
                     snapshotID: context.snapshot.id,
                     adapterID: descriptor.id,
-                    locator: locator,
-                    title: "第 \(pageIndex + 1) 页",
-                    context: quote,
-                    rank: 1 / Double(hits.count + 1)
+                    payload: payload,
+                    structuralPath: "page/\(pageIndex)",
+                    textQuote: TextQuote(
+                        prefix: prefixText.isEmpty ? nil : prefixText,
+                        exact: String(text[range]),
+                        suffix: suffixText.isEmpty ? nil : suffixText
+                    ),
+                    fingerprint: AdapterUtilities.sha256(quote)
                 )
-            )
+                hits.append(
+                    ContentSearchHit(
+                        id: "\(locator.stableID):search:\(pageIndex):\(matchOrdinal)",
+                        sourceID: context.source.id,
+                        snapshotID: context.snapshot.id,
+                        adapterID: descriptor.id,
+                        locator: locator,
+                        title: "第 \(pageIndex + 1) 页",
+                        context: quote,
+                        rank: 1 / Double(hits.count + 1)
+                    )
+                )
+                matchOrdinal += 1
+                searchRange = range.upperBound..<text.endIndex
+            }
         }
         return hits
     }

@@ -19,6 +19,7 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
     var highlights: [Annotation] = []
     var clearSelectionToken = UUID()
     var onHighlightTap: ((String) -> Void)? = nil
+    var onOpenLink: ((URL) -> Void)? = nil
 
     private var isCode: Bool { kind == .code }
 
@@ -481,6 +482,26 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isApplyingAnchor, !isApplyingContent else { return }
             publishSelection(from: textView)
+        }
+
+        func textView(
+            _ textView: UITextView,
+            primaryActionFor textItem: UITextItem,
+            defaultAction: UIAction
+        ) -> UIAction? {
+            if case .link(let url) = textItem.content {
+                let scheme = url.scheme?.lowercased()
+                if scheme == "onereader-link" {
+                    return UIAction { [weak self] _ in
+                        self?.parent.onOpenLink?(url)
+                    }
+                }
+                if scheme == "https" || scheme == "http" {
+                    return defaultAction
+                }
+                return UIAction { _ in }
+            }
+            return defaultAction
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1318,6 +1339,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
     var highlights: [Annotation] = []
     var clearSelectionToken = UUID()
     var onHighlightTap: ((String) -> Void)? = nil
+    var onOpenLink: ((URL) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -1453,6 +1475,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
         AdapterUtilities.sha256([
             locator.stableID,
             locator.structuralPath ?? "",
+            locator.payload["fragment"] ?? "",
             locator.textQuote?.prefix ?? "",
             locator.textQuote?.exact ?? "",
             locator.textQuote?.suffix ?? "",
@@ -1470,11 +1493,17 @@ struct ControlledWebPresentation: UIViewRepresentable {
     static func anchorScript(for locator: Locator) -> String {
         let selector = locator.payload["domPath"].flatMap { $0.isEmpty ? nil : $0 }
             ?? locator.structuralPath.flatMap { $0.hasPrefix("body") ? $0 : nil }
+        let fragment = locator.payload["fragment"].flatMap { $0.isEmpty ? nil : $0 }
+        let quotePrefix = locator.textQuote?.prefix
+        let quoteSuffix = locator.textQuote?.suffix
         let scrollFraction = locator.payload["scrollFraction"]
         return """
             (() => {
               const selector = \(javaScriptLiteral(selector));
+              const fragment = \(javaScriptLiteral(fragment));
               const quote = \(javaScriptLiteral(locator.textQuote?.exact));
+              const quotePrefix = \(javaScriptLiteral(quotePrefix));
+              const quoteSuffix = \(javaScriptLiteral(quoteSuffix));
               const rawFraction = \(javaScriptLiteral(scrollFraction));
               const fraction = rawFraction === null ? null : Number(rawFraction);
               const selection = window.getSelection();
@@ -1491,7 +1520,7 @@ struct ControlledWebPresentation: UIViewRepresentable {
                   window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
                   return true;
                 }
-                if (!selector && !quote) {
+                if (!selector && !fragment && !quote) {
                   if (restoreFraction()) return true;
                   if (selection) selection.removeAllRanges();
                   window.scrollTo({ top: 0, behavior: 'auto' });
@@ -1499,28 +1528,79 @@ struct ControlledWebPresentation: UIViewRepresentable {
                 }
                 let target = null;
                 if (selector) { try { target = document.querySelector(selector); } catch (_) {} }
-                function matchingTextNode(root, needle) {
+                if (!target && fragment) {
+                  target = document.getElementById(fragment) || (document.getElementsByName(fragment)[0] || null);
+                }
+                function findTextMatch(root, needle, prefix, suffix) {
                   if (!root || !needle) return null;
                   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                  const nodes = [];
+                  let fullText = '';
                   let node;
                   while ((node = walker.nextNode())) {
-                    if ((node.nodeValue || '').includes(needle)) return node;
+                    const value = node.nodeValue || '';
+                    if (!value) continue;
+                    nodes.push({ node, start: fullText.length, length: value.length });
+                    fullText += value;
                   }
-                  return null;
+                  if (!fullText) return null;
+                  const norm = (s) => (s || '').replace(/\\s+/g, ' ');
+                  const normPrefix = prefix ? norm(prefix).trimStart() : '';
+                  const normSuffix = suffix ? norm(suffix).trimEnd() : '';
+                  let fallbackPos = -1;
+                  let normalizedPos = -1;
+                  let chosenPos = -1;
+                  let searchFrom = 0;
+                  while (searchFrom <= fullText.length - needle.length) {
+                    const pos = fullText.indexOf(needle, searchFrom);
+                    if (pos < 0) break;
+                    if (fallbackPos < 0) fallbackPos = pos;
+                    const before = fullText.slice(Math.max(0, pos - 64), pos);
+                    const after = fullText.slice(pos + needle.length, pos + needle.length + 64);
+                    const prefixOK = !prefix || before.endsWith(prefix);
+                    const suffixOK = !suffix || after.startsWith(suffix);
+                    if (prefixOK && suffixOK) {
+                      chosenPos = pos;
+                      break;
+                    }
+                    if (normalizedPos < 0) {
+                      const normPrefixOK = !normPrefix || norm(before).endsWith(normPrefix);
+                      const normSuffixOK = !normSuffix || norm(after).startsWith(normSuffix);
+                      if (normPrefixOK && normSuffixOK) normalizedPos = pos;
+                    }
+                    searchFrom = pos + 1;
+                  }
+                  const matchPos = chosenPos >= 0 ? chosenPos : (normalizedPos >= 0 ? normalizedPos : fallbackPos);
+                  if (matchPos < 0) return null;
+                  const matchEnd = matchPos + needle.length;
+                  let startNode = null, startOffset = 0, endNode = null, endOffset = 0;
+                  for (const entry of nodes) {
+                    const entryEnd = entry.start + entry.length;
+                    if (!startNode && matchPos >= entry.start && matchPos < entryEnd) {
+                      startNode = entry.node;
+                      startOffset = matchPos - entry.start;
+                    }
+                    if (matchEnd > entry.start && matchEnd <= entryEnd) {
+                      endNode = entry.node;
+                      endOffset = matchEnd - entry.start;
+                      break;
+                    }
+                  }
+                  if (!startNode || !endNode) return null;
+                  return { startNode, startOffset, endNode, endOffset };
                 }
-                let textNode = matchingTextNode(target || document.body, quote);
-                if (!textNode && target) textNode = matchingTextNode(document.body, quote);
-                if (textNode) target = textNode.parentElement;
+                let textMatch = findTextMatch(target || document.body, quote, quotePrefix, quoteSuffix);
+                if (!textMatch && target) textMatch = findTextMatch(document.body, quote, quotePrefix, quoteSuffix);
+                if (textMatch) target = textMatch.startNode.parentElement;
                 if (!target) return restoreFraction();
                 if (selection) selection.removeAllRanges();
-                if (selection && textNode && quote) {
-                  const offset = (textNode.nodeValue || '').indexOf(quote);
-                  if (offset >= 0) {
+                if (selection && textMatch) {
+                  try {
                     const range = document.createRange();
-                    range.setStart(textNode, offset);
-                    range.setEnd(textNode, offset + quote.length);
+                    range.setStart(textMatch.startNode, textMatch.startOffset);
+                    range.setEnd(textMatch.endNode, textMatch.endOffset);
                     selection.addRange(range);
-                  }
+                  } catch (_) {}
                 }
                 if (Number.isFinite(fraction)) {
                   const root = document.scrollingElement || document.documentElement;
@@ -1862,6 +1942,14 @@ struct ControlledWebPresentation: UIViewRepresentable {
                     snapshotID: parent.document.locator.snapshotID
                 ) {
                     decisionHandler(.allow)
+                    return
+                }
+                if ControlledWebNavigationPolicy.internalSnapshotPath(
+                    for: url,
+                    snapshotID: parent.document.locator.snapshotID
+                ) != nil {
+                    parent.onOpenLink?(url)
+                    decisionHandler(.cancel)
                     return
                 }
                 decisionHandler(.cancel)

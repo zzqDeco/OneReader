@@ -82,19 +82,51 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
         limit: Int
     ) async throws -> [ContentNode] {
         let book = try prepare(context)
-        return book.items.prefix(max(1, limit)).enumerated().map { order, item in
-            let locator = makeLocator(context, item: item)
-            return ContentNode(
-                id: locator.stableID,
-                title: item.title,
-                kind: .spineItem,
-                locator: locator,
-                depth: 0,
-                order: order,
-                mediaType: item.mediaType,
-                isReadable: true
-            )
+        let maximum = max(1, limit)
+        let tocByHref = Dictionary(grouping: book.tocEntries, by: \.href)
+        var nodes: [ContentNode] = []
+        nodes.reserveCapacity(min(maximum, max(book.items.count, book.tocEntries.count)))
+        for item in book.items {
+            guard nodes.count < maximum else { break }
+            if let entries = tocByHref[item.href], !entries.isEmpty {
+                for entry in entries {
+                    guard nodes.count < maximum else { break }
+                    let locator = makeLocator(
+                        context,
+                        item: item,
+                        book: book,
+                        fragment: entry.fragment
+                    )
+                    nodes.append(
+                        ContentNode(
+                            id: locator.stableID,
+                            title: entry.title,
+                            kind: entry.depth == 0 ? .spineItem : .section,
+                            locator: locator,
+                            depth: entry.depth,
+                            order: nodes.count,
+                            mediaType: item.mediaType,
+                            isReadable: true
+                        )
+                    )
+                }
+            } else {
+                let locator = makeLocator(context, item: item, book: book)
+                nodes.append(
+                    ContentNode(
+                        id: locator.stableID,
+                        title: item.title,
+                        kind: .spineItem,
+                        locator: locator,
+                        depth: 0,
+                        order: nodes.count,
+                        mediaType: item.mediaType,
+                        isReadable: true
+                    )
+                )
+            }
         }
+        return nodes
     }
 
     func readFragment(
@@ -128,33 +160,57 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
         let book = try prepare(context)
         var hits: [ContentSearchHit] = []
         for item in book.items where hits.count < limit {
-            guard let range = item.plainText.range(
-                of: needle,
-                options: [.caseInsensitive]
-            ) else { continue }
-            let excerpt = AdapterUtilities.excerpt(from: item.plainText, matching: range)
-            let base = makeLocator(context, item: item)
-            let locator = Locator(
-                sourceID: base.sourceID,
-                snapshotID: base.snapshotID,
-                adapterID: base.adapterID,
-                payload: base.payload,
-                structuralPath: base.structuralPath,
-                textQuote: TextQuote(prefix: nil, exact: String(item.plainText[range]), suffix: nil),
-                fingerprint: AdapterUtilities.sha256(excerpt)
-            )
-            hits.append(
-                ContentSearchHit(
-                    id: "\(locator.stableID):search",
-                    sourceID: context.source.id,
-                    snapshotID: context.snapshot.id,
-                    adapterID: descriptor.id,
-                    locator: locator,
-                    title: item.title,
-                    context: excerpt,
-                    rank: 1 / Double(hits.count + 1)
+            var searchRange = item.plainText.startIndex..<item.plainText.endIndex
+            var matchOrdinal = 0
+            while hits.count < limit,
+                  let range = item.plainText.range(
+                    of: needle,
+                    options: [.caseInsensitive],
+                    range: searchRange
+                  ) {
+                try Task.checkCancellation()
+                let excerpt = AdapterUtilities.excerpt(from: item.plainText, matching: range)
+                let prefixStart = item.plainText.index(
+                    range.lowerBound,
+                    offsetBy: -32,
+                    limitedBy: item.plainText.startIndex
+                ) ?? item.plainText.startIndex
+                let suffixEnd = item.plainText.index(
+                    range.upperBound,
+                    offsetBy: 32,
+                    limitedBy: item.plainText.endIndex
+                ) ?? item.plainText.endIndex
+                let prefixText = String(item.plainText[prefixStart..<range.lowerBound])
+                let suffixText = String(item.plainText[range.upperBound..<suffixEnd])
+                let base = makeLocator(context, item: item, book: book)
+                let locator = Locator(
+                    sourceID: base.sourceID,
+                    snapshotID: base.snapshotID,
+                    adapterID: base.adapterID,
+                    payload: base.payload,
+                    structuralPath: base.structuralPath,
+                    textQuote: TextQuote(
+                        prefix: prefixText.isEmpty ? nil : prefixText,
+                        exact: String(item.plainText[range]),
+                        suffix: suffixText.isEmpty ? nil : suffixText
+                    ),
+                    fingerprint: AdapterUtilities.sha256(excerpt)
                 )
-            )
+                hits.append(
+                    ContentSearchHit(
+                        id: "\(base.stableID):search:\(matchOrdinal)",
+                        sourceID: context.source.id,
+                        snapshotID: context.snapshot.id,
+                        adapterID: descriptor.id,
+                        locator: locator,
+                        title: item.title,
+                        context: excerpt,
+                        rank: 1 / Double(hits.count + 1)
+                    )
+                )
+                matchOrdinal += 1
+                searchRange = range.upperBound..<item.plainText.endIndex
+            }
         }
         return hits
     }
@@ -167,7 +223,12 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
         guard let item = locator.flatMap({ item(for: $0, in: book) }) ?? book.items.first else {
             throw AdapterError.archiveMalformedPackage("spine 为空")
         }
-        let resolvedLocator = locator ?? makeLocator(context, item: item)
+        let resolvedLocator: Locator
+        if let locator {
+            resolvedLocator = enrichingBookMetrics(locator, item: item, book: book)
+        } else {
+            resolvedLocator = makeLocator(context, item: item, book: book)
+        }
         try context.validate(resolvedLocator, adapterID: descriptor.id)
         return PresentationDocument(
             id: "presentation:\(resolvedLocator.stableID)",
@@ -217,7 +278,13 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
         return LocatorResolution(
             state: .relocated,
             requested: locator,
-            resolved: makeLocator(context, item: item, quote: locator.textQuote),
+            resolved: makeLocator(
+                context,
+                item: item,
+                book: book,
+                fragment: locator.payload["fragment"],
+                quote: locator.textQuote
+            ),
             reason: hrefMatch != nil ? "spine href 仍存在" : "精确 quote 已迁移到其他 spine item"
         )
     }
@@ -326,7 +393,23 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
             at: sanitizedDirectory,
             withIntermediateDirectories: true
         )
+        let rawTOCEntries = parseTOCEntries(
+            package: package,
+            packagePath: packagePath,
+            root: root
+        )
+        var preferredTitlesByHref: [String: String] = [:]
+        for entry in rawTOCEntries {
+            if entry.fragment == nil, preferredTitlesByHref[entry.href] == nil {
+                preferredTitlesByHref[entry.href] = entry.title
+            }
+        }
+        for entry in rawTOCEntries where preferredTitlesByHref[entry.href] == nil {
+            preferredTitlesByHref[entry.href] = entry.title
+        }
+
         var items: [PreparedEPUB.Item] = []
+        var runningCharOffset = 0
         for (index, id) in package.spineIDs.enumerated() {
             guard let manifest = package.manifest[id] else {
                 throw AdapterError.archiveMalformedPackage("spine 引用缺少 manifest item：\(id)")
@@ -344,11 +427,13 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
                 originalURL: originalURL,
                 root: root
             )
-            let title = sanitized.title.isEmpty
+            let fallbackTitle = sanitized.title.isEmpty
                 ? sanitized.headings.first?.title ?? "章节 \(index + 1)"
                 : sanitized.title
+            let title = preferredTitlesByHref[href] ?? fallbackTitle
             let sanitizedURL = sanitizedDirectory.appendingPathComponent("spine-\(index).html")
             try Data(sanitized.documentHTML.utf8).write(to: sanitizedURL, options: .atomic)
+            let charCount = max(1, sanitized.plainText.count)
             items.append(
                 PreparedEPUB.Item(
                     index: index,
@@ -357,16 +442,159 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
                     mediaType: manifest.mediaType,
                     title: title,
                     plainText: sanitized.plainText,
+                    characterCount: charCount,
+                    bookCharOffset: runningCharOffset,
                     originalURL: originalURL,
                     sanitizedURL: sanitizedURL
                 )
             )
+            runningCharOffset += charCount
         }
+        let validHrefs = Set(items.map(\.href))
+        let tocEntries = rawTOCEntries.filter { validHrefs.contains($0.href) }
         return PreparedEPUB(
             title: package.title ?? context.source.displayName,
             rootURL: root,
-            items: items
+            items: items,
+            tocEntries: tocEntries,
+            totalCharacters: max(1, runningCharOffset)
         )
+    }
+
+    private func parseTOCEntries(
+        package: EPUBPackage,
+        packagePath: String,
+        root: URL
+    ) -> [PreparedEPUB.TOCEntry] {
+        if let navItem = package.manifest.values.first(where: { $0.properties.contains("nav") }),
+           let navPath = try? resolvedRelativePath(navItem.href, base: packagePath) {
+            let navURL = root.appendingPathComponent(navPath)
+            if navURL.standardizedFileURL.pathComponents.starts(with: root.standardizedFileURL.pathComponents),
+               let html = try? TextAdapterCore.loadText(navURL) {
+                let entries = parseEPUB3NavTOC(html: html, navPath: navPath)
+                if !entries.isEmpty { return entries }
+            }
+        }
+        let ncxItem = package.spineTocID.flatMap { package.manifest[$0] }
+            ?? package.manifest.values.first {
+                $0.mediaType == "application/x-dtbncx+xml"
+                    || $0.href.lowercased().hasSuffix(".ncx")
+            }
+        if let ncxItem,
+           let ncxPath = try? resolvedRelativePath(ncxItem.href, base: packagePath) {
+            let ncxURL = root.appendingPathComponent(ncxPath)
+            if ncxURL.standardizedFileURL.pathComponents.starts(with: root.standardizedFileURL.pathComponents),
+               let rawPoints = try? EPUBXMLParser.ncxNavPoints(in: ncxURL) {
+                return rawPoints.compactMap { point -> PreparedEPUB.TOCEntry? in
+                    let trimmedTitle = point.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedTitle.isEmpty,
+                          let resolved = resolvedTOCReference(point.src, base: ncxPath) else {
+                        return nil
+                    }
+                    return PreparedEPUB.TOCEntry(
+                        title: trimmedTitle,
+                        href: resolved.href,
+                        fragment: resolved.fragment,
+                        depth: point.depth
+                    )
+                }
+            }
+        }
+        return []
+    }
+
+    private func parseEPUB3NavTOC(
+        html: String,
+        navPath: String
+    ) -> [PreparedEPUB.TOCEntry] {
+        guard let document = try? SwiftSoup.parse(html),
+              let navs = try? document.select("nav").array() else { return [] }
+        let tocNav = navs.first { nav in
+            let epubType = ((try? nav.attr("epub:type")) ?? "").lowercased()
+            let plainType = ((try? nav.attr("type")) ?? "").lowercased()
+            let role = ((try? nav.attr("role")) ?? "").lowercased()
+            return epubType.split(separator: " ").contains("toc")
+                || plainType.split(separator: " ").contains("toc")
+                || role == "doc-toc"
+        } ?? navs.first { nav in
+            ((try? nav.select("ol, ul").isEmpty()) == false)
+        }
+        guard let tocNav else { return [] }
+        var entries: [PreparedEPUB.TOCEntry] = []
+        for child in tocNav.children().array() {
+            let tag = child.tagName().lowercased()
+            if tag == "ol" || tag == "ul" {
+                collectNavList(child, depth: 0, navPath: navPath, into: &entries)
+            }
+        }
+        return entries
+    }
+
+    private func collectNavList(
+        _ list: Element,
+        depth: Int,
+        navPath: String,
+        into entries: inout [PreparedEPUB.TOCEntry]
+    ) {
+        for item in list.children().array() where item.tagName().lowercased() == "li" {
+            var linkElement: Element?
+            var nestedLists: [Element] = []
+            for child in item.children().array() {
+                let tag = child.tagName().lowercased()
+                if tag == "a", linkElement == nil {
+                    linkElement = child
+                } else if tag == "ol" || tag == "ul" {
+                    nestedLists.append(child)
+                } else if linkElement == nil,
+                          let nestedAnchor = try? child.select("a[href]").first() {
+                    linkElement = nestedAnchor
+                }
+            }
+            var childDepth = depth
+            if let anchor = linkElement,
+               let rawHref = try? anchor.attr("href"),
+               let text = try? anchor.text().trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty,
+               let resolved = resolvedTOCReference(rawHref, base: navPath) {
+                entries.append(
+                    PreparedEPUB.TOCEntry(
+                        title: text,
+                        href: resolved.href,
+                        fragment: resolved.fragment,
+                        depth: depth
+                    )
+                )
+                childDepth = depth + 1
+            }
+            for nested in nestedLists {
+                collectNavList(nested, depth: childDepth, navPath: navPath, into: &entries)
+            }
+        }
+    }
+
+    private func resolvedTOCReference(
+        _ rawHref: String,
+        base basePath: String
+    ) -> (href: String, fragment: String?)? {
+        let trimmed = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              URL(string: trimmed)?.scheme == nil else { return nil }
+        let parts = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let pathPart = String(parts[0])
+        let fragmentPart: String? = parts.count == 2
+            ? (String(parts[1]).removingPercentEncoding ?? String(parts[1]))
+            : nil
+        let normalizedFragment = fragmentPart?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveFragment = (normalizedFragment?.isEmpty == false) ? normalizedFragment : nil
+        let targetPath: String
+        if pathPart.isEmpty {
+            targetPath = basePath
+        } else if let resolved = try? resolvedRelativePath(pathPart, base: basePath) {
+            targetPath = resolved
+        } else {
+            return nil
+        }
+        return (targetPath, effectiveFragment)
     }
 
     private func item(for locator: Locator, in book: PreparedEPUB) -> PreparedEPUB.Item? {
@@ -396,19 +624,55 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
     private func makeLocator(
         _ context: AdapterContext,
         item: PreparedEPUB.Item,
+        book: PreparedEPUB,
+        fragment: String? = nil,
         quote: TextQuote? = nil
     ) -> Locator {
-        Locator(
+        var payload: [String: String] = [
+            "spineIndex": String(item.index),
+            "href": item.href,
+            "bookCharOffset": String(item.bookCharOffset),
+            "itemCharLength": String(item.characterCount),
+            "bookCharTotal": String(book.totalCharacters),
+            "spineTotal": String(book.items.count),
+        ]
+        if let fragment, !fragment.isEmpty {
+            payload["fragment"] = fragment
+        }
+        let structuralPath = fragment.flatMap { $0.isEmpty ? nil : "spine/\(item.index)/\(item.href)#\($0)" }
+            ?? "spine/\(item.index)/\(item.href)"
+        return Locator(
             sourceID: context.source.id,
             snapshotID: context.snapshot.id,
             adapterID: descriptor.id,
-            payload: [
-                "spineIndex": String(item.index),
-                "href": item.href,
-            ],
-            structuralPath: "spine/\(item.index)/\(item.href)",
+            payload: payload,
+            structuralPath: structuralPath,
             textQuote: quote,
             fingerprint: AdapterUtilities.sha256(item.plainText)
+        )
+    }
+
+    private func enrichingBookMetrics(
+        _ locator: Locator,
+        item: PreparedEPUB.Item,
+        book: PreparedEPUB
+    ) -> Locator {
+        var payload = locator.payload
+        payload["spineIndex"] = String(item.index)
+        payload["href"] = item.href
+        payload["bookCharOffset"] = String(item.bookCharOffset)
+        payload["itemCharLength"] = String(item.characterCount)
+        payload["bookCharTotal"] = String(book.totalCharacters)
+        payload["spineTotal"] = String(book.items.count)
+        return Locator(
+            sourceID: locator.sourceID,
+            snapshotID: locator.snapshotID,
+            adapterID: locator.adapterID,
+            schemaVersion: locator.schemaVersion,
+            payload: payload,
+            structuralPath: locator.structuralPath,
+            textQuote: locator.textQuote,
+            fingerprint: locator.fingerprint
         )
     }
 
@@ -481,13 +745,24 @@ private struct PreparedEPUB {
         let mediaType: String
         let title: String
         let plainText: String
+        let characterCount: Int
+        let bookCharOffset: Int
         let originalURL: URL
         let sanitizedURL: URL
+    }
+
+    struct TOCEntry {
+        let title: String
+        let href: String
+        let fragment: String?
+        let depth: Int
     }
 
     let title: String
     let rootURL: URL
     let items: [Item]
+    let tocEntries: [TOCEntry]
+    let totalCharacters: Int
 }
 
 private struct EPUBManifestItem {
@@ -501,6 +776,13 @@ private struct EPUBPackage {
     let title: String?
     let manifest: [String: EPUBManifestItem]
     let spineIDs: [String]
+    let spineTocID: String?
+}
+
+private struct EPUBNCXNavPoint {
+    let title: String
+    let src: String
+    let depth: Int
 }
 
 private enum EPUBXMLParser {
@@ -519,8 +801,15 @@ private enum EPUBXMLParser {
         return EPUBPackage(
             title: delegate.title?.trimmingCharacters(in: .whitespacesAndNewlines),
             manifest: delegate.manifest,
-            spineIDs: delegate.spineIDs
+            spineIDs: delegate.spineIDs,
+            spineTocID: delegate.spineTocID
         )
+    }
+
+    static func ncxNavPoints(in url: URL) throws -> [EPUBNCXNavPoint] {
+        let delegate = NCXDelegate()
+        try parse(url, delegate: delegate)
+        return delegate.points
     }
 
     private static func parse(_ url: URL, delegate: XMLParserDelegate) throws {
@@ -555,6 +844,7 @@ private enum EPUBXMLParser {
         var title: String?
         var manifest: [String: EPUBManifestItem] = [:]
         var spineIDs: [String] = []
+        var spineTocID: String?
         private var capturesTitle = false
         private var titleBuffer = ""
 
@@ -579,6 +869,10 @@ private enum EPUBXMLParser {
                     mediaType: mediaType,
                     properties: Set((attributeDict["properties"] ?? "").split(separator: " ").map(String.init))
                 )
+            case "spine":
+                if let toc = attributeDict["toc"], !toc.isEmpty {
+                    spineTocID = toc
+                }
             case "itemref":
                 if let idref = attributeDict["idref"] { spineIDs.append(idref) }
             default:
@@ -600,6 +894,88 @@ private enum EPUBXMLParser {
                 title = titleBuffer
                 capturesTitle = false
             }
+        }
+    }
+
+    private final class NCXDelegate: NSObject, XMLParserDelegate {
+        private struct PendingPoint {
+            let depth: Int
+            var title = ""
+            var src: String?
+            var emitted = false
+        }
+
+        var points: [EPUBNCXNavPoint] = []
+        private var stack: [PendingPoint] = []
+        private var inNavLabel = false
+        private var inLabelText = false
+
+        func parser(
+            _ parser: XMLParser,
+            didStartElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?,
+            attributes attributeDict: [String: String] = [:]
+        ) {
+            switch localName(qName ?? elementName) {
+            case "navPoint":
+                flushTopIfReady()
+                stack.append(PendingPoint(depth: stack.count))
+            case "navLabel":
+                inNavLabel = true
+            case "text":
+                if inNavLabel, !stack.isEmpty { inLabelText = true }
+            case "content":
+                if !stack.isEmpty, let src = attributeDict["src"] {
+                    stack[stack.count - 1].src = src
+                    flushTopIfReady()
+                }
+            default:
+                break
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if inLabelText, !stack.isEmpty {
+                stack[stack.count - 1].title += string
+            }
+        }
+
+        func parser(
+            _ parser: XMLParser,
+            didEndElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?
+        ) {
+            switch localName(qName ?? elementName) {
+            case "text":
+                inLabelText = false
+            case "navLabel":
+                inNavLabel = false
+                flushTopIfReady()
+            case "navPoint":
+                flushTopIfReady()
+                if !stack.isEmpty { stack.removeLast() }
+            default:
+                break
+            }
+        }
+
+        private func flushTopIfReady() {
+            guard !stack.isEmpty,
+                  !stack[stack.count - 1].emitted,
+                  let src = stack[stack.count - 1].src,
+                  !src.isEmpty else { return }
+            let title = stack[stack.count - 1].title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return }
+            stack[stack.count - 1].emitted = true
+            points.append(
+                EPUBNCXNavPoint(
+                    title: title,
+                    src: src,
+                    depth: stack[stack.count - 1].depth
+                )
+            )
         }
     }
 

@@ -265,27 +265,68 @@ struct NativeMarkdownRenderer: MarkupVisitor {
 
     mutating func visitCodeBlock(_ codeBlock: CodeBlock) -> NSMutableAttributedString {
         let code = codeBlock.code.trimmingCharacters(in: .newlines)
-        let result = mappedAttributed(
-            code,
-            sourceUTF16Range: sourceIndex?.codeBlockContentRange(for: codeBlock.range),
-            unavailableSourceUTF16Range: sourceIndex?.utf16Range(for: codeBlock.range),
-            decodesMarkdownText: false,
-            attributes: [
-                .font: PlatformFont.monospacedSystemFont(
-                    ofSize: max(11, fontSize - 2),
-                    weight: .regular
-                ),
-                .foregroundColor: PlatformColor.readerLabel,
-                .backgroundColor: PlatformColor.readerQuaternaryLabel,
-                .paragraphStyle: paragraphStyle(
-                    paragraphSpacingBefore: 8,
-                    paragraphSpacing: 12,
-                    firstLineHeadIndent: 12,
-                    headIndent: 12,
-                    tailIndent: -12
-                ),
-            ]
-        )
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: PlatformFont.monospacedSystemFont(
+                ofSize: max(11, fontSize - 2),
+                weight: .regular
+            ),
+            .foregroundColor: PlatformColor.readerLabel,
+            .backgroundColor: PlatformColor.readerQuaternaryLabel,
+            .paragraphStyle: paragraphStyle(
+                paragraphSpacingBefore: 8,
+                paragraphSpacing: 12,
+                firstLineHeadIndent: 12,
+                headIndent: 12,
+                tailIndent: -12
+            ),
+        ]
+        let result: NSMutableAttributedString
+        if let contentRange = sourceIndex?.codeBlockContentRange(for: codeBlock.range) {
+            result = mappedAttributed(
+                code,
+                sourceUTF16Range: contentRange,
+                unavailableSourceUTF16Range: sourceIndex?.utf16Range(for: codeBlock.range),
+                decodesMarkdownText: false,
+                attributes: attributes
+            )
+        } else if let sourceIndex,
+                  let blockRange = sourceIndex.lineAlignedUTF16Range(for: codeBlock.range) {
+            let runs = MarkdownLeafSourceMapper.codeBlockLineRuns(
+                rendered: code,
+                source: sourceIndex.source,
+                sourceRange: blockRange
+            )
+            let candidate = NSMutableAttributedString(string: code, attributes: attributes)
+            if !code.isEmpty,
+               MarkdownLeafSourceMapper.fullyCovers(
+                   renderedUTF16Length: (code as NSString).length,
+                   runs: runs
+               ) {
+                for run in runs {
+                    candidate.addAttributes(
+                        [
+                            .oneReaderSourceUTF16Start: run.source.location,
+                            .oneReaderSourceUTF16End: NSMaxRange(run.source),
+                        ],
+                        range: run.rendered
+                    )
+                }
+            } else {
+                markSourceMappingUnavailable(
+                    candidate,
+                    sourceRange: sourceIndex.utf16Range(for: codeBlock.range)
+                )
+            }
+            result = candidate
+        } else {
+            result = mappedAttributed(
+                code,
+                sourceUTF16Range: nil,
+                unavailableSourceUTF16Range: sourceIndex?.utf16Range(for: codeBlock.range),
+                decodesMarkdownText: false,
+                attributes: attributes
+            )
+        }
         result.append(attributed("\n"))
         return result
     }
@@ -327,15 +368,33 @@ struct NativeMarkdownRenderer: MarkupVisitor {
 
     mutating func visitLink(_ link: Link) -> NSMutableAttributedString {
         let result = renderChildren(of: link)
-        guard let destination = link.destination,
-              let url = URL(string: destination),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+        guard let destination = link.destination?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !destination.isEmpty else {
             return result
         }
+        let targetURL: URL?
+        if let url = URL(string: destination),
+           let scheme = url.scheme?.lowercased() {
+            targetURL = (scheme == "https" || scheme == "http") ? url : nil
+        } else if destination.hasPrefix("#") {
+            let rawAnchor = String(destination.dropFirst())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawAnchor.isEmpty {
+                var allowed = CharacterSet.urlPathAllowed
+                allowed.remove(charactersIn: "/?#")
+                let encoded = (rawAnchor.removingPercentEncoding ?? rawAnchor)
+                    .addingPercentEncoding(withAllowedCharacters: allowed) ?? rawAnchor
+                targetURL = URL(string: "onereader-link://anchor/\(encoded)")
+            } else {
+                targetURL = nil
+            }
+        } else {
+            targetURL = resolveRelativeLinkURL(for: destination)
+        }
+        guard let targetURL else { return result }
         result.addAttributes(
             [
-                .link: url,
+                .link: targetURL,
                 .foregroundColor: PlatformColor.readerLink,
                 .underlineStyle: NSUnderlineStyle.single.rawValue,
             ],
@@ -415,11 +474,39 @@ struct NativeMarkdownRenderer: MarkupVisitor {
     }
 
     mutating func visitHTMLBlock(_ html: HTMLBlock) -> NSMutableAttributedString {
-        NSMutableAttributedString(string: "")
+        let extracted = (try? HTMLSanitizer.sanitize(html.rawHTML, baseURL: nil).plainText)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !extracted.isEmpty else {
+            return NSMutableAttributedString(string: "")
+        }
+        let result = attributed(extracted + "\n")
+        result.addAttributes(
+            [
+                .foregroundColor: PlatformColor.readerSecondaryLabel,
+                .paragraphStyle: paragraphStyle(paragraphSpacing: 10),
+            ],
+            range: result.fullRange
+        )
+        markSourceMappingUnavailable(
+            result,
+            sourceRange: sourceIndex?.utf16Range(for: html.range)
+        )
+        return result
     }
 
     mutating func visitInlineHTML(_ inlineHTML: InlineHTML) -> NSMutableAttributedString {
-        NSMutableAttributedString(string: "")
+        let trimmed = inlineHTML.rawHTML
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if trimmed == "<br>" || trimmed == "<br/>" || trimmed == "<br />" {
+            let result = attributed("\n")
+            markSourceMappingUnavailable(
+                result,
+                sourceRange: sourceIndex?.utf16Range(for: inlineHTML.range)
+            )
+            return result
+        }
+        return NSMutableAttributedString(string: "")
     }
 
     mutating func visitTableRow(_ tableRow: Table.Row) -> NSMutableAttributedString {
@@ -458,6 +545,61 @@ struct NativeMarkdownRenderer: MarkupVisitor {
             range: row.fullRange
         )
         return row
+    }
+
+    private func resolveRelativeLinkURL(for destination: String) -> URL? {
+        guard let resourceRootURL,
+              !destination.hasPrefix("/"),
+              !destination.hasPrefix("~"),
+              !destination.contains("://") else { return nil }
+        let fragmentParts = destination.split(
+            separator: "#",
+            maxSplits: 1,
+            omittingEmptySubsequences: false
+        )
+        let beforeFragment = String(fragmentParts[0])
+        let rawFragment = fragmentParts.count == 2 ? String(fragmentParts[1]) : nil
+        let pathPart = beforeFragment.split(
+            separator: "?",
+            maxSplits: 1,
+            omittingEmptySubsequences: false
+        )[0]
+        guard let decoded = String(pathPart).removingPercentEncoding,
+              !decoded.isEmpty,
+              !decoded.hasPrefix("/"),
+              !decoded.hasPrefix("~"),
+              !decoded.contains("\\") else { return nil }
+        let root = resourceRootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let documentBase = (documentBaseURL ?? root)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        guard documentBase.pathComponents.starts(with: root.pathComponents) else {
+            return nil
+        }
+        let requested = documentBase
+            .appendingPathComponent(decoded)
+            .standardizedFileURL
+        guard requested.pathComponents.starts(with: root.pathComponents),
+              requested.resolvingSymlinksInPath() == requested,
+              FileManager.default.fileExists(atPath: requested.path) else {
+            return nil
+        }
+        let relativeComponents = Array(requested.pathComponents.dropFirst(root.pathComponents.count))
+        guard !relativeComponents.isEmpty else { return nil }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        let encodedPath = relativeComponents.map {
+            $0.addingPercentEncoding(withAllowedCharacters: allowed) ?? $0
+        }.joined(separator: "/")
+        var components = URLComponents()
+        components.scheme = "onereader-link"
+        components.host = "relative"
+        components.percentEncodedPath = "/" + encodedPath
+        if let rawFragment, !rawFragment.isEmpty {
+            let decodedFragment = rawFragment.removingPercentEncoding ?? rawFragment
+            components.fragment = decodedFragment
+        }
+        return components.url
     }
 
     private func imageAttachment(for source: String?) -> NSTextAttachment? {
@@ -786,6 +928,14 @@ private struct MarkdownUTF16SourceIndex {
         return NSRange(location: lower, length: upper - lower)
     }
 
+    func lineAlignedUTF16Range(for range: SourceRange?) -> NSRange? {
+        guard let range,
+              let lineStart = utf16Offset(for: SourceLocation(line: range.lowerBound.line, column: 1, source: range.lowerBound.source)),
+              let upper = utf16Offset(for: range.upperBound),
+              upper >= lineStart else { return nil }
+        return NSRange(location: lineStart, length: upper - lineStart)
+    }
+
     func inlineCodeContentRange(
         for range: SourceRange?,
         rendered: String
@@ -1049,6 +1199,259 @@ private enum MarkdownLeafSourceMapper {
             }
         }
         return result
+    }
+
+    static func codeBlockLineRuns(
+        rendered: String,
+        source: String,
+        sourceRange: NSRange
+    ) -> [Run] {
+        let sourceValue = source as NSString
+        let renderedValue = rendered as NSString
+        guard renderedValue.length > 0,
+              sourceRange.location != NSNotFound,
+              NSMaxRange(sourceRange) <= sourceValue.length else { return [] }
+        let raw = sourceValue.substring(with: sourceRange) as NSString
+        let rawLines = splitLineRanges(in: raw)
+        let renderedLines = splitLineRanges(in: renderedValue)
+        guard !rawLines.isEmpty, !renderedLines.isEmpty else { return [] }
+
+        var contentRawLines = rawLines
+        // Detect blockquote-prefixed fenced block (0 fence indent after `> `).
+        // Deliberately reject indented fences (1..3 spaces before fence) so
+        // fence-indentation stripping fails closed.
+        if let first = contentRawLines.first {
+            let firstContent = stripNewlines(first, in: raw)
+            if let stripped = stripBlockquotePrefix(firstContent, in: raw) {
+                if let fence = parseUnindentedFence(stripped.range, in: raw) {
+                    guard stripped.quoteDepth > 0 else { return [] }
+                    contentRawLines.removeFirst()
+                    if let last = contentRawLines.last {
+                        let lastContent = stripNewlines(last, in: raw)
+                        if let lastStripped = stripBlockquotePrefix(lastContent, in: raw),
+                           lastStripped.quoteDepth == stripped.quoteDepth,
+                           isClosingFence(lastStripped.range, in: raw, character: fence.character, minimumLength: fence.length) {
+                            contentRawLines.removeLast()
+                        }
+                    }
+                    return matchCodeLines(
+                        renderedValue: renderedValue,
+                        renderedLines: renderedLines,
+                        raw: raw,
+                        rawLines: contentRawLines,
+                        sourceBase: sourceRange.location,
+                        mode: .blockquoteFenced(depth: stripped.quoteDepth)
+                    )
+                }
+            }
+        }
+
+        // Reject any line starting with 1..3 spaces + fence (indented fence).
+        if let first = contentRawLines.first {
+            let firstContent = stripNewlines(first, in: raw)
+            var cursor = firstContent.location
+            var spaces = 0
+            while cursor < NSMaxRange(firstContent), raw.character(at: cursor) == 0x20, spaces < 4 {
+                spaces += 1
+                cursor += 1
+            }
+            if spaces > 0 && spaces < 4,
+               cursor < NSMaxRange(firstContent),
+               raw.character(at: cursor) == 0x60 || raw.character(at: cursor) == 0x7E {
+                return []
+            }
+        }
+
+        // Indented code block (4 spaces per line, optionally inside blockquote).
+        return matchCodeLines(
+            renderedValue: renderedValue,
+            renderedLines: renderedLines,
+            raw: raw,
+            rawLines: contentRawLines,
+            sourceBase: sourceRange.location,
+            mode: .indentedCode
+        )
+    }
+
+    private enum CodeLineMatchMode {
+        case blockquoteFenced(depth: Int)
+        case indentedCode
+    }
+
+    private static func matchCodeLines(
+        renderedValue: NSString,
+        renderedLines: [NSRange],
+        raw: NSString,
+        rawLines: [NSRange],
+        sourceBase: Int,
+        mode: CodeLineMatchMode
+    ) -> [Run] {
+        // Trim leading and trailing blank raw lines that correspond to
+        // `codeBlock.code.trimmingCharacters(in: .newlines)`.
+        var trimmedRawLines = rawLines
+        while let first = trimmedRawLines.first,
+              let stripped = stripCodePrefix(stripNewlines(first, in: raw), in: raw, mode: mode),
+              stripped.length == 0 {
+            trimmedRawLines.removeFirst()
+        }
+        while let last = trimmedRawLines.last,
+              let stripped = stripCodePrefix(stripNewlines(last, in: raw), in: raw, mode: mode),
+              stripped.length == 0 {
+            trimmedRawLines.removeLast()
+        }
+        guard trimmedRawLines.count == renderedLines.count else { return [] }
+        var runs: [Run] = []
+        for (renderedLine, rawLine) in zip(renderedLines, trimmedRawLines) {
+            let renderedContent = stripNewlines(renderedLine, in: renderedValue)
+            let rawContent = stripNewlines(rawLine, in: raw)
+            guard let strippedRaw = stripCodePrefix(rawContent, in: raw, mode: mode) else {
+                return []
+            }
+            guard strippedRaw.length == renderedContent.length,
+                  raw.substring(with: strippedRaw) == renderedValue.substring(with: renderedContent) else {
+                return []
+            }
+            if renderedContent.length > 0 {
+                runs.append(Run(
+                    rendered: renderedContent,
+                    source: NSRange(
+                        location: sourceBase + strippedRaw.location,
+                        length: strippedRaw.length
+                    )
+                ))
+            }
+            let renderedNewlineStart = NSMaxRange(renderedContent)
+            let renderedNewlineLength = NSMaxRange(renderedLine) - renderedNewlineStart
+            if renderedNewlineLength > 0 {
+                let rawNewlineStart = NSMaxRange(rawContent)
+                let rawNewlineLength = NSMaxRange(rawLine) - rawNewlineStart
+                guard rawNewlineLength > 0 else { return [] }
+                runs.append(Run(
+                    rendered: NSRange(location: renderedNewlineStart, length: renderedNewlineLength),
+                    source: NSRange(location: sourceBase + rawNewlineStart, length: rawNewlineLength)
+                ))
+            }
+        }
+        return runs
+    }
+
+    private static func stripCodePrefix(
+        _ contentRange: NSRange,
+        in raw: NSString,
+        mode: CodeLineMatchMode
+    ) -> NSRange? {
+        switch mode {
+        case .blockquoteFenced(let expectedDepth):
+            guard let stripped = stripBlockquotePrefix(contentRange, in: raw),
+                  stripped.quoteDepth == expectedDepth else { return nil }
+            return stripped.range
+        case .indentedCode:
+            guard let stripped = stripBlockquotePrefix(contentRange, in: raw) else { return nil }
+            var cursor = stripped.range.location
+            let end = NSMaxRange(stripped.range)
+            if cursor == end { return stripped.range }
+            var spaces = 0
+            while cursor < end, raw.character(at: cursor) == 0x20, spaces < 4 {
+                spaces += 1
+                cursor += 1
+            }
+            guard spaces == 4 else { return nil }
+            return NSRange(location: cursor, length: end - cursor)
+        }
+    }
+
+    private static func stripBlockquotePrefix(
+        _ range: NSRange,
+        in raw: NSString
+    ) -> (quoteDepth: Int, range: NSRange)? {
+        var cursor = range.location
+        let end = NSMaxRange(range)
+        var depth = 0
+        while cursor < end {
+            var probe = cursor
+            var leadSpaces = 0
+            while probe < end, raw.character(at: probe) == 0x20, leadSpaces < 3 {
+                leadSpaces += 1
+                probe += 1
+            }
+            guard probe < end, raw.character(at: probe) == 0x3E else { break }
+            depth += 1
+            cursor = probe + 1
+            if cursor < end, raw.character(at: cursor) == 0x20 {
+                cursor += 1
+            }
+        }
+        return (depth, NSRange(location: cursor, length: end - cursor))
+    }
+
+    private static func parseUnindentedFence(
+        _ range: NSRange,
+        in raw: NSString
+    ) -> (character: unichar, length: Int)? {
+        guard range.length >= 3 else { return nil }
+        let first = raw.character(at: range.location)
+        guard first == 0x60 || first == 0x7E else { return nil }
+        var length = 0
+        while range.location + length < NSMaxRange(range),
+              raw.character(at: range.location + length) == first {
+            length += 1
+        }
+        return length >= 3 ? (first, length) : nil
+    }
+
+    private static func isClosingFence(
+        _ range: NSRange,
+        in raw: NSString,
+        character: unichar,
+        minimumLength: Int
+    ) -> Bool {
+        var cursor = range.location
+        let end = NSMaxRange(range)
+        var count = 0
+        while cursor < end, raw.character(at: cursor) == character {
+            count += 1
+            cursor += 1
+        }
+        guard count >= minimumLength else { return false }
+        while cursor < end {
+            let ch = raw.character(at: cursor)
+            if ch != 0x20 && ch != 0x09 { return false }
+            cursor += 1
+        }
+        return true
+    }
+
+    private static func splitLineRanges(in value: NSString) -> [NSRange] {
+        guard value.length > 0 else { return [] }
+        var result: [NSRange] = []
+        var start = 0
+        while start < value.length {
+            var end = start
+            while end < value.length,
+                  value.character(at: end) != 0x0A,
+                  value.character(at: end) != 0x0D {
+                end += 1
+            }
+            if end < value.length {
+                if value.character(at: end) == 0x0D,
+                   end + 1 < value.length,
+                   value.character(at: end + 1) == 0x0A {
+                    end += 2
+                } else {
+                    end += 1
+                }
+            }
+            result.append(NSRange(location: start, length: end - start))
+            start = end
+        }
+        return result
+    }
+
+    private static func stripNewlines(_ range: NSRange, in value: NSString) -> NSRange {
+        var end = NSMaxRange(range)
+        if end > range.location, value.character(at: end - 1) == 0x0A { end -= 1 }
+        if end > range.location, value.character(at: end - 1) == 0x0D { end -= 1 }
+        return NSRange(location: range.location, length: end - range.location)
     }
 
     static func fullyCovers(renderedUTF16Length: Int, runs: [Run]) -> Bool {
