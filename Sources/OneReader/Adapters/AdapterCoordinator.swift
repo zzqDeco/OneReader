@@ -210,6 +210,47 @@ actor AdapterCoordinator {
         )
     }
 
+    func searchChild(
+        plan: AdapterPlan,
+        locator: Locator,
+        query: String,
+        limit: Int = 500
+    ) async throws -> [ContentSearchHit] {
+        try database.validateCurrentOCRPlan(plan)
+        let base = try context(sourceID: plan.sourceID, snapshotID: plan.snapshotID)
+        let adapterID = locator.adapterID
+        try await requireSelected(
+            adapterID: adapterID,
+            capability: .search,
+            plan: plan
+        )
+        let adapted = try adaptedContext(base, for: locator, adapterID: adapterID)
+        let hits = try await registry.search(
+            adapterID: adapterID,
+            in: adapted,
+            query: query,
+            limit: limit
+        )
+        guard plan.primaryAdapterID == DirectoryAdapter.id,
+              let path = locator.relativePath,
+              !path.isEmpty else {
+            return hits
+        }
+        return hits.map { hit in
+            let rebound = Self.rebinding(hit.locator, toDirectoryPath: path)
+            return ContentSearchHit(
+                id: hit.id,
+                sourceID: hit.sourceID,
+                snapshotID: hit.snapshotID,
+                adapterID: hit.adapterID,
+                locator: rebound,
+                title: hit.title,
+                context: hit.context,
+                rank: hit.rank
+            )
+        }
+    }
+
     func render(
         plan: AdapterPlan,
         locator: Locator? = nil
@@ -311,8 +352,10 @@ actor AdapterCoordinator {
             )
             for node in nodes where node.isReadable {
                 try Task.checkCancellation()
-                // Quick Look explicitly has no text/search capability.
-                if node.locator.adapterID == QuickLookAdapter.id { continue }
+                // Skip non-text child adapters (such as Quick Look or un-OCR'd images)
+                // whose descriptors do not advertise `.read` capability.
+                guard (try? await registry.descriptor(id: node.locator.adapterID))?
+                    .capabilities.contains(.read) == true else { continue }
                 try await requireSelected(
                     adapterID: node.locator.adapterID, capability: .read, plan: plan
                 )
@@ -507,8 +550,14 @@ actor AdapterCoordinator {
         guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else {
             throw AdapterError.resourceOutsideSource(path)
         }
-        let childURL = base.managedURL.appendingPathComponent(path).standardizedFileURL
-        guard childURL.pathComponents.starts(with: base.managedURL.standardizedFileURL.pathComponents),
+        let standardizedRoot = base.managedURL.standardizedFileURL
+        let resolvedRoot = standardizedRoot.resolvingSymlinksInPath().standardizedFileURL
+        let childURL = standardizedRoot.appendingPathComponent(path).standardizedFileURL
+        let resolvedChild = childURL.resolvingSymlinksInPath().standardizedFileURL
+        guard childURL.pathComponents.starts(with: standardizedRoot.pathComponents),
+              resolvedChild.pathComponents.starts(with: resolvedRoot.pathComponents),
+              resolvedChild.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                == childURL.pathComponents.dropFirst(standardizedRoot.pathComponents.count),
               FileManager.default.fileExists(atPath: childURL.path) else {
             throw AdapterError.resourceOutsideSource(path)
         }

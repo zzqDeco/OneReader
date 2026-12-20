@@ -61,6 +61,9 @@ struct ReaderSurfaceView: View {
                 readerHeader
                 Divider()
             }
+            if model.isReaderFindPresented {
+                ReaderFindBar()
+            }
             presentation
 #if DEBUG && os(iOS)
             if ProcessInfo.processInfo.environment["ONEREADER_UI_TEST_RECOVERY_ID"] != nil {
@@ -173,6 +176,24 @@ struct ReaderSurfaceView: View {
 
     private var readerAppearanceActions: some View {
         HStack(spacing: 8) {
+            if model.canSearchCurrentPresentation {
+                Button {
+                    if model.isReaderFindPresented {
+                        model.dismissReaderFind()
+                    } else {
+                        model.presentReaderFind()
+                    }
+                } label: {
+                    Label("查找", systemImage: "magnifyingglass")
+                        .labelStyle(.iconOnly)
+                        .frame(minWidth: ReaderChromeMetrics.actionHeight,
+                            minHeight: ReaderChromeMetrics.actionHeight)
+                        .contentShape(Rectangle())
+                }
+                .help("在当前材料中查找 (⌘F)")
+                .accessibilityLabel("在当前材料中查找")
+                .accessibilityIdentifier("reader-find-button")
+            }
             if model.canUseLocalOCR {
                 Button { model.showLocalOCR() } label: {
                     Label("识别文字", systemImage: "text.viewfinder").labelStyle(.iconOnly)
@@ -288,6 +309,10 @@ struct ReaderSurfaceView: View {
                 onHighlightTap: { highlightID in
                     guard model.currentPresentationToken == presentationToken else { return }
                     model.activeHighlightID = highlightID
+                },
+                onOpenLink: { url in
+                    guard model.currentPresentationToken == presentationToken else { return }
+                    model.openPresentationLink(url, from: document.locator)
                 }
             )
             .id(presentationToken)
@@ -694,6 +719,16 @@ struct ReaderSurfaceView: View {
                 isAppearancePresented = true
             }
             .accessibilityIdentifier("reader-appearance")
+            if model.canSearchCurrentPresentation {
+                ReaderSurfaceCompactAction(title: "查找", systemImage: "magnifyingglass") {
+                    if model.isReaderFindPresented {
+                        model.dismissReaderFind()
+                    } else {
+                        model.presentReaderFind()
+                    }
+                }
+                .accessibilityIdentifier("reader-find-button")
+            }
             ReaderSurfaceCompactAction(title: "笔记", systemImage: "note.text") {
                 onShowAssistance?()
             }

@@ -21,7 +21,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
         let confidence = context.source.originKind == .remoteURL ? 0.98 : 1
         let files = try enumerate(context.managedURL, limit: 10_001)
         let auxiliaries = Set(files.compactMap { entry in
-            entry.isDirectory ? nil : Self.childAdapterID(for: entry.relativePath)
+            entry.isDirectory ? nil : Self.childAdapterID(for: entry.relativePath, rootURL: context.managedURL)
         }).sorted()
         let gitRevision = localGitRevision(at: context.managedURL)
         var evidence = [
@@ -92,7 +92,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
                 : "\(prefix)/\(entry.relativePath)"
             let childAdapter = entry.isDirectory
                 ? descriptor.id
-                : Self.childAdapterID(for: relativePath)
+                : Self.childAdapterID(for: relativePath, rootURL: context.managedURL)
             let locator = Locator(
                 sourceID: context.source.id,
                 snapshotID: context.snapshot.id,
@@ -109,7 +109,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
                 locator: locator,
                 depth: max(0, relativePath.split(separator: "/").count - 1),
                 order: order,
-                mediaType: Self.mediaType(for: relativePath),
+                mediaType: Self.mediaType(for: relativePath, adapterID: childAdapter),
                 isReadable: !entry.isDirectory
             )
         }
@@ -153,8 +153,8 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
         for entry in try enumerate(context.managedURL, limit: 10_000)
         where !entry.isDirectory && hits.count < limit {
             try Task.checkCancellation()
-            let childAdapter = Self.childAdapterID(for: entry.relativePath)
-            guard childAdapter != QuickLookAdapter.id else { continue }
+            let childAdapter = Self.childAdapterID(for: entry.relativePath, rootURL: context.managedURL)
+            guard childAdapter != QuickLookAdapter.id && childAdapter != ImageAdapter.id else { continue }
             let url = try childURL(entry.relativePath, context: context)
             guard let text = try? TextAdapterCore.loadText(url),
                   let range = text.range(of: needle, options: [.caseInsensitive]) else {
@@ -279,24 +279,37 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
         )
     }
 
-    static func childAdapterID(for path: String) -> String {
-        switch (path as NSString).pathExtension.lowercased() {
-        case "pdf": PDFAdapter.id
-        case "epub": EPUBAdapter.id
-        case "md", "markdown", "mdown", "mkd": MarkdownAdapter.id
-        case "html", "htm", "xhtml": HTMLAdapter.id
-        case let ext where CodeAdapter.extensions.contains(ext): CodeAdapter.id
-        case "txt", "text", "log": PlainTextAdapter.id
-        default: QuickLookAdapter.id
+    static func childAdapterID(for path: String, rootURL: URL? = nil) -> String {
+        let ext = (path as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return PDFAdapter.id
+        case "epub": return EPUBAdapter.id
+        case "md", "markdown", "mdown", "mkd": return MarkdownAdapter.id
+        case "html", "htm", "xhtml": return HTMLAdapter.id
+        case let ext where ImageAdapter.extensions.contains(ext):
+            if let rootURL {
+                let standardizedRoot = rootURL.standardizedFileURL
+                let fileURL = standardizedRoot.appendingPathComponent(path).standardizedFileURL
+                if fileURL.pathComponents.starts(with: standardizedRoot.pathComponents),
+                   ImageAdapter.isSingleFrameImage(at: fileURL) {
+                    return ImageAdapter.id
+                }
+                return QuickLookAdapter.id
+            }
+            return (ext == "tif" || ext == "tiff") ? QuickLookAdapter.id : ImageAdapter.id
+        case let ext where CodeAdapter.extensions.contains(ext): return CodeAdapter.id
+        case "txt", "text", "log": return PlainTextAdapter.id
+        default: return QuickLookAdapter.id
         }
     }
 
-    private static func mediaType(for path: String) -> String? {
-        switch childAdapterID(for: path) {
+    private static func mediaType(for path: String, adapterID: String? = nil) -> String? {
+        switch adapterID ?? childAdapterID(for: path) {
         case PDFAdapter.id: "application/pdf"
         case EPUBAdapter.id: "application/epub+zip"
         case MarkdownAdapter.id: "text/markdown"
         case HTMLAdapter.id: "text/html"
+        case ImageAdapter.id: ImageAdapter.mediaType(for: (path as NSString).pathExtension)
         case CodeAdapter.id: "text/x-source"
         case PlainTextAdapter.id: "text/plain"
         default: nil
@@ -337,6 +350,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
                 .isSymbolicLinkKey,
             ])
             guard values.isSymbolicLink != true else {
+                enumerator.skipDescendants()
                 continue
             }
             guard values.isDirectory == true || values.isRegularFile == true else { continue }
@@ -359,8 +373,14 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
         guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else {
             throw AdapterError.resourceOutsideSource(path)
         }
-        let url = context.managedURL.appendingPathComponent(path).standardizedFileURL
-        guard url.pathComponents.starts(with: context.managedURL.standardizedFileURL.pathComponents),
+        let standardizedRoot = context.managedURL.standardizedFileURL
+        let resolvedRoot = standardizedRoot.resolvingSymlinksInPath().standardizedFileURL
+        let url = standardizedRoot.appendingPathComponent(path).standardizedFileURL
+        let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+        guard url.pathComponents.starts(with: standardizedRoot.pathComponents),
+              resolvedURL.pathComponents.starts(with: resolvedRoot.pathComponents),
+              resolvedURL.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                == url.pathComponents.dropFirst(standardizedRoot.pathComponents.count),
               FileManager.default.fileExists(atPath: url.path) else {
             throw AdapterError.resourceOutsideSource(path)
         }

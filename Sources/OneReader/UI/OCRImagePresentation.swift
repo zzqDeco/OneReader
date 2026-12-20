@@ -48,7 +48,7 @@ enum ImageViewportAnchor {
             payload["imageAnchorY"] = String(Double(min(1, max(0, readingPoint.y))))
         }
         return Locator(sourceID: base.sourceID, snapshotID: base.snapshotID, adapterID: ImageAdapter.id,
-            payload: payload, structuralPath: "image/0")
+            payload: payload, structuralPath: base.relativePath ?? "image/0")
     }
     static func value(_ name: String, in locator: Locator, fallback: Double) -> Double {
         guard let value = Double(locator.payload[name] ?? ""), value.isFinite else { return fallback }

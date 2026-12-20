@@ -107,7 +107,11 @@ struct OCRReaderPanel: View {
                         }
                     }
                     Picker("印刷文字语言", selection: $language) {
-                        Text("简体中文与英文").tag(0); Text("英文").tag(1)
+                        Text("简体中文与英文").tag(0)
+                        Text("繁体中文与英文").tag(1)
+                        Text("日文与英文").tag(2)
+                        Text("韩文与英文").tag(3)
+                        Text("仅英文").tag(4)
                     }
                     Text("默认保留有效原生文字；手写、复杂表格和公式不保证准确。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -225,7 +229,15 @@ struct OCRReaderPanel: View {
     }
 
     private var settings: OCRSettings {
-        OCRSettings(languages: language == 0 ? ["zh-Hans", "en-US"] : ["en-US"], replaceNativeText: replaceNativeText)
+        let languages: [String]
+        switch language {
+        case 0: languages = ["zh-Hans", "en-US"]
+        case 1: languages = ["zh-Hant", "en-US"]
+        case 2: languages = ["ja-JP", "en-US"]
+        case 3: languages = ["ko-KR", "en-US"]
+        default: languages = ["en-US"]
+        }
+        return OCRSettings(languages: languages, replaceNativeText: replaceNativeText)
     }
     private var selectedPages: [Int] {
         guard controller.pageCount > 0 else { return [] }

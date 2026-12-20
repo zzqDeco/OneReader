@@ -103,10 +103,10 @@ Locator are retained and are never rewritten to look current.
 | Content | Surface | Native behavior |
 | --- | --- | --- |
 | PDF | PDFKit | continuous pages, selection, page Locator, zoom |
-| Markdown | `swift-markdown` AST plus `NSTextView`/`UITextView` | selectable rich headings, lists, quotes, code, tables, and safe links |
+| Markdown | `swift-markdown` AST plus `NSTextView`/`UITextView` | selectable rich headings, lists, quotes, code, tables, same-file `#anchor` and contained intra-repo relative links |
 | Text | `NSTextView`/`UITextView` | selectable, themed, bounded line width |
 | Code | monospaced `NSTextView`/`UITextView` | selectable with horizontal scrolling |
-| HTML/EPUB/web snapshot | controlled WKWebView | app-served sanitized bytes and explicit external-link handoff |
+| HTML/EPUB/web snapshot | controlled WKWebView | app-served sanitized bytes (including Presentation MathML and static SVG), intra-EPUB cross-chapter links, and explicit external-link handoff |
 | Unknown file | Quick Look | source-level bookmark/note only, with the limitation shown |
 
 PDF reading on both macOS and iOS/iPadOS uses the shared `PDFZoomController` and
@@ -142,7 +142,10 @@ is limited to the active PDF's Source/Snapshot/Adapter identity; Markdown, text,
 code, Web and Quick Look keep their existing global refresh behavior. It is a
 performance boundary, not an assertion that every frame hitch has been eliminated.
 
-Native Markdown drops raw HTML and never fetches remote Markdown image URLs.
+Native Markdown renders safe plain-text fallback for HTML blocks and `<br>` line
+breaks (deliberately unmapped so selection stays fail-closed), and never fetches remote Markdown image URLs.
+Contained relative Markdown links (such as `docs/guide.md` or `../assets/cover.png`)
+and same-document `#heading` anchors navigate inside the active snapshot rather than being dropped.
 Relative images are resolved from the Markdown document directory and then
 confined to the same read-only Snapshot-root loader used by controlled WebKit.
 This permits book layouts such as `docs/chapter.md -> ../assets/figure.png`

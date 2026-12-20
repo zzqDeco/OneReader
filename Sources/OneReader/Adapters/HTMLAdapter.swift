@@ -35,13 +35,10 @@ enum HTMLSanitizer {
             let document = try SwiftSoup.parse(preparedHTML, baseURL?.absoluteString ?? "")
             let title = try document.title().trimmingCharacters(in: .whitespacesAndNewlines)
             try document.select(
-                "script,style,iframe,frame,object,embed,form,input,button,textarea,select,video,audio,svg,math,link,meta,base"
+                "script,style,iframe,frame,object,embed,form,input,button,textarea,select,video,audio,link,meta,base,foreignobject,animate,animatemotion,animatetransform,set,maction,annotation-xml"
             ).remove()
-            let whitelist = try Whitelist.relaxed()
-                .addAttributes(":all", "id", "dir", "lang")
-                .addProtocols("a", "href", "#")
-                .addProtocols("img", "src", "onereader-content", "data")
-                .preserveRelativeLinks(true)
+            try scrubUnsafeAttributes(in: document)
+            let whitelist = try buildWhitelist()
             let cleanBaseURI: String
             if let scheme = baseURL?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                 cleanBaseURI = baseURL?.absoluteString ?? ""
@@ -49,11 +46,12 @@ enum HTMLSanitizer {
                 cleanBaseURI = ""
             }
             let bodyHTML = try document.body()?.html() ?? ""
-            let cleanedBody = try SwiftSoup.clean(
+            let rawCleanedBody = try SwiftSoup.clean(
                 bodyHTML,
                 cleanBaseURI,
                 whitelist
             ) ?? ""
+            let cleanedBody = restoreCanonicalSVGCasing(in: rawCleanedBody)
             let cleanedDocument = try SwiftSoup.parseBodyFragment(
                 cleanedBody,
                 baseURL?.absoluteString ?? ""
@@ -116,7 +114,23 @@ enum HTMLSanitizer {
     ) throws -> String {
         let document = try SwiftSoup.parse(html)
         let root = rootURL.standardizedFileURL
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let baseDirectory = documentURL.deletingLastPathComponent().standardizedFileURL
+        func isContainedRegularFile(_ candidate: URL) -> Bool {
+            guard candidate.pathComponents.starts(with: root.pathComponents) else { return false }
+            let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedCandidate.pathComponents.starts(with: resolvedRoot.pathComponents),
+                  resolvedCandidate.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                    == candidate.pathComponents.dropFirst(root.pathComponents.count),
+                  let values = try? candidate.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+                  ),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                return false
+            }
+            return true
+        }
         for element in try document.select("[src]").array() {
             let raw = try element.attr("src")
             if raw.lowercased().hasPrefix("data:") { continue }
@@ -130,12 +144,7 @@ enum HTMLSanitizer {
                 .first.map(String.init) ?? fragmentFree
             let decoded = queryFree.removingPercentEncoding ?? queryFree
             let resourceURL = baseDirectory.appendingPathComponent(decoded).standardizedFileURL
-            guard resourceURL.pathComponents.starts(with: root.pathComponents),
-                  let values = try? resourceURL.resourceValues(
-                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-                  ),
-                  values.isRegularFile == true,
-                  values.isSymbolicLink != true else {
+            guard isContainedRegularFile(resourceURL) else {
                 try element.removeAttr("src")
                 continue
             }
@@ -149,7 +158,177 @@ enum HTMLSanitizer {
             }.joined(separator: "/")
             try element.attr("src", "onereader-content:/\(encodedPath)")
         }
+        for element in try document.select("a[href]").array() {
+            let raw = try element.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.isEmpty || raw.hasPrefix("#") { continue }
+            let lowered = raw.lowercased()
+            if lowered.hasPrefix("http://") || lowered.hasPrefix("https://") { continue }
+            if lowered.hasPrefix("javascript:") || lowered.hasPrefix("data:")
+                || lowered.hasPrefix("vbscript:") || lowered.hasPrefix("file:")
+                || raw.hasPrefix("/") || raw.contains("\\") {
+                try element.removeAttr("href")
+                continue
+            }
+            if let scheme = URL(string: raw)?.scheme?.lowercased(), !scheme.isEmpty {
+                if scheme != "mailto" {
+                    try element.removeAttr("href")
+                }
+                continue
+            }
+            let fragmentParts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            let beforeFragment = String(fragmentParts[0])
+            let rawFragment = fragmentParts.count == 2 ? String(fragmentParts[1]) : nil
+            let queryFree = beforeFragment.split(separator: "?", maxSplits: 1)
+                .first.map(String.init) ?? beforeFragment
+            guard !queryFree.isEmpty else { continue }
+            let decoded = queryFree.removingPercentEncoding ?? queryFree
+            let resourceURL = baseDirectory.appendingPathComponent(decoded).standardizedFileURL
+            guard isContainedRegularFile(resourceURL) else {
+                try element.removeAttr("href")
+                continue
+            }
+            let relativePath = resourceURL.pathComponents
+                .dropFirst(root.pathComponents.count)
+                .joined(separator: "/")
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.remove(charactersIn: "?#")
+            let encodedPath = relativePath.split(separator: "/").map {
+                String($0).addingPercentEncoding(withAllowedCharacters: allowed) ?? String($0)
+            }.joined(separator: "/")
+            var rewritten = "onereader-content:/\(encodedPath)"
+            if let rawFragment, !rawFragment.isEmpty {
+                let decodedFragment = rawFragment.removingPercentEncoding ?? rawFragment
+                let encodedFragment = decodedFragment.addingPercentEncoding(
+                    withAllowedCharacters: .urlFragmentAllowed
+                ) ?? decodedFragment
+                rewritten += "#\(encodedFragment)"
+            }
+            try element.attr("href", rewritten)
+        }
         return try document.outerHtml()
+    }
+
+    private static let mathMLTags: [String] = [
+        "math", "mrow", "mi", "mn", "mo", "mtext", "mspace", "ms", "mfrac", "msqrt", "mroot",
+        "mstyle", "merror", "mpadded", "mphantom", "mfenced", "menclose", "msub", "msup", "msubsup",
+        "munder", "mover", "munderover", "mmultiscripts", "mprescripts", "none", "mtable", "mtr",
+        "mlabeledtr", "mtd", "semantics", "annotation",
+    ]
+
+    private static let mathMLAttributes: [String] = [
+        "display", "xmlns", "mathvariant", "mathsize", "mathcolor", "mathbackground",
+        "displaystyle", "scriptlevel", "linethickness", "stretchy", "symmetric", "maxsize",
+        "minsize", "largeop", "movablelimits", "accent", "accentunder", "columnalign", "rowalign",
+        "columnspacing", "rowspacing", "columnlines", "rowlines", "frame", "framespacing",
+        "equalrows", "equalcolumns", "open", "close", "separators", "notation", "width", "height",
+        "depth", "lspace", "rspace", "voffset", "encoding",
+    ]
+
+    private static let staticSVGTags: [String] = [
+        "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+        "text", "tspan", "defs", "clippath", "lineargradient", "radialgradient", "stop",
+        "pattern", "mask", "marker", "symbol", "use", "title", "desc",
+    ]
+
+    private static let staticSVGAttributes: [String] = [
+        "xmlns", "viewbox", "width", "height", "preserveaspectratio", "x", "y", "x1", "y1",
+        "x2", "y2", "cx", "cy", "r", "rx", "ry", "d", "points", "transform", "fill",
+        "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
+        "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "stroke-opacity", "opacity",
+        "clip-path", "clip-rule", "mask", "marker-start", "marker-mid", "marker-end",
+        "gradientunits", "gradienttransform", "spreadmethod", "offset", "stop-color",
+        "stop-opacity", "patternunits", "patterntransform", "markerwidth", "markerheight",
+        "refx", "refy", "orient", "text-anchor", "dominant-baseline", "font-size", "font-family",
+        "font-weight", "font-style", "dx", "dy",
+    ]
+
+    private static func buildWhitelist() throws -> Whitelist {
+        let whitelist = try Whitelist.relaxed()
+            .addAttributes(":all", "id", "dir", "lang")
+            .addProtocols("a", "href", "#", "onereader-content")
+            .addProtocols("img", "src", "onereader-content", "data")
+            .preserveRelativeLinks(true)
+        for tag in mathMLTags {
+            try whitelist.addTags(tag)
+            for attribute in mathMLAttributes {
+                try whitelist.addAttributes(tag, attribute)
+            }
+        }
+        for tag in staticSVGTags {
+            try whitelist.addTags(tag)
+            for attribute in staticSVGAttributes {
+                try whitelist.addAttributes(tag, attribute)
+            }
+        }
+        try whitelist.addAttributes("use", "href")
+        return whitelist
+    }
+
+    private static func scrubUnsafeAttributes(in document: Document) throws {
+        for element in try document.getAllElements().array() {
+            let tag = element.tagName().lowercased()
+            if let attributes = element.getAttributes() {
+                let keysToRemove = attributes.compactMap { attr -> String? in
+                    let key = attr.getKey()
+                    let lowered = key.lowercased()
+                    if lowered.hasPrefix("on") || lowered == "xlink:href" {
+                        return key
+                    }
+                    if tag == "img", lowered == "src",
+                       attr.getValue().trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased().hasPrefix("data:image/svg") {
+                        return key
+                    }
+                    return nil
+                }
+                for key in keysToRemove {
+                    try element.removeAttr(key)
+                }
+            }
+            if tag == "use" || tag == "image" || tag == "feimage" {
+                let rawHref = try element.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+                if tag != "use" || !rawHref.hasPrefix("#") {
+                    try element.removeAttr("href")
+                }
+            }
+        }
+        for svg in try document.select("svg").array() {
+            for anchor in try svg.select("a").array() {
+                let rawHref = try anchor.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowered = rawHref.lowercased()
+                if !rawHref.hasPrefix("#") && !lowered.hasPrefix("onereader-content:") {
+                    try anchor.removeAttr("href")
+                }
+            }
+        }
+    }
+
+    private static func restoreCanonicalSVGCasing(in html: String) -> String {
+        guard html.range(of: "<svg", options: [.caseInsensitive]) != nil else { return html }
+        var result = html
+        let replacements: [(String, String)] = [
+            (" viewbox=", " viewBox="),
+            (" preserveaspectratio=", " preserveAspectRatio="),
+            (" gradientunits=", " gradientUnits="),
+            (" gradienttransform=", " gradientTransform="),
+            (" spreadmethod=", " spreadMethod="),
+            (" patternunits=", " patternUnits="),
+            (" patterntransform=", " patternTransform="),
+            (" markerwidth=", " markerWidth="),
+            (" markerheight=", " markerHeight="),
+            (" refx=", " refX="),
+            (" refy=", " refY="),
+            ("<clippath", "<clipPath"),
+            ("</clippath>", "</clipPath>"),
+            ("<lineargradient", "<linearGradient"),
+            ("</lineargradient>", "</linearGradient>"),
+            ("<radialgradient", "<radialGradient"),
+            ("</radialgradient>", "</radialGradient>"),
+        ]
+        for (lowered, canonical) in replacements {
+            result = result.replacingOccurrences(of: lowered, with: canonical)
+        }
+        return result
     }
 
     private static func escape(_ value: String) -> String {
@@ -289,6 +468,18 @@ struct HTMLAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
               ) {
             try Task.checkCancellation()
             let excerpt = AdapterUtilities.excerpt(from: sanitized.plainText, matching: match)
+            let prefixStart = sanitized.plainText.index(
+                match.lowerBound,
+                offsetBy: -32,
+                limitedBy: sanitized.plainText.startIndex
+            ) ?? sanitized.plainText.startIndex
+            let suffixEnd = sanitized.plainText.index(
+                match.upperBound,
+                offsetBy: 32,
+                limitedBy: sanitized.plainText.endIndex
+            ) ?? sanitized.plainText.endIndex
+            let prefixText = String(sanitized.plainText[prefixStart..<match.lowerBound])
+            let suffixText = String(sanitized.plainText[match.upperBound..<suffixEnd])
             let locator = Locator(
                 sourceID: context.source.id,
                 snapshotID: context.snapshot.id,
@@ -296,9 +487,9 @@ struct HTMLAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
                 payload: ["path": TextAdapterCore.locatorPath(context)],
                 structuralPath: TextAdapterCore.locatorPath(context),
                 textQuote: TextQuote(
-                    prefix: nil,
+                    prefix: prefixText.isEmpty ? nil : prefixText,
                     exact: String(sanitized.plainText[match]),
-                    suffix: nil
+                    suffix: suffixText.isEmpty ? nil : suffixText
                 ),
                 fingerprint: AdapterUtilities.sha256(excerpt)
             )

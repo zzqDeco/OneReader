@@ -122,6 +122,24 @@ public struct OneReaderScene: Scene {
 
                 Divider()
 
+                Button("在当前材料中查找…") {
+                    model.presentReaderFind()
+                }
+                .keyboardShortcut("f", modifiers: [.command])
+                .disabled(!model.isReadingWorkspaceOpen || !model.canSearchCurrentPresentation)
+
+                Button("查找下一个") {
+                    model.selectNextReaderFindMatch()
+                }
+                .keyboardShortcut("g", modifiers: [.command])
+                .disabled(!model.isReadingWorkspaceOpen || model.readerFindMatches.isEmpty)
+
+                Button("查找上一个") {
+                    model.selectPreviousReaderFindMatch()
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(!model.isReadingWorkspaceOpen || model.readerFindMatches.isEmpty)
+
                 Button("搜索阅读空间") {
                     model.revealReaderNavigation(.search)
                 }

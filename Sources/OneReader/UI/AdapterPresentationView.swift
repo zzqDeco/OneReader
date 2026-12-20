@@ -91,6 +91,7 @@ struct AdapterPresentationView: View {
     var highlights: [Annotation] = []
     var clearSelectionToken = UUID()
     var onHighlightTap: ((String) -> Void)? = nil
+    var onOpenLink: ((URL) -> Void)? = nil
 
     var body: some View {
         Group {
@@ -135,7 +136,8 @@ struct AdapterPresentationView: View {
                     onPositionChange: onPositionChange,
                     highlights: highlights,
                     clearSelectionToken: clearSelectionToken,
-                    onHighlightTap: onHighlightTap
+                    onHighlightTap: onHighlightTap,
+                    onOpenLink: onOpenLink
                 )
             case .quickLook:
                 if let url = document.contentURL {
@@ -206,7 +208,8 @@ struct AdapterPresentationView: View {
             onPositionChange: onPositionChange,
             highlights: highlights,
             clearSelectionToken: clearSelectionToken,
-            onHighlightTap: onHighlightTap
+            onHighlightTap: onHighlightTap,
+            onOpenLink: onOpenLink
         )
 #if os(iOS)
         GeometryReader { geometry in
@@ -318,6 +321,7 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
     var highlights: [Annotation] = []
     var clearSelectionToken = UUID()
     var onHighlightTap: ((String) -> Void)? = nil
+    var onOpenLink: ((URL) -> Void)? = nil
 
     private var isCode: Bool { kind == .code }
 
@@ -356,6 +360,7 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
         )
         textView.autoresizingMask = [.width]
         textView.setAccessibilityLabel(isCode ? "代码阅读内容" : "文本阅读内容")
+        textView.delegate = context.coordinator
         textView.onHighlightTap = onHighlightTap
         textView.appliedClearSelectionToken = clearSelectionToken
         scrollView.documentView = textView
@@ -604,7 +609,7 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: NativeSelectableTextPresentation
         private weak var observedTextView: ReaderTextView?
         private var lastPositionSignature: String?
@@ -613,6 +618,32 @@ private struct NativeSelectableTextPresentation: NSViewRepresentable {
 
         init(parent: NativeSelectableTextPresentation) {
             self.parent = parent
+        }
+
+        func textView(
+            _ textView: NSTextView,
+            clickedOnLink link: Any,
+            at charIndex: Int
+        ) -> Bool {
+            let url: URL?
+            if let direct = link as? URL {
+                url = direct
+            } else if let raw = link as? String {
+                url = URL(string: raw)
+            } else {
+                url = nil
+            }
+            guard let url else { return true }
+            let scheme = url.scheme?.lowercased()
+            if scheme == "onereader-link" {
+                parent.onOpenLink?(url)
+                return true
+            }
+            if scheme == "https" || scheme == "http" {
+                NSWorkspace.shared.open(url)
+                return true
+            }
+            return true
         }
 
         deinit {
@@ -1273,6 +1304,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
     var highlights: [Annotation] = []
     var clearSelectionToken = UUID()
     var onHighlightTap: ((String) -> Void)? = nil
+    var onOpenLink: ((URL) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1408,6 +1440,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
         AdapterUtilities.sha256([
             locator.stableID,
             locator.structuralPath ?? "",
+            locator.payload["fragment"] ?? "",
             locator.textQuote?.prefix ?? "",
             locator.textQuote?.exact ?? "",
             locator.textQuote?.suffix ?? "",
@@ -1418,12 +1451,18 @@ struct ControlledWebPresentation: NSViewRepresentable {
     static func anchorScript(for locator: Locator) -> String {
         let selector = locator.payload["domPath"].flatMap { $0.isEmpty ? nil : $0 }
             ?? locator.structuralPath.flatMap { $0.hasPrefix("body") ? $0 : nil }
+        let fragment = locator.payload["fragment"].flatMap { $0.isEmpty ? nil : $0 }
         let quote = locator.textQuote?.exact
+        let quotePrefix = locator.textQuote?.prefix
+        let quoteSuffix = locator.textQuote?.suffix
         let scrollFraction = locator.payload["scrollFraction"]
         return """
             (() => {
               const selector = \(javaScriptLiteral(selector));
+              const fragment = \(javaScriptLiteral(fragment));
               const quote = \(javaScriptLiteral(quote));
+              const quotePrefix = \(javaScriptLiteral(quotePrefix));
+              const quoteSuffix = \(javaScriptLiteral(quoteSuffix));
               const rawFraction = \(javaScriptLiteral(scrollFraction));
               const fraction = rawFraction === null ? null : Number(rawFraction);
               const selection = window.getSelection();
@@ -1440,7 +1479,7 @@ struct ControlledWebPresentation: NSViewRepresentable {
                   window.scrollTo({ top: Math.min(1, Math.max(0, fraction)) * maximum, behavior: 'auto' });
                   return true;
                 }
-                if (!selector && !quote) {
+                if (!selector && !fragment && !quote) {
                   if (restoreFraction()) return true;
                   if (selection) selection.removeAllRanges();
                   window.scrollTo({ top: 0, behavior: 'auto' });
@@ -1450,28 +1489,107 @@ struct ControlledWebPresentation: NSViewRepresentable {
                 if (selector) {
                   try { target = document.querySelector(selector); } catch (_) {}
                 }
-                function matchingTextNode(root, needle) {
+                if (!target && fragment) {
+                  target = document.getElementById(fragment) || (document.getElementsByName(fragment)[0] || null);
+                }
+                function findTextMatch(root, needle, prefix, suffix) {
                   if (!root || !needle) return null;
-                  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                  const inlineTags = new Set(['A','ABBR','B','BDI','BDO','CITE','CODE','DATA','DEL','DFN','EM','FONT','I','INS','KBD','MARK','Q','RP','RT','RUBY','S','SAMP','SMALL','SPAN','STRONG','SUB','SUP','TIME','U','VAR','WBR']);
+                  function closestBlock(el) {
+                    let cur = el;
+                    while (cur && cur !== document.body && inlineTags.has(cur.tagName)) cur = cur.parentElement;
+                    return cur || document.body;
+                  }
+                  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+                  const normChars = [];
+                  const charMap = [];
+                  let prevBlock = null;
+                  let prevWasSpace = true;
                   let node;
                   while ((node = walker.nextNode())) {
-                    if ((node.nodeValue || '').includes(needle)) return node;
+                    if (node.nodeType === Node.ELEMENT_NODE) {
+                      if (node.tagName === 'BR' && !prevWasSpace) {
+                        normChars.push(' ');
+                        charMap.push(null);
+                        prevWasSpace = true;
+                      }
+                      continue;
+                    }
+                    const value = node.nodeValue || '';
+                    if (!value) continue;
+                    const block = closestBlock(node.parentElement);
+                    if (prevBlock && block !== prevBlock && !prevWasSpace && !/^\\s/.test(value)) {
+                      normChars.push(' ');
+                      charMap.push(null);
+                      prevWasSpace = true;
+                    }
+                    prevBlock = block;
+                    for (let i = 0; i < value.length; i++) {
+                      const ch = value[i];
+                      if (/\\s/.test(ch)) {
+                        if (!prevWasSpace) {
+                          normChars.push(' ');
+                          charMap.push({ node, offset: i });
+                          prevWasSpace = true;
+                        }
+                      } else {
+                        normChars.push(ch);
+                        charMap.push({ node, offset: i });
+                        prevWasSpace = false;
+                      }
+                    }
                   }
-                  return null;
+                  const normalizedText = normChars.join('');
+                  const norm = (s) => (s || '').replace(/\\s+/g, ' ');
+                  const normNeedle = norm(needle).trim();
+                  if (!normalizedText || !normNeedle) return null;
+                  const normPrefix = prefix ? norm(prefix).trimStart() : '';
+                  const normSuffix = suffix ? norm(suffix).trimEnd() : '';
+                  let fallbackPos = -1;
+                  let chosenPos = -1;
+                  let searchFrom = 0;
+                  while (searchFrom <= normalizedText.length - normNeedle.length) {
+                    const pos = normalizedText.indexOf(normNeedle, searchFrom);
+                    if (pos < 0) break;
+                    if (fallbackPos < 0) fallbackPos = pos;
+                    const before = normalizedText.slice(Math.max(0, pos - 64), pos);
+                    const after = normalizedText.slice(pos + normNeedle.length, pos + normNeedle.length + 64);
+                    const prefixOK = !normPrefix || before.endsWith(normPrefix);
+                    const suffixOK = !normSuffix || after.startsWith(normSuffix);
+                    if (prefixOK && suffixOK) {
+                      chosenPos = pos;
+                      break;
+                    }
+                    searchFrom = pos + 1;
+                  }
+                  const matchPos = chosenPos >= 0 ? chosenPos : fallbackPos;
+                  if (matchPos < 0) return null;
+                  let startIdx = matchPos;
+                  let endIdx = matchPos + normNeedle.length - 1;
+                  while (startIdx <= endIdx && !charMap[startIdx]) startIdx++;
+                  while (endIdx >= startIdx && !charMap[endIdx]) endIdx--;
+                  if (startIdx > endIdx) return null;
+                  const startEntry = charMap[startIdx];
+                  const endEntry = charMap[endIdx];
+                  return {
+                    startNode: startEntry.node,
+                    startOffset: startEntry.offset,
+                    endNode: endEntry.node,
+                    endOffset: endEntry.offset + 1
+                  };
                 }
-                let textNode = matchingTextNode(target || document.body, quote);
-                if (!textNode && target) textNode = matchingTextNode(document.body, quote);
-                if (textNode) target = textNode.parentElement;
+                let textMatch = findTextMatch(target || document.body, quote, quotePrefix, quoteSuffix);
+                if (!textMatch && target) textMatch = findTextMatch(document.body, quote, quotePrefix, quoteSuffix);
+                if (textMatch) target = textMatch.startNode.parentElement;
                 if (!target) return restoreFraction();
                 if (selection) selection.removeAllRanges();
-                if (selection && textNode && quote) {
-                  const offset = (textNode.nodeValue || '').indexOf(quote);
-                  if (offset >= 0) {
+                if (selection && textMatch) {
+                  try {
                     const range = document.createRange();
-                    range.setStart(textNode, offset);
-                    range.setEnd(textNode, offset + quote.length);
+                    range.setStart(textMatch.startNode, textMatch.startOffset);
+                    range.setEnd(textMatch.endNode, textMatch.endOffset);
                     selection.addRange(range);
-                  }
+                  } catch (_) {}
                 }
                 if (Number.isFinite(fraction)) {
                   const root = document.scrollingElement || document.documentElement;
@@ -1830,6 +1948,14 @@ struct ControlledWebPresentation: NSViewRepresentable {
                     decisionHandler(.allow)
                     return
                 }
+                if ControlledWebNavigationPolicy.internalSnapshotPath(
+                    for: url,
+                    snapshotID: parent.document.locator.snapshotID
+                ) != nil {
+                    parent.onOpenLink?(url)
+                    decisionHandler(.cancel)
+                    return
+                }
                 decisionHandler(.cancel)
                 return
             }
@@ -1923,6 +2049,29 @@ enum ControlledWebNavigationPolicy {
         let targetPath = url.path.isEmpty ? "/" : url.path
         let activePath = (currentURL?.path.isEmpty ?? true) ? "/" : (currentURL?.path ?? "/")
         return targetPath == activePath && url.query == currentURL?.query
+    }
+
+    static func internalSnapshotPath(
+        for url: URL,
+        snapshotID: String
+    ) -> (path: String, fragment: String?)? {
+        guard url.scheme?.lowercased() == "onereader-content" else { return nil }
+        if let host = url.host, !host.isEmpty {
+            let expectedHost = URL(string: "onereader-content://\(snapshotID)/")?.host?.lowercased()
+            guard host.lowercased() == expectedHost else { return nil }
+        }
+        let decodedPath = (url.path.removingPercentEncoding ?? url.path)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let components = decodedPath.split(separator: "/").map(String.init)
+        guard !components.isEmpty,
+              !components.contains("."),
+              !components.contains("..") else { return nil }
+        let fragment = url.fragment.flatMap { raw -> String? in
+            let decoded = (raw.removingPercentEncoding ?? raw)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return decoded.isEmpty ? nil : decoded
+        }
+        return (components.joined(separator: "/"), fragment)
     }
 }
 

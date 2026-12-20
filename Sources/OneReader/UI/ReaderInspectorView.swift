@@ -3,8 +3,6 @@ import SwiftUI
 struct ReaderInspectorView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var noteDraft = ""
-    @State private var question = ""
     @State private var notesEditing: NotesEntry?
     @State private var pendingNoteDeletion: Annotation?
 
@@ -97,7 +95,7 @@ struct ReaderInspectorView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(ReaderTheme.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                 }
-                TextEditor(text: $noteDraft)
+                TextEditor(text: $model.inspectorNoteDraft)
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .frame(minHeight: 72, maxHeight: 110)
@@ -121,13 +119,13 @@ struct ReaderInspectorView: View {
                         .buttonStyle(.bordered)
                         .disabled(!model.canCreateHighlight)
                     Button {
-                        model.addNote(noteDraft)
-                        noteDraft = ""
+                        model.addNote(model.inspectorNoteDraft)
+                        model.inspectorNoteDraft = ""
                     } label: {
                         ReaderActionLabel(title: "保存笔记", systemImage: "checkmark")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(noteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(model.inspectorNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .padding(12)
@@ -286,7 +284,7 @@ struct ReaderInspectorView: View {
             Divider()
             if model.spaceSupportsAgentEvidence {
                 HStack {
-                    Button("生成阅读结构") { model.launchAgentPipeline() }
+                    Button("生成阅读结构") { model.launchIntentAgentPipeline() }
                         .buttonStyle(.borderedProminent)
                     Spacer()
                     Button("取消") { model.cancelAgentRun() }
@@ -368,7 +366,7 @@ struct ReaderInspectorView: View {
             }
             Divider()
             VStack(spacing: 9) {
-                TextEditor(text: $question)
+                TextEditor(text: $model.inspectorQuestionDraft)
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .frame(minHeight: 58, maxHeight: 100)
@@ -382,13 +380,13 @@ struct ReaderInspectorView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        model.askAgent(question)
-                        question = ""
+                        model.askAgent(model.inspectorQuestionDraft)
+                        model.inspectorQuestionDraft = ""
                     } label: {
                         ReaderActionLabel(title: "提问", systemImage: "arrow.up")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(model.inspectorQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .padding(12)
