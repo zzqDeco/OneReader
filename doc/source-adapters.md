@@ -13,9 +13,9 @@ The v1 registry contains:
 | Adapter | Source shape | Presentation | Capabilities |
 | --- | --- | --- | --- |
 | PDF | PDF signature or extension | PDFKit | probe, revision, list, read, search, render, resolve |
-| Image | single JPEG/PNG/HEIC | native image zoom/pan | probe, revision, list, render, resolve |
+| Image | single JPEG/PNG/HEIC/HEIF/WebP/BMP/TIFF | native image zoom/pan | probe, revision, list, render, resolve |
 | Local OCR | immutable processed PDF/image pages | original PDFKit/image plus recognition regions | all adapter capabilities |
-| EPUB | validated EPUB ZIP/package | sanitized WebKit | all adapter capabilities |
+| EPUB | validated EPUB ZIP/package (EPUB 3 `nav` / EPUB 2 `ncx` TOC) | sanitized WebKit | all adapter capabilities |
 | Markdown | UTF-8 Markdown | native selectable text | all adapter capabilities |
 | Text | UTF-8 text | native selectable text | all adapter capabilities |
 | Code | known source extension | native monospaced text | all adapter capabilities |
@@ -26,7 +26,9 @@ The v1 registry contains:
 
 Directory and GitHub repository sources are compositions. Their tree is owned
 by the directory adapter while readable child files retain their own Markdown,
-HTML, PDF, EPUB, code, text, or Quick Look locator and presentation.
+HTML, PDF, EPUB, image, code, text, or Quick Look locator and presentation.
+Repository asset images remain hidden from the document outline while opening
+natively in `OCRImagePresentation` when navigated directly or via Markdown links.
 Index expansion reads every PDF page and every EPUB spine item rather than only
 the container file. Directory-child EPUB extraction is namespaced below the
 Snapshot by a digest of its relative path, so multiple books cannot share or
@@ -43,8 +45,10 @@ The ingestion host, not an Agent, decides how to materialize a Source:
   content/media type;
 - web pages become a directory snapshot containing `index.html`, a versioned
   manifest, and bounded same-origin image resources;
-- public GitHub URLs resolve repository metadata and the default branch through
-  the API, then download and safely extract the exact commit archive;
+- public GitHub URLs (including `/tree/<ref>` branch or tag URLs) resolve
+  repository metadata and the requested ref (or default branch) through the API,
+  then download and safely extract the exact commit archive on both initial
+  import and refresh;
 - GitHub SourceSnapshot revisions are full 40-character commit SHAs.
 
 Remote document imports require HTTPS. Before the first request, the host must
@@ -93,11 +97,21 @@ writes, so false ZIP size metadata cannot bypass the ceiling. EPUB production
 extraction is limited to ten times compressed size and at most 4 GiB.
 
 HTML and EPUB documents are parsed with SwiftSoup and stripped of scripts,
-forms, frames, embedded objects, active media, and event attributes. A strict
+forms, frames, embedded objects, active media, SVG animations/`foreignObject`,
+and `on*` event attributes while preserving safe Presentation MathML (`<math>`)
+and static `<svg>` diagrams. A strict
 Content Security Policy disables script, network connections, frames, and
 uncached resources. WebKit receives local bytes only through the
 `onereader-content` read-only scheme. Automatic navigation is rejected;
-HTTP(S) links leave the app only after a real link activation.
+HTTP(S) links leave the app only after a real link activation, and verified
+intra-snapshot relative links (`onereader-content:` + optional `#fragment`)
+navigate inside the open EPUB or directory snapshot.
+
+EPUB progress tracks chapter-local `scrollFraction` for exact scroll restoration
+while computing book-wide character-weighted `progressFraction` across the spine.
+In-reader find (`⌘F` / `⌘G` / `⇧⌘G`) and adapter `searchContent` emit multiple
+ordered matches per page or chapter with 32-character `prefix`/`suffix` quote
+context for duplicate-match disambiguation.
 
 EPUB and local/web HTML resource references are rewritten to root-relative
 `onereader-content` URLs only after the referenced regular file is verified
