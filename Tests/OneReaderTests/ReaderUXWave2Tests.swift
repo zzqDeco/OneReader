@@ -359,6 +359,16 @@ final class ReaderUXWave2Tests: XCTestCase {
         XCTAssertEqual(model.readerFindCurrentIndex, 2)
         XCTAssertTrue(model.currentPositionLocator?.textQuote?.prefix?.contains("Gamma") == true)
 
+        // Editing the query and submitting before the 150ms debounce runs the new query instead of stepping stale results.
+        model.readerFindQuery = "Gamma"
+        model.scheduleReaderFind()
+        XCTAssertTrue(model.readerFindMatches.isEmpty)
+        model.submitReaderFind()
+        try await waitUntil(timeout: .seconds(5)) {
+            !model.isReaderFindSearching && model.readerFindMatches.count == 1
+        }
+        XCTAssertEqual(model.readerFindMatches[0].locator.textQuote?.exact, "Gamma")
+
         model.dismissReaderFind()
         XCTAssertFalse(model.isReaderFindPresented)
         XCTAssertTrue(model.readerFindMatches.isEmpty)
@@ -753,16 +763,42 @@ final class ReaderUXWave2Tests: XCTestCase {
         }
         XCTAssertTrue(model.readerFindMatches[1].locator.textQuote?.prefix?.contains("Beta") == true)
 
-        // Local directory HTML link with #fragment preserves fragment on opened locator.
+        // Local directory HTML link with #fragment preserves fragment even when absent from loaded contentNodes (>2,000 entry truncation).
         let htmlBase = try XCTUnwrap(model.presentationDocument?.locator)
         let htmlFragmentLink = try XCTUnwrap(
             URL(string: "onereader-content:/other.html#intro")
         )
+        let synthesized = try XCTUnwrap(
+            model.resolveControlledWebLink(htmlFragmentLink, from: htmlBase, listedNodes: [])
+        )
+        XCTAssertEqual(synthesized.relativePath, "other.html")
+        XCTAssertEqual(synthesized.adapterID, HTMLAdapter.id)
+        XCTAssertEqual(synthesized.payload["fragment"], "intro")
+
         model.openPresentationLink(htmlFragmentLink, from: htmlBase)
         try await waitUntil(timeout: .seconds(5)) {
             model.presentationDocument?.locator.relativePath == "other.html"
         }
         XCTAssertEqual(model.presentationDocument?.locator.payload["fragment"], "intro")
+
+        // HTML reader find searches only visible <body> text and excludes <head><title>.
+        let titleOnlyHTML = "<!doctype html><html><head><title>HeadOnlySecretTitle</title></head><body><p>Visible body prose</p></body></html>"
+        let titleHits = try AppModel.findMatchesInHTML(
+            query: "HeadOnlySecretTitle",
+            html: titleOnlyHTML,
+            baseLocator: htmlBase,
+            title: "other.html",
+            limit: 50
+        )
+        XCTAssertTrue(titleHits.isEmpty)
+        let bodyHits = try AppModel.findMatchesInHTML(
+            query: "Visible body",
+            html: titleOnlyHTML,
+            baseLocator: htmlBase,
+            title: "other.html",
+            limit: 50
+        )
+        XCTAssertEqual(bodyHits.count, 1)
 
         // Switching to another document in the same directory invalidates old find results.
         let readmeNode = try XCTUnwrap(model.contentNodes.first { $0.locator.relativePath == "README.md" })

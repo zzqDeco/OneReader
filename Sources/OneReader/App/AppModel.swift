@@ -185,6 +185,7 @@ final class AppModel: ObservableObject {
     @Published var isReaderFindSearching = false
     var readerFindTask: Task<Void, Never>?
     var readerFindGeneration = UUID()
+    var readerFindLastExecutedQuery = ""
     var isNavigatingReaderFindMatch = false
     @Published var inspectorNoteDraft = ""
     @Published var inspectorQuestionDraft = ""

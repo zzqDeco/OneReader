@@ -19,6 +19,7 @@ extension AppModel {
         readerFindTask?.cancel()
         readerFindTask = nil
         readerFindGeneration = UUID()
+        readerFindLastExecutedQuery = ""
         isReaderFindPresented = false
         readerFindMatches = []
         readerFindCurrentIndex = 0
@@ -29,6 +30,7 @@ extension AppModel {
         readerFindTask?.cancel()
         readerFindTask = nil
         readerFindGeneration = UUID()
+        readerFindLastExecutedQuery = ""
         readerFindMatches = []
         readerFindCurrentIndex = 0
         isReaderFindSearching = false
@@ -41,6 +43,11 @@ extension AppModel {
             resetReaderFindResults()
             return
         }
+        if trimmed != readerFindLastExecutedQuery {
+            readerFindMatches = []
+            readerFindCurrentIndex = 0
+            readerFindLastExecutedQuery = ""
+        }
         let findGen = UUID()
         readerFindGeneration = findGen
         readerFindTask = Task { [weak self] in
@@ -51,6 +58,21 @@ extension AppModel {
             }
             guard let self, self.readerFindGeneration == findGen else { return }
             self.performReaderFind()
+        }
+    }
+
+    func submitReaderFind() {
+        let needle = readerFindQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else {
+            resetReaderFindResults()
+            return
+        }
+        if needle == readerFindLastExecutedQuery,
+           !isReaderFindSearching,
+           !readerFindMatches.isEmpty {
+            selectNextReaderFindMatch()
+        } else {
+            performReaderFind()
         }
     }
 
@@ -88,6 +110,7 @@ extension AppModel {
                       self.currentPresentationToken == startPresentationToken,
                       self.readerFindGeneration == findGen else { return }
                 self.isReaderFindSearching = false
+                self.readerFindLastExecutedQuery = needle
                 self.readerFindMatches = hits
                 self.readerFindCurrentIndex = 0
                 if let first = hits.first {
@@ -101,6 +124,7 @@ extension AppModel {
                       self.currentPresentationToken == startPresentationToken,
                       self.readerFindGeneration == findGen else { return }
                 self.isReaderFindSearching = false
+                self.readerFindLastExecutedQuery = ""
                 self.readerFindMatches = []
                 self.readerFindCurrentIndex = 0
             }
@@ -286,7 +310,7 @@ extension AppModel {
         }
     }
 
-    nonisolated private static func findMatchesInHTML(
+    nonisolated static func findMatchesInHTML(
         query needle: String,
         html: String,
         baseLocator: Locator,
@@ -294,7 +318,7 @@ extension AppModel {
         limit: Int
     ) throws -> [ContentSearchHit] {
         guard !html.isEmpty,
-              let plainText = try? SwiftSoup.parse(html).text(),
+              let plainText = try? SwiftSoup.parse(html).body()?.text(),
               !plainText.isEmpty else { return [] }
         var searchRange = plainText.startIndex..<plainText.endIndex
         var hits: [ContentSearchHit] = []
@@ -597,22 +621,34 @@ extension AppModel {
     }
 
     private func openControlledWebLink(_ url: URL, from baseLocator: Locator) {
+        guard let targetLocator = resolveControlledWebLink(
+            url,
+            from: baseLocator,
+            listedNodes: contentNodes
+        ) else { return }
+        openLocator(targetLocator)
+    }
+
+    func resolveControlledWebLink(
+        _ url: URL,
+        from baseLocator: Locator,
+        listedNodes: [ContentNode]
+    ) -> Locator? {
         guard let target = ControlledWebNavigationPolicy.internalSnapshotPath(
             for: url,
             snapshotID: baseLocator.snapshotID
-        ) else { return }
+        ) else { return nil }
         if baseLocator.adapterID == EPUBAdapter.id {
             if let fragment = target.fragment,
-               let exactNode = contentNodes.first(where: { node in
+               let exactNode = listedNodes.first(where: { node in
                    node.locator.sourceID == baseLocator.sourceID
                        && node.locator.snapshotID == baseLocator.snapshotID
                        && node.locator.payload["href"] == target.path
                        && node.locator.payload["fragment"] == fragment
                }) {
-                openLocator(exactNode.locator)
-                return
+                return exactNode.locator
             }
-            if let spineNode = contentNodes.first(where: { node in
+            if let spineNode = listedNodes.first(where: { node in
                 node.locator.sourceID == baseLocator.sourceID
                     && node.locator.snapshotID == baseLocator.snapshotID
                     && node.locator.payload["href"] == target.path
@@ -629,7 +665,7 @@ extension AppModel {
                 let structuralPath = target.fragment.flatMap { fragment in
                     spineNode.locator.payload["spineIndex"].map { "spine/\($0)/\(target.path)#\(fragment)" }
                 } ?? spineNode.locator.structuralPath
-                let locator = Locator(
+                return Locator(
                     sourceID: spineNode.locator.sourceID,
                     snapshotID: spineNode.locator.snapshotID,
                     adapterID: spineNode.locator.adapterID,
@@ -639,31 +675,56 @@ extension AppModel {
                     textQuote: nil,
                     fingerprint: spineNode.locator.fingerprint
                 )
-                openLocator(locator)
-                return
             }
             var payload: [String: String] = ["href": target.path]
             if let fragment = target.fragment, !fragment.isEmpty {
                 payload["fragment"] = fragment
             }
-            let fallback = Locator(
+            return Locator(
                 sourceID: baseLocator.sourceID,
                 snapshotID: baseLocator.snapshotID,
                 adapterID: EPUBAdapter.id,
                 payload: payload,
                 structuralPath: target.fragment.map { "\(target.path)#\($0)" } ?? target.path
             )
-            openLocator(fallback)
-            return
         }
 
-        if let matchingNode = contentNodes.first(where: { node in
+        if let matchingNode = listedNodes.first(where: { node in
             node.locator.sourceID == baseLocator.sourceID
                 && node.locator.snapshotID == baseLocator.snapshotID
                 && node.locator.relativePath == target.path
         }) {
-            openLocator(Self.applyingFragment(target.fragment, to: matchingNode.locator))
+            return Self.applyingFragment(target.fragment, to: matchingNode.locator)
         }
+
+        guard adapterPlan?.primaryAdapterID == DirectoryAdapter.id
+                || baseLocator.relativePath != nil else { return nil }
+        let snapshotRoot = selectedSnapshot?.managedRelativePath.flatMap {
+            try? database?.layout.url(forRelativePath: $0)
+        }
+        if let snapshotRoot {
+            let standardizedRoot = snapshotRoot.standardizedFileURL
+            let candidateURL = standardizedRoot.appendingPathComponent(target.path).standardizedFileURL
+            guard candidateURL.pathComponents.starts(with: standardizedRoot.pathComponents),
+                  FileManager.default.fileExists(atPath: candidateURL.path) else {
+                return nil
+            }
+        }
+        let childAdapter = DirectoryAdapter.childAdapterID(for: target.path, rootURL: snapshotRoot)
+        var payload: [String: String] = ["path": target.path]
+        if childAdapter == ImageAdapter.id {
+            payload["pageIndex"] = "0"
+        }
+        if let fragment = target.fragment, !fragment.isEmpty {
+            payload["fragment"] = fragment
+        }
+        return Locator(
+            sourceID: baseLocator.sourceID,
+            snapshotID: baseLocator.snapshotID,
+            adapterID: childAdapter,
+            payload: payload,
+            structuralPath: target.path
+        )
     }
 
     private func openMarkdownRelativeLink(_ url: URL, from baseLocator: Locator) {

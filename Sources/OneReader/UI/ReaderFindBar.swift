@@ -14,11 +14,7 @@ struct ReaderFindBar: View {
                     .textFieldStyle(.plain)
                     .focused($isSearchFieldFocused)
                     .onSubmit {
-                        if model.readerFindMatches.isEmpty {
-                            model.performReaderFind()
-                        } else {
-                            model.selectNextReaderFindMatch()
-                        }
+                        model.submitReaderFind()
                     }
                     .accessibilityLabel("在当前材料中查找")
                     .accessibilityIdentifier("reader-find-field")
