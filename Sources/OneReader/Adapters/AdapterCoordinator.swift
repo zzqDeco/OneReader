@@ -352,8 +352,10 @@ actor AdapterCoordinator {
             )
             for node in nodes where node.isReadable {
                 try Task.checkCancellation()
-                // Quick Look explicitly has no text/search capability.
-                if node.locator.adapterID == QuickLookAdapter.id { continue }
+                // Skip non-text child adapters (such as Quick Look or un-OCR'd images)
+                // whose descriptors do not advertise `.read` capability.
+                guard (try? await registry.descriptor(id: node.locator.adapterID))?
+                    .capabilities.contains(.read) == true else { continue }
                 try await requireSelected(
                     adapterID: node.locator.adapterID, capability: .read, plan: plan
                 )

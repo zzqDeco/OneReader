@@ -910,8 +910,18 @@ final class AppModel: ObservableObject {
             ocrController.reset()
             ocrTextSelectionEnabled = false
         }
-        if !isNavigatingReaderFindMatch && scopeChanged {
-            resetReaderFindResults()
+        var shouldRestartReaderFind = false
+        if !isNavigatingReaderFindMatch {
+            if scopeChanged {
+                resetReaderFindResults()
+            } else if isReaderFindSearching {
+                shouldRestartReaderFind = isReaderFindPresented
+                    && !readerFindQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                readerFindTask?.cancel()
+                readerFindTask = nil
+                readerFindGeneration = UUID()
+                isReaderFindSearching = false
+            }
         }
         selectedSourceID = sourceID
         if let revisionID = requestedLocator?.payload["ocrRevisionID"] {
@@ -980,6 +990,8 @@ final class AppModel: ObservableObject {
                 currentObservation = observation
                 if isReaderFindPresented, !canSearchCurrentPresentation {
                     dismissReaderFind()
+                } else if shouldRestartReaderFind {
+                    performReaderFind()
                 }
                 if !availableNavigationTabs.contains(navigationTab) {
                     navigationTab = .outline
@@ -2425,7 +2437,15 @@ final class AppModel: ObservableObject {
             "summary.md": 5,
             "toc.md": 6,
         ]
-        return (preferred[name] ?? 100, components.count, path.lowercased())
+        let rank: Int
+        if let preferredRank = preferred[name] {
+            rank = preferredRank
+        } else if node.locator.adapterID == ImageAdapter.id || node.locator.adapterID == QuickLookAdapter.id {
+            rank = 200
+        } else {
+            rank = 100
+        }
+        return (rank, components.count, path.lowercased())
     }
 
     private func searchSpace(

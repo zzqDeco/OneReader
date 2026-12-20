@@ -3,7 +3,9 @@ import AppKit
 import WebKit
 #endif
 import Foundation
+import ImageIO
 import PDFKit
+import UniformTypeIdentifiers
 import XCTest
 import ZIPFoundation
 @testable import OneReader
@@ -475,6 +477,96 @@ final class ReaderUXWave2Tests: XCTestCase {
         XCTAssertEqual(model.presentationDocument?.locator.relativePath, "assets/cover.png")
     }
 
+    func testDirectoryWithImagesBuildsFullTextIndexAndRoutesMultiFrameTIFFToQuickLook() async throws {
+        let root = try makeTempDir("DirectoryImageIndexAndTIFF")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        let assets = repo.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        try Data("# Indexable Guide\n\nContains searchable needle_alpha_token in prose.\n".utf8)
+            .write(to: repo.appendingPathComponent("README.md"))
+        try writePNG(to: assets.appendingPathComponent("single.png"))
+        try writeMultiFrameTIFF(to: assets.appendingPathComponent("multi.tiff"), frames: 2)
+
+        XCTAssertEqual(
+            DirectoryAdapter.childAdapterID(for: "assets/single.png", rootURL: repo),
+            ImageAdapter.id
+        )
+        XCTAssertEqual(
+            DirectoryAdapter.childAdapterID(for: "assets/multi.tiff", rootURL: repo),
+            QuickLookAdapter.id
+        )
+        XCTAssertEqual(
+            DirectoryAdapter.childAdapterID(for: "assets/unknown.tiff"),
+            QuickLookAdapter.id
+        )
+
+        let database = try LibraryDatabase(rootURL: root.appendingPathComponent("Library"))
+        let library = try ManagedLibrary(
+            database: database,
+            storagePolicy: LibraryStoragePolicy(
+                largeImportThreshold: .max,
+                minimumFreeCapacity: 0,
+                capacityProvider: { _ in .max }
+            )
+        )
+        let imported = try await library.importLocalSource(at: repo)
+        let coordinator = AdapterCoordinator(database: database, registry: try AdapterRegistry.standard(database: database))
+        let plan = try await coordinator.prepare(sourceID: imported.source.id, snapshotID: imported.snapshot.id)
+        let nodes = try await coordinator.list(plan: plan, limit: 100)
+        XCTAssertEqual(
+            nodes.first { $0.locator.relativePath == "assets/single.png" }?.locator.adapterID,
+            ImageAdapter.id
+        )
+        XCTAssertEqual(
+            nodes.first { $0.locator.relativePath == "assets/multi.tiff" }?.locator.adapterID,
+            QuickLookAdapter.id
+        )
+
+        // Indexing a directory containing images and multi-frame TIFFs must complete cleanly.
+        try await coordinator.index(plan: plan)
+        let hits = try await coordinator.search(plan: plan, query: "needle_alpha_token", limit: 10)
+        XCTAssertFalse(hits.isEmpty)
+        XCTAssertEqual(hits.first?.locator.relativePath, "README.md")
+    }
+
+    func testSameDocumentNavigationClearsOrRestartsInFlightFindWithoutStuckSpinner() async throws {
+        let root = try makeTempDir("SameDocFindCancel")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mdURL = root.appendingPathComponent("long.md")
+        let paragraphs = (1...200).map { "Section \($0) contains repeated_keyword_marker for testing." }
+            .joined(separator: "\n\n")
+        try Data("# Top\n\n\(paragraphs)\n\n## Tail\n\nEnd section.\n".utf8).write(to: mdURL)
+
+        let suite = "OneReaderTests.Wave2.SameDocFind.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            libraryRootURL: root.appendingPathComponent("Library"),
+            defaults: defaults,
+            secretStore: InMemoryProviderSecretStore()
+        )
+        try await waitUntil { model.isBootstrapComplete }
+        model.importLocalURLs([mdURL], destination: .newSpace)
+        try await waitUntil(timeout: .seconds(8)) {
+            model.presentationDocument != nil && !model.contentNodes.isEmpty
+        }
+
+        model.presentReaderFind()
+        model.readerFindQuery = "repeated_keyword_marker"
+        model.performReaderFind()
+        XCTAssertTrue(model.isReaderFindSearching)
+
+        // Immediately jump to another heading within the same document while the find scan is in flight.
+        let tailNode = try XCTUnwrap(model.contentNodes.first { $0.title == "Tail" })
+        model.openNode(tailNode)
+
+        try await waitUntil(timeout: .seconds(8)) {
+            !model.isReaderFindSearching && model.readerFindMatches.count == 200
+        }
+        XCTAssertFalse(model.isReaderFindSearching)
+    }
+
     // MARK: - 6. RemoteSourceImporter /tree/<ref> Resolution on Import & Refresh
 
     func testGitHubTreeRefResolvesRequestedBranchOnImportAndRefresh() async throws {
@@ -935,6 +1027,38 @@ final class ReaderUXWave2Tests: XCTestCase {
         let rep = try XCTUnwrap(NSBitmapImageRep(data: tiff))
         let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
         try png.write(to: url)
+#endif
+    }
+
+    private func writeMultiFrameTIFF(to url: URL, frames: Int) throws {
+#if os(macOS)
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            UTType.tiff.identifier as CFString,
+            frames,
+            nil
+        ) else {
+            XCTFail("Failed to create multi-frame TIFF destination")
+            return
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        for index in 0..<frames {
+            guard let context = CGContext(
+                data: nil,
+                width: 16,
+                height: 16,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { continue }
+            context.setFillColor(red: index == 0 ? 0.2 : 0.8, green: 0.4, blue: 0.6, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+            if let image = context.makeImage() {
+                CGImageDestinationAddImage(destination, image, nil)
+            }
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
 #endif
     }
 

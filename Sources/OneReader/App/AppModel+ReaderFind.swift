@@ -706,7 +706,10 @@ extension AppModel {
             openLocator(Self.applyingFragment(fragment, to: fileNode.locator))
             return
         }
-        let childAdapter = DirectoryAdapter.childAdapterID(for: relativePath)
+        let snapshotRoot = selectedSnapshot?.managedRelativePath.flatMap {
+            try? database?.layout.url(forRelativePath: $0)
+        }
+        let childAdapter = DirectoryAdapter.childAdapterID(for: relativePath, rootURL: snapshotRoot)
         var payload: [String: String] = ["path": relativePath]
         if childAdapter == ImageAdapter.id {
             payload["pageIndex"] = "0"

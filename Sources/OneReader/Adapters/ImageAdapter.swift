@@ -20,10 +20,16 @@ struct ImageAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, RenderingA
         capabilities: [.probe, .revision, .list, .render, .resolve],
         limitations: ["原始图像没有文字层，可在本机识别后搜索和标注。"])
 
+    static func isSingleFrameImage(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return false
+        }
+        return CGImageSourceGetCount(source) == 1
+    }
+
     func probe(_ context: AdapterContext) async throws -> AdapterProbeMatch? {
         guard Self.extensions.contains(context.filenameExtension),
-              let source = CGImageSourceCreateWithURL(context.managedURL as CFURL, nil),
-              CGImageSourceGetCount(source) == 1 else { return nil }
+              Self.isSingleFrameImage(at: context.managedURL) else { return nil }
         return AdapterProbeMatch(adapterID: Self.id, confidence: 0.99,
             evidence: [ProbeEvidence(id: "image-format", adapterID: Self.id, rule: "imageio", detail: context.filenameExtension, confidence: 0.99)],
             reason: "ImageIO 可读取单张原始图像")
