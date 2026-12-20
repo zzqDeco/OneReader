@@ -455,8 +455,8 @@ struct NotesAnnotationEditor: View {
                     Text(entry.location).font(.caption).textSelection(.enabled)
                     ReaderAnnotationStatusLabel(status: entry.presentationStatus)
                     if let text = entry.annotation.selectedText { Text(text).textSelection(.enabled) }
-                    Button("回到原快照") { Task { await model.open(entry) } }
-                    DisclosureGroup("定位详情") {
+                    Button(entry.isLatestSnapshot ? "在原文中查看" : "查看当时版本") { Task { await model.open(entry) } }
+                    DisclosureGroup("技术详情") {
                         LabeledContent("定位状态", value: entry.annotation.anchorState.rawValue)
                         Text("快照：\(entry.annotation.snapshotID)")
                             .font(.caption.monospaced()).textSelection(.enabled)

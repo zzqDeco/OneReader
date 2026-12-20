@@ -41,10 +41,13 @@ struct NotesExportView: View {
                 Section("内容与隐私") {
                     Toggle("用户笔记", isOn: $options.includeNotes)
                     Toggle("原始网页地址", isOn: $options.includeWebURLs)
+                    Toggle("包含技术元数据（内部 ID 与快照标识）", isOn: $options.includeTechnicalMetadata)
                     Text("网页地址会移除查询参数与片段。不导出原始书籍、附件、Provider 配置或对话。")
                         .font(.caption).foregroundStyle(.secondary)
                     DisclosureGroup("固定包含的字段") {
-                        Text("摘录、标签、时间、来源/空间/快照、人可读位置、定位状态及仅适用于本机原资料库的回链。")
+                        Text(options.includeTechnicalMetadata
+                            ? "摘录、标签、时间、来源/空间（含 ID）、标注 ID、快照、人可读位置、定位状态及仅适用于本机原资料库的回链。"
+                            : "摘录、标签（非空时）、时间、来源、空间、人可读位置、状态及仅适用于本机原资料库的回链。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }

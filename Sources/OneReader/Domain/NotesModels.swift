@@ -85,10 +85,19 @@ struct NotesEntry: Identifiable, Equatable, Sendable {
     }
 
     var statusLabel: String {
-        guard sourceAvailable else { return "orphaned · 来源不可用" }
-        if annotation.anchorState == .orphaned { return "orphaned · 定位待恢复" }
-        if !isLatestSnapshot { return "历史快照 · \(annotation.anchorState.rawValue)" }
-        return annotation.anchorState == .relocated ? "relocated · 已重定位" : "current · 当前快照"
+        guard sourceAvailable else { return "来源不可用" }
+        if !isLatestSnapshot {
+            switch annotation.anchorState {
+            case .current: return "历史快照"
+            case .relocated: return "历史快照 · 已重定位"
+            case .orphaned: return "历史快照 · 位置待恢复"
+            }
+        }
+        switch annotation.anchorState {
+        case .current: return "当前版本"
+        case .relocated: return "已重定位"
+        case .orphaned: return "位置待恢复"
+        }
     }
 
     var preview: String {
@@ -107,6 +116,7 @@ struct NotesPage: Sendable {
 struct NotesExportOptions: Equatable, Sendable {
     var includeNotes = true
     var includeWebURLs = false
+    var includeTechnicalMetadata = false
 }
 
 struct NotesExportSnapshot: Sendable {

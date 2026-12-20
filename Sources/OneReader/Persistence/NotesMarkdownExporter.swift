@@ -55,7 +55,10 @@ enum NotesMarkdownExporter {
     }
 
     static func renderIndex(_ snapshot: NotesExportSnapshot) -> String {
-        var lines = ["# OneReader 笔记索引", "", "导出时间：\(timestamp(snapshot.capturedAt))", "", "标注数量：\(snapshot.entries.count)", "", "这是静态副本，不会双向同步。删除资料库标注不会删除本包；再次导出会创建新副本。", "", "本机回链仅适用于原设备的同一份 OneReader 资料库；其他设备仍可阅读摘录与位置。", "", "包含字段：类型、摘录、标签、创建/更新时间、来源、空间、快照、定位状态、位置、本机回链\(snapshot.options.includeNotes ? "、用户笔记" : "")\(snapshot.options.includeWebURLs ? "、去除查询参数与片段的原始网页地址" : "")", "", "## 来源", ""]
+        let baseFields = snapshot.options.includeTechnicalMetadata
+            ? "类型、摘录、标签、创建/更新时间、来源（含 ID）、空间（含 ID）、标注 ID、快照、定位状态、位置、本机回链"
+            : "类型、摘录、标签、时间、来源、空间、状态、位置、本机回链"
+        var lines = ["# OneReader 笔记索引", "", "导出时间：\(timestamp(snapshot.capturedAt))", "", "标注数量：\(snapshot.entries.count)", "", "这是静态副本，不会双向同步。删除资料库标注不会删除本包；再次导出会创建新副本。", "", "本机回链仅适用于原设备的同一份 OneReader 资料库；其他设备仍可阅读摘录与位置。", "", "包含字段：\(baseFields)\(snapshot.options.includeNotes ? "、用户笔记" : "")\(snapshot.options.includeWebURLs ? "、去除查询参数与片段的原始网页地址" : "")", "", "## 来源", ""]
         for group in grouped(snapshot.entries) {
             let filename = fileName(title: group.title, sourceID: group.id)
             let encoded = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? filename
@@ -70,11 +73,39 @@ enum NotesMarkdownExporter {
 
     private static func renderSource(_ entries: [NotesEntry], snapshot: NotesExportSnapshot, checkCancellation: () throws -> Void) rethrows -> String {
         guard let first = entries.first else { return "" }
-        var lines = ["# \(escaped(first.sourceTitle))", "", "来源 ID：\(escaped(first.annotation.sourceID))", "", "[返回索引](./index.md)", ""]
+        let includeTechnical = snapshot.options.includeTechnicalMetadata
+        var lines = ["# \(escaped(first.sourceTitle))", ""]
+        if includeTechnical {
+            lines += ["来源 ID：\(escaped(first.annotation.sourceID))", ""]
+        }
+        lines += ["[返回索引](./index.md)", ""]
         for entry in entries.sorted(by: entryOrder) {
             try checkCancellation()
             let annotation = entry.annotation
-            lines += ["## \(annotation.kind.notesTitle) · \(escaped(entry.location))", "", "- 标注 ID：\(escaped(annotation.id))", "- 所属空间：\(escaped(entry.spaceTitle))（\(escaped(annotation.spaceID))）", "- 快照：\(escaped(annotation.snapshotID))", "- 定位状态：\(escaped(entry.statusLabel))", "- 创建：\(timestamp(annotation.createdAt))", "- 更新：\(timestamp(annotation.updatedAt))", "- 标签：\(entry.tags.map { escaped($0.name) }.joined(separator: "、"))", ""]
+            lines += ["## \(annotation.kind.notesTitle) · \(escaped(entry.location))", ""]
+            if includeTechnical {
+                lines += [
+                    "- 标注 ID：\(escaped(annotation.id))",
+                    "- 所属空间：\(escaped(entry.spaceTitle))（\(escaped(annotation.spaceID))）",
+                    "- 快照：\(escaped(annotation.snapshotID))",
+                    "- 定位状态：\(escaped(entry.statusLabel))",
+                    "- 创建：\(timestamp(annotation.createdAt))",
+                    "- 更新：\(timestamp(annotation.updatedAt))",
+                    "- 标签：\(entry.tags.map { escaped($0.name) }.joined(separator: "、"))",
+                    "",
+                ]
+            } else {
+                lines.append("- 所属空间：\(escaped(entry.spaceTitle))")
+                lines.append("- 状态：\(escaped(entry.statusLabel))")
+                lines.append("- 时间：\(timestamp(annotation.createdAt))")
+                if annotation.updatedAt != annotation.createdAt {
+                    lines.append("- 更新：\(timestamp(annotation.updatedAt))")
+                }
+                if !entry.tags.isEmpty {
+                    lines.append("- 标签：\(entry.tags.map { escaped($0.name) }.joined(separator: "、"))")
+                }
+                lines.append("")
+            }
             if let url = NotesLocalRoute(libraryID: snapshot.libraryID, annotation: annotation).url {
                 lines += ["[在本机 OneReader 查看原文](\(url.absoluteString))", ""]
             } else {

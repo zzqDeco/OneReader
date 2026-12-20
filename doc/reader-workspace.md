@@ -29,14 +29,22 @@ a Provider.
 The Library also provides a native [notes center](notes-center.md) for global
 Annotation search, tags, safe edits/deletions and static Markdown exports. It
 shares the Inspector's original Annotation IDs and resolves the original
-snapshot before opening a read-only-progress preview. Historical evidence is
-never relabeled as the current snapshot merely to navigate successfully.
-Inspector Q&A citations use the same original-Snapshot preview, including
-after their quoted passage disappears from the current edition. Previewing
-them never overwrites the current edition's reading position. Saving an old
-answer as a note retains its original Locator and classifies it against the
-latest Snapshot: only a resolved, still-present quote is marked relocated;
-missing or unverified evidence is marked orphaned.
+snapshot before navigation. When an Annotation or Q&A citation belongs to the
+Source's current latest Snapshot, opening it enters live reading mode (`.live`)
+so subsequent scrolling continues persisting reading progress without a
+historical-review banner. When it belongs to an older Snapshot, opening it
+enters read-only-progress historical preview (`.historicalPreview`), displays an
+explicit action to return to the latest edition (plus a contextual return to
+Notes Center when opened from there), and never overwrites the current edition's
+reading position. Historical evidence is never relabeled as the current snapshot
+merely to navigate successfully. When CloudKit sync advances a Source to a newer
+Snapshot whose immutable blob is still downloading, the open reader pins to the
+prior Snapshot using a separate `.syncPinned` display mode (preserving revision
+consistency without showing the historical-note banner) and relocates smoothly
+onto the latest edition once the blob arrives. Saving an old answer as a note
+retains its original Locator and classifies it against the latest Snapshot: only
+a resolved, still-present quote is marked relocated; missing or unverified
+evidence is marked orphaned.
 
 ## Import and Processing
 
@@ -101,15 +109,16 @@ Locator are retained and are never rewritten to look current.
 | HTML/EPUB/web snapshot | controlled WKWebView | app-served sanitized bytes and explicit external-link handoff |
 | Unknown file | Quick Look | source-level bookmark/note only, with the limitation shown |
 
-iPhone PDF reading starts at fit width. The PDF preference is a multiplier of
-that width (100% means fit width), not an absolute one-point-to-one-point scale.
-Native PDFKit owns the live pinch scale; reading-position publication and
-unrelated SwiftUI updates never reapply the preference. A changed preference,
-viewport width, or explicit zoom command is the only host-owned scale update.
-Width changes retain the current relative zoom. PDF controls expose zoom out,
-the live percentage, zoom in, and fit width; each command uses the current
-native scale and is consumed once. Pinch zoom remains native and does not
-change persisted global defaults. macOS PDF scale behavior is unchanged.
+PDF reading on both macOS and iOS/iPadOS uses the shared `PDFZoomController` and
+starts at fit width. The PDF preference is a multiplier of that width (100%
+means fit width), not an absolute one-point-to-one-point scale. Native PDFKit
+owns the live pinch scale; reading-position publication and unrelated SwiftUI
+updates never reapply the preference. A changed preference, viewport width, or
+explicit zoom command is the only host-owned scale update. Width changes retain
+the current relative zoom. PDF controls expose zoom out, the live percentage,
+zoom in, and fit width; each command uses the current native scale and is
+consumed once. Pinch zoom remains native and does not change persisted global
+defaults.
 
 The iOS bundle opts into ProMotion with
 `CADisableMinimumFrameDurationOnPhone=true`. Native scroll views continue to let
@@ -192,22 +201,31 @@ every active searchable AdapterPlan without requiring the user to open its
 Space and schedules a deterministic projection rebuild.
 
 Bookmarks bind the current presentation Locator. Highlights require a real
-selection and a presentation that supports structured anchors. Notes can bind
-the selection or current position. Quick Look never advertises structured
-highlight or AI evidence. Annotation rows show localized current, relocated, or
-orphaned anchor state and distinguish historical snapshots from the latest
-revision. The annotation editor keeps raw state and exact Snapshot/Adapter/
-Locator metadata in an explicit details disclosure. This is presentation only;
-existing persisted states and Markdown export status fields do not change.
-Active non-orphaned highlights render non-destructively in-place across native
-Markdown/text/code, PDFKit, and controlled WebKit surfaces, and selecting text
-on the reading canvas exposes a contextual action bar for one-tap highlighting,
-note-taking, and evidence Q&A. Space annotation queries include any Source
-currently attached to the Space so notes captured in the Inbox remain visible
-when organized into a target Space. Spaces and Sources can be renamed, shared
-Sources can be detached from a Space without deleting the underlying Source or
-its annotations, Spaces can be deleted cleanly, and Sources can be marked as
-primary or reference so reference attachments do not dilute Space progress.
+selection and a presentation that supports structured anchors. Creating a
+bookmark or highlight saves inline without forcing the trailing Reading
+Assistance panel open; only explicit note creation opens the Inspector. Notes
+can bind the selection or current position. Quick Look never advertises
+structured highlight or AI evidence. Annotation rows show localized current,
+relocated, or orphaned anchor state and distinguish historical snapshots from
+the latest revision. The annotation editor keeps raw state and exact
+Snapshot/Adapter/Locator metadata in an explicit technical details disclosure.
+Active non-orphaned highlights support five colors (`amber`, `sage`, `sky`,
+`rose`, `violet`, mapping legacy `"yellow"` to `amber`) and render
+non-destructively in-place across native Markdown/text/code, PDFKit, and
+controlled WebKit surfaces. Selecting text on the reading canvas exposes a
+floating contextual bar for one-tap colored highlighting, copying, note-taking,
+evidence Q&A, and native selection clearing; clicking or tapping an existing
+inline highlight opens an inline bar to recolor, edit its note, copy, or delete
+it. Controlled WebKit captures `prefix`/`suffix` quote context around selections
+so repeated words can be disambiguated without guessing. Space annotation
+queries include any Source currently attached to the Space so notes captured in
+the Inbox remain visible when organized into a target Space. Spaces and Sources
+can be renamed, shared Sources can be detached from a Space without deleting the
+underlying Source or its annotations, Spaces can be deleted cleanly, and Sources
+can be marked as primary or reference (when a Space contains multiple Sources)
+so reference attachments do not dilute Space progress. Single-source Spaces
+synchronize favorite state and matching source renames between the Space and its
+sole Source.
 Rename and Space-deletion alerts belong to the persistent workspace, not the
 conditional Library sidebar. Compact iPhone navigation sheets present their
 own lifecycle alert while the obscured root presenter is inactive.
@@ -323,10 +341,11 @@ Generated covers are placeholders, not extracted book artwork. The title lives
 once on the cover, with source count/progress and organization below it. Larger
 Dynamic Type switches to wider cards rather than squeezing two tall text blocks
 into a compact shelf. It does not use decorative
-gradients or dashboard-style metric cards. System sans-serif type belongs to
-application chrome; Markdown/text prose uses the platform serif design; code
-remains monospaced. Prose measure is capped at 720 points across native and
-controlled-Web surfaces.
+gradients or dashboard-style metric cards. System sans-serif type belongs to application chrome; prose defaults to the
+platform serif design and supports user-selectable `serif`, `sansSerif`, or
+`monospaced` families alongside `system`, `paper`, `sepia`, and `dark` themes;
+code remains monospaced. Configurable prose measure ranges from `520` to `960`
+points across native and controlled-Web surfaces.
 
 Opening a Space replaces Library navigation with its reading navigation rather
 than nesting another column. Reading Assistance is collapsed by default and is
@@ -388,9 +407,9 @@ dismissible drawer below a 760-point detail width, preserving the reader at the
 900 x 650 minimum. Regular-width iPad uses the same adaptive split workspace.
 Compact-width iPhone keeps the reader full width and presents
 Outline/Sources/Route/Search and Reading Assistance in separate medium/large
-sheets. It has one system inline navigation title and one stable safe-area footer
-with four minimum-44-point actions: directory, previous item, next item, and
-notes, plus OCR when available. The action grid gains rows at constrained widths
+sheets. It has one system inline navigation title and one stable safe-area footer with
+minimum-44-point actions: directory, previous item, next item, appearance (`Aa`
+half-sheet), and notes, plus OCR when available. The action grid gains rows at constrained widths
 or enlarged Dynamic Type. There is no second custom title bar or horizontally
 scrolling toolbar. PDF adds dedicated zoom controls immediately above that bar;
 adjustment/percentage and fit width can stack. Other presentations do not show
@@ -399,7 +418,8 @@ explicit accessibility labels. Shared Mac-mounted layout tests do not prove
 physical-iPhone Dynamic Type scaling or touch/gesture acceptance.
 
 macOS commands expose import, Space import, search, previous/next content,
-bookmark, highlight, and the 900 x 650 / 1440 x 900 window presets. iPhone and
+bookmark, highlight, zoom/font sizing (`⌘=`, `⌘-`, `⌘0`), and the 900 x 650 /
+1440 x 900 window presets. iPhone and
 iPad expose import, reading navigation, search, Reading Assistance, and Settings in the
 toolbar and preserve hardware-keyboard shortcuts where the platform supports
 them. A toolbar or keyboard search request also reveals a hidden navigation

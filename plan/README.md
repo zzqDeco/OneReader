@@ -17,7 +17,8 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 
 | Document | Purpose | Status |
 | --- | --- | --- |
-| [v0.5.1 release](release-v0.5.1.plan.md) | Version 0.5.1 (9) maintenance release preparation, macOS/simulator validation, and immutable `release/v0.5.1` archive publication | Active |
+| [Post-v0.5.1 UX and debt roadmap](reader-ux-and-debt-roadmap.plan.md) | Six-wave post-v0.5.1 reader UX, highlight, typography, debt-paydown, Ollama removal, and bilingual-launch roadmap | Active |
+| [v0.5.1 release](release-v0.5.1.plan.md) | Version 0.5.1 (9) maintenance release preparation, macOS/simulator validation, and immutable `release/v0.5.1` archive publication | Delivered |
 | [P0 audit remediation](p0-audit-remediation.plan.md) | Fix high-severity correctness, overly defensive network/adapter/agent, packaging, and privacy-redaction findings from the post-v0.5.0 audit | Delivered |
 | [v0.5.0 release](release-v0.5.0.plan.md) | Version 0.5.0 (8) release preparation, macOS & physical iPhone acceptance, and first immutable `release/v0.5.0` archive publication | Delivered |
 | [Trunk-based main and release archives](trunk-based-release-workflow.plan.md) | Retire `dev`, enforce linear-history `main` PRs, and switch releases to immutable `release/vX.Y.Z` archive branches | Delivered |

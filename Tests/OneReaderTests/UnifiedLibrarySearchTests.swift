@@ -178,13 +178,27 @@ final class UnifiedLibrarySearchTests: XCTestCase {
         try await waitUntil(timeout: .seconds(5)) {
             model.isReadingWorkspaceOpen
                 && model.presentationDocument != nil
-                && model.isAnnotationPreview
+                && model.currentPositionLocator == noteLocator
         }
 
+        XCTAssertFalse(model.isAnnotationPreview)
+        XCTAssertEqual(model.revisionDisplayMode, .live)
         XCTAssertEqual(model.selectedSpaceID, spaceID)
         XCTAssertEqual(model.selectedSourceID, sourceID)
         XCTAssertEqual(model.selectedSnapshot?.id, snapshotID)
         XCTAssertEqual(model.currentPositionLocator, noteLocator)
+
+        let scrolledLocator = Locator(
+            sourceID: sourceID,
+            snapshotID: snapshotID,
+            adapterID: noteLocator.adapterID,
+            payload: ["path": noteLocator.payload["path"] ?? "guide.md", "startLine": "4"]
+        )
+        model.updateReadingPosition(
+            ReadingPositionUpdate(locator: scrolledLocator, progressFraction: 0.65, granularity: .text)
+        )
+        model.flushReadingPosition()
+        XCTAssertEqual(model.currentProgress.sourcePositions[sourceID]?.progressFraction, 0.65)
 
         let receipt = CaptureReceipt(
             source: .remote(URL(string: "https://example.com/article")!),

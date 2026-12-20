@@ -7,8 +7,15 @@ typealias PlatformHighlightColor = UIColor
 #endif
 import Foundation
 import PDFKit
+import SwiftUI
 
 typealias EditorialPalette = ReaderTheme
+
+extension NSAttributedString.Key {
+    static let oneReaderHighlightAnnotationID = NSAttributedString.Key(
+        "com.onereader.highlight.annotation-id"
+    )
+}
 
 extension NativeMarkdownRenderer {
     static let sourceUTF16Attribute = NSAttributedString.Key.oneReaderSourceUTF16Start
@@ -19,17 +26,76 @@ struct WebHighlightDescriptor: Codable, Equatable, Sendable {
     let id: String
     let quote: String
     let domPath: String?
+    let prefix: String?
+    let suffix: String?
+    let color: String
+
+    init(
+        id: String,
+        quote: String,
+        domPath: String?,
+        prefix: String? = nil,
+        suffix: String? = nil,
+        color: String = HighlightColor.amber.rawValue
+    ) {
+        self.id = id
+        self.quote = quote
+        self.domPath = domPath
+        self.prefix = prefix
+        self.suffix = suffix
+        self.color = color
+    }
 }
 
 enum InlineHighlightSupport {
     static let pdfAnnotationUserName = "OneReaderInlineHighlight"
 
     static var nativeHighlightColor: PlatformHighlightColor {
-        PlatformHighlightColor.systemYellow.withAlphaComponent(0.28)
+        nativeColor(for: .amber)
     }
 
     static var pdfHighlightColor: PlatformHighlightColor {
-        PlatformHighlightColor.systemYellow.withAlphaComponent(0.35)
+        pdfColor(for: .amber)
+    }
+
+    static func swatchColor(for color: HighlightColor) -> Color {
+        switch color {
+        case .amber: Color(red: 0.92, green: 0.72, blue: 0.22)
+        case .sage: Color(red: 0.42, green: 0.72, blue: 0.52)
+        case .sky: Color(red: 0.36, green: 0.66, blue: 0.92)
+        case .rose: Color(red: 0.90, green: 0.46, blue: 0.52)
+        case .violet: Color(red: 0.66, green: 0.50, blue: 0.88)
+        }
+    }
+
+    static func nativeColor(for color: HighlightColor) -> PlatformHighlightColor {
+        platformColor(for: color, alpha: 0.28)
+    }
+
+    static func pdfColor(for color: HighlightColor) -> PlatformHighlightColor {
+        platformColor(for: color, alpha: 0.35)
+    }
+
+    static func webCSSBackground(for color: HighlightColor) -> String {
+        switch color {
+        case .amber: "rgba(245, 196, 66, 0.36)"
+        case .sage: "rgba(116, 192, 140, 0.34)"
+        case .sky: "rgba(96, 174, 240, 0.34)"
+        case .rose: "rgba(236, 126, 142, 0.34)"
+        case .violet: "rgba(176, 138, 228, 0.34)"
+        }
+    }
+
+    private static func platformColor(for color: HighlightColor, alpha: CGFloat) -> PlatformHighlightColor {
+        let base: PlatformHighlightColor
+        switch color {
+        case .amber: base = .systemYellow
+        case .sage: base = .systemGreen
+        case .sky: base = .systemBlue
+        case .rose: base = .systemPink
+        case .violet: base = .systemPurple
+        }
+        return base.withAlphaComponent(alpha)
     }
 
     static func highlightsSignature(
@@ -58,12 +124,26 @@ enum InlineHighlightSupport {
         renderedString: NSAttributedString,
         isMarkdown: Bool
     ) -> [NSRange] {
+        resolvedNativeEntries(
+            for: annotations,
+            documentLocator: documentLocator,
+            renderedString: renderedString,
+            isMarkdown: isMarkdown
+        ).map(\.range)
+    }
+
+    private static func resolvedNativeEntries(
+        for annotations: [Annotation],
+        documentLocator: Locator,
+        renderedString: NSAttributedString,
+        isMarkdown: Bool
+    ) -> [(annotation: Annotation, range: NSRange)] {
         let maxLength = renderedString.length
         guard maxLength > 0 else { return [] }
         let renderedNSString = renderedString.string as NSString
         let eligible = eligibleAnnotations(from: annotations, documentLocator: documentLocator)
 
-        var resolved: [NSRange] = []
+        var resolved: [(annotation: Annotation, range: NSRange)] = []
         resolved.reserveCapacity(eligible.count)
 
         for annotation in eligible {
@@ -77,7 +157,7 @@ enum InlineHighlightSupport {
             let clamped = clampRange(candidate, maxLength: maxLength) else {
                 continue
             }
-            resolved.append(clamped)
+            resolved.append((annotation, clamped))
         }
         return resolved
     }
@@ -93,19 +173,23 @@ enum InlineHighlightSupport {
     ) -> [NSRange] {
         let safeMaxLength = min(storage.length, baseAttributedString.length)
         let validPrevious = previousRanges.compactMap { clampRange($0, maxLength: safeMaxLength) }
-        let resolvedRanges = resolvedUTF16Ranges(
+        let resolvedEntries = resolvedNativeEntries(
             for: annotations,
             documentLocator: documentLocator,
             renderedString: baseAttributedString,
             isMarkdown: isMarkdown
-        ).compactMap { clampRange($0, maxLength: storage.length) }
+        ).compactMap { entry -> (annotation: Annotation, range: NSRange)? in
+            guard let clamped = clampRange(entry.range, maxLength: storage.length) else { return nil }
+            return (entry.annotation, clamped)
+        }
 
-        guard !validPrevious.isEmpty || !resolvedRanges.isEmpty else {
+        guard !validPrevious.isEmpty || !resolvedEntries.isEmpty else {
             return []
         }
 
         storage.beginEditing()
         for oldRange in validPrevious {
+            storage.removeAttribute(.oneReaderHighlightAnnotationID, range: oldRange)
             baseAttributedString.enumerateAttribute(
                 .backgroundColor,
                 in: oldRange,
@@ -118,12 +202,13 @@ enum InlineHighlightSupport {
                 }
             }
         }
-        let color = nativeHighlightColor
-        for range in resolvedRanges {
-            storage.addAttribute(.backgroundColor, value: color, range: range)
+        for entry in resolvedEntries {
+            let color = nativeColor(for: HighlightColor.resolved(from: entry.annotation.color))
+            storage.addAttribute(.backgroundColor, value: color, range: entry.range)
+            storage.addAttribute(.oneReaderHighlightAnnotationID, value: entry.annotation.id, range: entry.range)
         }
         storage.endEditing()
-        return resolvedRanges
+        return resolvedEntries.map(\.range)
     }
 
     // MARK: - PDF Highlight Resolution
@@ -189,6 +274,7 @@ enum InlineHighlightSupport {
                 for: annotation,
                 documentLocator: documentLocator
             )
+            let highlightColor = pdfColor(for: HighlightColor.resolved(from: annotation.color))
             if let selection = resolveSinglePDFSelection(
                 for: annotation,
                 in: document,
@@ -199,7 +285,12 @@ enum InlineHighlightSupport {
                 for lineSelection in effectiveSelections {
                     for page in lineSelection.pages {
                         let bounds = lineSelection.bounds(for: page)
-                        addInlinePDFHighlight(bounds: bounds, on: page)
+                        addInlinePDFHighlight(
+                            bounds: bounds,
+                            on: page,
+                            color: highlightColor,
+                            annotationID: annotation.id
+                        )
                     }
                 }
             } else if allowPositional,
@@ -210,7 +301,12 @@ enum InlineHighlightSupport {
                       let page = document.page(at: pageIndex),
                       let rectAnchor = PDFPageRectAnchor.parse(annotation.locator.payload["rect"]),
                       let clipped = rectAnchor.clipped(to: page.bounds(for: .mediaBox)) {
-                addInlinePDFHighlight(bounds: clipped, on: page)
+                addInlinePDFHighlight(
+                    bounds: clipped,
+                    on: page,
+                    color: highlightColor,
+                    annotationID: annotation.id
+                )
             }
         }
     }
@@ -270,10 +366,17 @@ enum InlineHighlightSupport {
                 ? (annotation.locator.payload["domPath"].flatMap { $0.isEmpty ? nil : $0 }
                     ?? annotation.locator.structuralPath.flatMap { $0.hasPrefix("body") ? $0 : nil })
                 : nil
+            let prefix = annotation.locator.textQuote?.prefix
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            let suffix = annotation.locator.textQuote?.suffix
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
             return WebHighlightDescriptor(
                 id: annotation.id,
                 quote: quote,
-                domPath: domPath
+                domPath: domPath,
+                prefix: prefix,
+                suffix: suffix,
+                color: HighlightColor.resolved(from: annotation.color).rawValue
             )
         }
     }
@@ -318,6 +421,7 @@ enum InlineHighlightSupport {
                   return 0;
                 }
                 const rangesByNode = new Map();
+                let nextRangeOrder = 0;
                 function normalizeText(value) {
                   let text = '';
                   const offsets = [];
@@ -330,6 +434,13 @@ enum InlineHighlightSupport {
                   if (text.endsWith(' ')) { text = text.slice(0, -1); offsets.pop(); }
                   return { text, offsets };
                 }
+                const colorPalette = {
+                  amber: '\(webCSSBackground(for: .amber))',
+                  sage: '\(webCSSBackground(for: .sage))',
+                  sky: '\(webCSSBackground(for: .sky))',
+                  rose: '\(webCSSBackground(for: .rose))',
+                  violet: '\(webCSSBackground(for: .violet))'
+                };
                 function queueQuoteInRoot(root, item) {
                   if (!root || !item || !item.quote) return false;
                   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -353,17 +464,53 @@ enum InlineHighlightSupport {
                   const normalized = normalizeText(text);
                   const quote = normalizeText(item.quote).text;
                   if (!quote.length) return false;
-                  const start = normalized.text.indexOf(quote);
-                  if (start < 0 || normalized.text.indexOf(quote, start + 1) >= 0) return false;
+                  const occurrences = [];
+                  let cursor = normalized.text.indexOf(quote);
+                  while (cursor >= 0) {
+                    occurrences.push(cursor);
+                    cursor = normalized.text.indexOf(quote, cursor + 1);
+                  }
+                  if (!occurrences.length) return false;
+                  let start = -1;
+                  if (occurrences.length === 1) {
+                    start = occurrences[0];
+                  } else {
+                    const prefix = typeof item.prefix === 'string' ? normalizeText(item.prefix).text : '';
+                    const suffix = typeof item.suffix === 'string' ? normalizeText(item.suffix).text : '';
+                    if (prefix.length || suffix.length) {
+                      let bestScore = 0;
+                      let bestMatches = [];
+                      for (const candidate of occurrences) {
+                        const before = normalized.text.slice(0, candidate).trimEnd();
+                        const after = normalized.text.slice(candidate + quote.length).trimStart();
+                        const prefixOK = !prefix.length || before.endsWith(prefix);
+                        const suffixOK = !suffix.length || after.startsWith(suffix);
+                        if (prefixOK && suffixOK) {
+                          const score = (prefix.length ? 2 : 0) + (suffix.length ? 2 : 0);
+                          if (score > bestScore) { bestScore = score; bestMatches = [candidate]; }
+                          else if (score === bestScore) { bestMatches.push(candidate); }
+                        } else if ((prefix.length && before.endsWith(prefix)) || (suffix.length && after.startsWith(suffix))) {
+                          const score = 1;
+                          if (score > bestScore) { bestScore = score; bestMatches = [candidate]; }
+                          else if (score === bestScore) { bestMatches.push(candidate); }
+                        }
+                      }
+                      if (bestMatches.length === 1) {
+                        start = bestMatches[0];
+                      }
+                    }
+                  }
+                  if (start < 0) return false;
                   const from = normalized.offsets[start];
                   const to = normalized.offsets[start + quote.length - 1] + 1;
+                  const colorKey = typeof item.color === 'string' && colorPalette[item.color] ? item.color : 'amber';
                   let found = false;
                   for (const span of spans) {
                     const localStart = Math.max(from, span.start) - span.start;
                     const localEnd = Math.min(to, span.end) - span.start;
                     if (localEnd <= localStart) continue;
                     const ranges = rangesByNode.get(span.node) || [];
-                    ranges.push({ start: localStart, end: localEnd, ids: [String(item.id || '')] });
+                    ranges.push({ start: localStart, end: localEnd, id: String(item.id || ''), color: colorKey, order: nextRangeOrder++ });
                     rangesByNode.set(span.node, ranges);
                     found = true;
                   }
@@ -380,29 +527,53 @@ enum InlineHighlightSupport {
                     appliedCount++;
                   }
                 }
-                // Compute all ranges before touching the DOM. Merge overlaps,
-                // then split each original text node from the end so its UTF-16
-                // offsets remain valid and inline elements retain their markup.
+                // Compute all ranges before touching the DOM. Partition at
+                // annotation boundaries so touching or overlapping highlights
+                // preserve distinct colors and hit targets, then split each
+                // original text node from the end so UTF-16 offsets stay valid
+                // and inline elements retain their markup.
                 for (const [node, ranges] of rangesByNode) {
-                  ranges.sort((a, b) => a.start - b.start);
-                  const merged = [];
-                  for (const range of ranges) {
-                    const last = merged[merged.length - 1];
-                    if (last && range.start <= last.end) {
-                      last.end = Math.max(last.end, range.end);
-                      last.ids.push(...range.ids);
-                    } else {
-                      merged.push(range);
+                  const boundarySet = new Set();
+                  for (const r of ranges) {
+                    if (r.end > r.start) {
+                      boundarySet.add(r.start);
+                      boundarySet.add(r.end);
                     }
                   }
-                  for (const range of merged.reverse()) {
-                    const matchedNode = range.start > 0 ? node.splitText(range.start) : node;
-                    const length = range.end - range.start;
+                  const points = Array.from(boundarySet).sort((a, b) => a - b);
+                  const segments = [];
+                  for (let i = 0; i + 1 < points.length; i++) {
+                    const segStart = points[i];
+                    const segEnd = points[i + 1];
+                    if (segEnd <= segStart) continue;
+                    const covering = ranges
+                      .filter(r => r.start <= segStart && r.end >= segEnd)
+                      .sort((a, b) => a.order - b.order);
+                    if (!covering.length) continue;
+                    const top = covering[covering.length - 1];
+                    const orderedIDs = [];
+                    for (let k = covering.length - 1; k >= 0; k--) {
+                      const id = covering[k].id;
+                      if (id && !orderedIDs.includes(id)) orderedIDs.push(id);
+                    }
+                    const idAttr = orderedIDs.join(' ');
+                    const colorKey = top.color && colorPalette[top.color] ? top.color : 'amber';
+                    const prev = segments[segments.length - 1];
+                    if (prev && prev.end === segStart && prev.idAttr === idAttr && prev.color === colorKey) {
+                      prev.end = segEnd;
+                    } else {
+                      segments.push({ start: segStart, end: segEnd, idAttr, color: colorKey });
+                    }
+                  }
+                  for (const segment of segments.reverse()) {
+                    const matchedNode = segment.start > 0 ? node.splitText(segment.start) : node;
+                    const length = segment.end - segment.start;
                     if (matchedNode.length > length) matchedNode.splitText(length);
                     const mark = document.createElement('mark');
                     mark.setAttribute('data-onereader-highlight', 'true');
-                    mark.setAttribute('data-onereader-highlight-id', Array.from(new Set(range.ids)).join(' '));
-                    mark.style.cssText = 'background-color: rgba(245, 196, 66, 0.36); color: inherit; border-radius: 2px; padding: 0 1px;';
+                    mark.setAttribute('data-onereader-highlight-id', segment.idAttr);
+                    mark.setAttribute('data-onereader-highlight-color', segment.color);
+                    mark.style.cssText = 'background-color: ' + colorPalette[segment.color] + '; color: inherit; border-radius: 2px; padding: 0 1px; cursor: pointer;';
                     if (matchedNode.parentNode) {
                       matchedNode.parentNode.replaceChild(mark, matchedNode);
                       mark.appendChild(matchedNode);
@@ -888,7 +1059,12 @@ enum InlineHighlightSupport {
         return nil
     }
 
-    private static func addInlinePDFHighlight(bounds: CGRect, on page: PDFPage) {
+    private static func addInlinePDFHighlight(
+        bounds: CGRect,
+        on page: PDFPage,
+        color: PlatformHighlightColor = pdfHighlightColor,
+        annotationID: String? = nil
+    ) {
         guard !bounds.isNull,
               !bounds.isEmpty,
               bounds.width.isFinite,
@@ -899,7 +1075,8 @@ enum InlineHighlightSupport {
         }
         let highlight = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
         highlight.userName = pdfAnnotationUserName
-        highlight.color = pdfHighlightColor
+        highlight.contents = annotationID
+        highlight.color = color
         page.addAnnotation(highlight)
     }
 }
