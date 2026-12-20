@@ -550,8 +550,14 @@ actor AdapterCoordinator {
         guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else {
             throw AdapterError.resourceOutsideSource(path)
         }
-        let childURL = base.managedURL.appendingPathComponent(path).standardizedFileURL
-        guard childURL.pathComponents.starts(with: base.managedURL.standardizedFileURL.pathComponents),
+        let standardizedRoot = base.managedURL.standardizedFileURL
+        let resolvedRoot = standardizedRoot.resolvingSymlinksInPath().standardizedFileURL
+        let childURL = standardizedRoot.appendingPathComponent(path).standardizedFileURL
+        let resolvedChild = childURL.resolvingSymlinksInPath().standardizedFileURL
+        guard childURL.pathComponents.starts(with: standardizedRoot.pathComponents),
+              resolvedChild.pathComponents.starts(with: resolvedRoot.pathComponents),
+              resolvedChild.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                == childURL.pathComponents.dropFirst(standardizedRoot.pathComponents.count),
               FileManager.default.fileExists(atPath: childURL.path) else {
             throw AdapterError.resourceOutsideSource(path)
         }

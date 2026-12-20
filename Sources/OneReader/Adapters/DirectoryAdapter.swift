@@ -350,6 +350,7 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
                 .isSymbolicLinkKey,
             ])
             guard values.isSymbolicLink != true else {
+                enumerator.skipDescendants()
                 continue
             }
             guard values.isDirectory == true || values.isRegularFile == true else { continue }
@@ -372,8 +373,14 @@ struct DirectoryAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Readin
         guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else {
             throw AdapterError.resourceOutsideSource(path)
         }
-        let url = context.managedURL.appendingPathComponent(path).standardizedFileURL
-        guard url.pathComponents.starts(with: context.managedURL.standardizedFileURL.pathComponents),
+        let standardizedRoot = context.managedURL.standardizedFileURL
+        let resolvedRoot = standardizedRoot.resolvingSymlinksInPath().standardizedFileURL
+        let url = standardizedRoot.appendingPathComponent(path).standardizedFileURL
+        let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+        guard url.pathComponents.starts(with: standardizedRoot.pathComponents),
+              resolvedURL.pathComponents.starts(with: resolvedRoot.pathComponents),
+              resolvedURL.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                == url.pathComponents.dropFirst(standardizedRoot.pathComponents.count),
               FileManager.default.fileExists(atPath: url.path) else {
             throw AdapterError.resourceOutsideSource(path)
         }

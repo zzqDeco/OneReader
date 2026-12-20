@@ -704,9 +704,18 @@ extension AppModel {
         }
         if let snapshotRoot {
             let standardizedRoot = snapshotRoot.standardizedFileURL
+            let resolvedRoot = standardizedRoot.resolvingSymlinksInPath().standardizedFileURL
             let candidateURL = standardizedRoot.appendingPathComponent(target.path).standardizedFileURL
+            let resolvedCandidate = candidateURL.resolvingSymlinksInPath().standardizedFileURL
             guard candidateURL.pathComponents.starts(with: standardizedRoot.pathComponents),
-                  FileManager.default.fileExists(atPath: candidateURL.path) else {
+                  resolvedCandidate.pathComponents.starts(with: resolvedRoot.pathComponents),
+                  resolvedCandidate.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                    == candidateURL.pathComponents.dropFirst(standardizedRoot.pathComponents.count),
+                  let values = try? candidateURL.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+                  ),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
                 return nil
             }
         }
@@ -769,6 +778,23 @@ extension AppModel {
         }
         let snapshotRoot = selectedSnapshot?.managedRelativePath.flatMap {
             try? database?.layout.url(forRelativePath: $0)
+        }
+        if let snapshotRoot {
+            let standardizedRoot = snapshotRoot.standardizedFileURL
+            let resolvedRoot = standardizedRoot.resolvingSymlinksInPath().standardizedFileURL
+            let candidateURL = standardizedRoot.appendingPathComponent(relativePath).standardizedFileURL
+            let resolvedCandidate = candidateURL.resolvingSymlinksInPath().standardizedFileURL
+            guard candidateURL.pathComponents.starts(with: standardizedRoot.pathComponents),
+                  resolvedCandidate.pathComponents.starts(with: resolvedRoot.pathComponents),
+                  resolvedCandidate.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                    == candidateURL.pathComponents.dropFirst(standardizedRoot.pathComponents.count),
+                  let values = try? candidateURL.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+                  ),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                return
+            }
         }
         let childAdapter = DirectoryAdapter.childAdapterID(for: relativePath, rootURL: snapshotRoot)
         var payload: [String: String] = ["path": relativePath]

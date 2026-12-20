@@ -114,7 +114,23 @@ enum HTMLSanitizer {
     ) throws -> String {
         let document = try SwiftSoup.parse(html)
         let root = rootURL.standardizedFileURL
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let baseDirectory = documentURL.deletingLastPathComponent().standardizedFileURL
+        func isContainedRegularFile(_ candidate: URL) -> Bool {
+            guard candidate.pathComponents.starts(with: root.pathComponents) else { return false }
+            let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedCandidate.pathComponents.starts(with: resolvedRoot.pathComponents),
+                  resolvedCandidate.pathComponents.dropFirst(resolvedRoot.pathComponents.count)
+                    == candidate.pathComponents.dropFirst(root.pathComponents.count),
+                  let values = try? candidate.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+                  ),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                return false
+            }
+            return true
+        }
         for element in try document.select("[src]").array() {
             let raw = try element.attr("src")
             if raw.lowercased().hasPrefix("data:") { continue }
@@ -128,12 +144,7 @@ enum HTMLSanitizer {
                 .first.map(String.init) ?? fragmentFree
             let decoded = queryFree.removingPercentEncoding ?? queryFree
             let resourceURL = baseDirectory.appendingPathComponent(decoded).standardizedFileURL
-            guard resourceURL.pathComponents.starts(with: root.pathComponents),
-                  let values = try? resourceURL.resourceValues(
-                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-                  ),
-                  values.isRegularFile == true,
-                  values.isSymbolicLink != true else {
+            guard isContainedRegularFile(resourceURL) else {
                 try element.removeAttr("src")
                 continue
             }
@@ -172,12 +183,7 @@ enum HTMLSanitizer {
             guard !queryFree.isEmpty else { continue }
             let decoded = queryFree.removingPercentEncoding ?? queryFree
             let resourceURL = baseDirectory.appendingPathComponent(decoded).standardizedFileURL
-            guard resourceURL.pathComponents.starts(with: root.pathComponents),
-                  let values = try? resourceURL.resourceValues(
-                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-                  ),
-                  values.isRegularFile == true,
-                  values.isSymbolicLink != true else {
+            guard isContainedRegularFile(resourceURL) else {
                 try element.removeAttr("href")
                 continue
             }

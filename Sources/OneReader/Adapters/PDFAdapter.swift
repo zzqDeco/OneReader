@@ -124,12 +124,27 @@ struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
         query: String,
         limit: Int
     ) async throws -> [ContentSearchHit] {
+        try await searchContent(
+            in: context,
+            query: query,
+            limit: limit,
+            excludedPageIndices: []
+        )
+    }
+
+    func searchContent(
+        in context: AdapterContext,
+        query: String,
+        limit: Int,
+        excludedPageIndices: Set<Int>
+    ) async throws -> [ContentSearchHit] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return [] }
+        guard !needle.isEmpty, limit > 0 else { return [] }
         let document = try loadDocument(context)
         var hits: [ContentSearchHit] = []
         for pageIndex in 0..<document.pageCount where hits.count < limit {
             try Task.checkCancellation()
+            if excludedPageIndices.contains(pageIndex) { continue }
             guard let page = document.page(at: pageIndex),
                   let text = page.string,
                   !text.isEmpty else {

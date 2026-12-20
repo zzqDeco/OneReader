@@ -260,6 +260,106 @@ final class ReaderUXWave2Tests: XCTestCase {
         XCTAssertFalse(out.lowercased().contains("data:image/svg"), out)
     }
 
+    func testHTMLSanitizerRejectsLinksThroughSymlinkedDirectories() throws {
+        let root = try makeTempDir("HTMLSymlinkEscape")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let snapshotDir = root.appendingPathComponent("snapshot", isDirectory: true)
+        let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: outsideDir.appendingPathComponent("secret.txt"))
+        try FileManager.default.createSymbolicLink(
+            at: snapshotDir.appendingPathComponent("alias"),
+            withDestinationURL: outsideDir
+        )
+        let docURL = snapshotDir.appendingPathComponent("index.html")
+        let html = #"<html><body><a href="alias/secret.txt">Escape</a><img src="alias/secret.txt"></body></html>"#
+        try Data(html.utf8).write(to: docURL)
+
+        let sanitized = try HTMLSanitizer.sanitize(
+            html,
+            baseURL: nil,
+            managedDocumentURL: docURL,
+            managedResourceRoot: snapshotDir
+        )
+        XCTAssertFalse(sanitized.documentHTML.contains("secret.txt"), sanitized.documentHTML)
+        XCTAssertFalse(sanitized.documentHTML.contains("href="), sanitized.documentHTML)
+        XCTAssertFalse(sanitized.documentHTML.contains("src="), sanitized.documentHTML)
+    }
+
+    func testOCRAdapterForwardsRequestedLimitToNativePDFFallbackSearch() async throws {
+        let root = try makeTempDir("OCRNativeLimit")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pdfURL = root.appendingPathComponent("many.pdf")
+        let pages = ["Scanned cover"] + (1...25).map { "Native token entry \($0)." }
+        try writePDF(to: pdfURL, pages: pages)
+
+        let database = try LibraryDatabase(rootURL: root.appendingPathComponent("Library"))
+        let library = try ManagedLibrary(
+            database: database,
+            storagePolicy: LibraryStoragePolicy(
+                largeImportThreshold: .max,
+                minimumFreeCapacity: 0,
+                capacityProvider: { _ in .max }
+            )
+        )
+        let imported = try await library.importLocalSource(at: pdfURL)
+        let job = OCRJob(
+            id: "job-ocr-limit",
+            sourceID: imported.source.id,
+            snapshotID: imported.snapshot.id,
+            pageIndices: [0],
+            settings: OCRSettings(),
+            engineVersion: "apple-vision-test",
+            completedPages: [],
+            failedPages: [],
+            state: .running,
+            createdAt: .now,
+            updatedAt: .now
+        )
+        try database.startOCRJob(job)
+        let page0 = OCRPage(
+            pageIndex: 0,
+            inputDigest: imported.snapshot.digest,
+            geometry: OCRGeometry(
+                bounds: CGRect(x: 0, y: 0, width: 612, height: 792),
+                pixelWidth: 612,
+                pixelHeight: 792,
+                transform: .identity
+            ),
+            spans: [
+                OCRSpan(
+                    id: "span-0",
+                    text: "Recognized header",
+                    confidence: 0.99,
+                    bounds: OCRRectangle(CGRect(x: 40, y: 600, width: 200, height: 24)),
+                    order: 0
+                )
+            ],
+            usesNativeText: false
+        )
+        _ = try database.saveOCRPage(page0, jobID: job.id)
+        _ = try XCTUnwrap(try database.finishOCRJob(job.id, state: .completed))
+
+        let managedURL = try database.layout.url(
+            forRelativePath: try XCTUnwrap(imported.snapshot.managedRelativePath)
+        )
+        let context = AdapterContext(
+            source: imported.source,
+            snapshot: imported.snapshot,
+            managedURL: managedURL,
+            contentRootURL: managedURL,
+            derivedRootURL: database.layout.derivedURL,
+            declaredMediaType: "application/pdf"
+        )
+        let hits = try await OCRAdapter(database: database).searchContent(
+            in: context,
+            query: "token",
+            limit: 50
+        )
+        XCTAssertEqual(hits.count, 25)
+    }
+
     // MARK: - 3. Multi-Match Search & In-Reader ⌘F Find Bar
 
     func testMultiMatchSearchInEPUBAndPDFIncludesContextAndDistinctIDs() async throws {

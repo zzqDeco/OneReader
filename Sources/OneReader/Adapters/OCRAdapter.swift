@@ -74,10 +74,16 @@ struct OCRAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
                 if hits.count >= limit { return hits }
             }
         }
-        if context.filenameExtension == "pdf" {
+        if context.filenameExtension == "pdf", hits.count < limit {
             let excluded = Set(revision.pages.filter { !$0.usesNativeText }.map(\.pageIndex))
-            let native = try await PDFAdapter().searchContent(in: context, query: query, limit: 20)
-            hits.append(contentsOf: native.filter { !excluded.contains($0.locator.pdfPageIndex ?? 0) }.prefix(limit - hits.count))
+            let remaining = limit - hits.count
+            let native = try await PDFAdapter().searchContent(
+                in: context,
+                query: query,
+                limit: remaining,
+                excludedPageIndices: excluded
+            )
+            hits.append(contentsOf: native.prefix(remaining))
         }
         return hits
     }
