@@ -210,6 +210,47 @@ actor AdapterCoordinator {
         )
     }
 
+    func searchChild(
+        plan: AdapterPlan,
+        locator: Locator,
+        query: String,
+        limit: Int = 500
+    ) async throws -> [ContentSearchHit] {
+        try database.validateCurrentOCRPlan(plan)
+        let base = try context(sourceID: plan.sourceID, snapshotID: plan.snapshotID)
+        let adapterID = locator.adapterID
+        try await requireSelected(
+            adapterID: adapterID,
+            capability: .search,
+            plan: plan
+        )
+        let adapted = try adaptedContext(base, for: locator, adapterID: adapterID)
+        let hits = try await registry.search(
+            adapterID: adapterID,
+            in: adapted,
+            query: query,
+            limit: limit
+        )
+        guard plan.primaryAdapterID == DirectoryAdapter.id,
+              let path = locator.relativePath,
+              !path.isEmpty else {
+            return hits
+        }
+        return hits.map { hit in
+            let rebound = Self.rebinding(hit.locator, toDirectoryPath: path)
+            return ContentSearchHit(
+                id: hit.id,
+                sourceID: hit.sourceID,
+                snapshotID: hit.snapshotID,
+                adapterID: hit.adapterID,
+                locator: rebound,
+                title: hit.title,
+                context: hit.context,
+                rank: hit.rank
+            )
+        }
+    }
+
     func render(
         plan: AdapterPlan,
         locator: Locator? = nil

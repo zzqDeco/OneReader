@@ -1,5 +1,6 @@
 import Foundation
 import PDFKit
+import SwiftSoup
 
 extension AppModel {
     private static let readerFindLimit = 500
@@ -64,6 +65,7 @@ extension AppModel {
             return
         }
         let workspace = workspaceGeneration
+        let startPresentationToken = currentPresentationToken
         let findGen = UUID()
         readerFindGeneration = findGen
         isReaderFindSearching = true
@@ -83,6 +85,7 @@ extension AppModel {
                 try Task.checkCancellation()
                 guard self.workspaceGeneration == workspace,
                       self.selectedSourceID == sourceID,
+                      self.currentPresentationToken == startPresentationToken,
                       self.readerFindGeneration == findGen else { return }
                 self.isReaderFindSearching = false
                 self.readerFindMatches = hits
@@ -95,6 +98,7 @@ extension AppModel {
             } catch {
                 guard self.workspaceGeneration == workspace,
                       self.selectedSourceID == sourceID,
+                      self.currentPresentationToken == startPresentationToken,
                       self.readerFindGeneration == findGen else { return }
                 self.isReaderFindSearching = false
                 self.readerFindMatches = []
@@ -133,6 +137,8 @@ extension AppModel {
             updateReadingPosition(locator)
             return
         }
+        isNavigatingReaderFindMatch = true
+        defer { isNavigatingReaderFindMatch = false }
         openLocator(locator)
     }
 
@@ -183,7 +189,7 @@ extension AppModel {
             if let url = document.contentURL {
                 let baseLocator = document.locator
                 let title = document.title
-                return try await Task.detached(priority: .userInitiated) {
+                let worker = Task.detached(priority: .userInitiated) {
                     try Self.findMatchesInPDF(
                         query: needle,
                         url: url,
@@ -191,28 +197,116 @@ extension AppModel {
                         title: title,
                         limit: limit
                     )
-                }.value
+                }
+                return try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
             }
             return []
-        case .sanitizedWeb, .nativeImage:
-            guard let plan,
-                  let coordinator,
-                  plan.capabilityRoutes[.search] != nil else { return [] }
-            let hits = try await coordinator.search(
+        case .sanitizedWeb:
+            if document.locator.adapterID == HTMLAdapter.id
+                || document.locator.adapterID == WebSnapshotAdapter.id {
+                return try findMatchesInHTML(
+                    query: needle,
+                    html: document.content ?? "",
+                    baseLocator: document.locator,
+                    title: document.title,
+                    limit: limit
+                )
+            }
+            guard let plan, let coordinator else { return [] }
+            if plan.primaryAdapterID == DirectoryAdapter.id,
+               document.locator.relativePath != nil {
+                return try await coordinator.searchChild(
+                    plan: plan,
+                    locator: document.locator,
+                    query: needle,
+                    limit: limit
+                )
+            }
+            guard plan.capabilityRoutes[.search] != nil else { return [] }
+            return try await coordinator.search(
                 plan: plan,
                 query: needle,
                 limit: limit,
                 preferIndex: false
             )
-            if plan.primaryAdapterID == DirectoryAdapter.id,
-               let activePath = document.locator.relativePath,
-               !activePath.isEmpty {
-                return hits.filter { $0.locator.relativePath == activePath }
-            }
-            return hits
+        case .nativeImage:
+            guard let plan,
+                  let coordinator,
+                  plan.capabilityRoutes[.search] != nil else { return [] }
+            return try await coordinator.search(
+                plan: plan,
+                query: needle,
+                limit: limit,
+                preferIndex: false
+            )
         case .quickLook:
             return []
         }
+    }
+
+    private static func findMatchesInHTML(
+        query needle: String,
+        html: String,
+        baseLocator: Locator,
+        title: String,
+        limit: Int
+    ) throws -> [ContentSearchHit] {
+        guard !html.isEmpty,
+              let plainText = try? SwiftSoup.parse(html).text(),
+              !plainText.isEmpty else { return [] }
+        var searchRange = plainText.startIndex..<plainText.endIndex
+        var hits: [ContentSearchHit] = []
+        while hits.count < limit,
+              let range = plainText.range(of: needle, options: [.caseInsensitive], range: searchRange) {
+            try Task.checkCancellation()
+            let excerpt = AdapterUtilities.excerpt(from: plainText, matching: range)
+            let prefixStart = plainText.index(
+                range.lowerBound,
+                offsetBy: -32,
+                limitedBy: plainText.startIndex
+            ) ?? plainText.startIndex
+            let suffixEnd = plainText.index(
+                range.upperBound,
+                offsetBy: 32,
+                limitedBy: plainText.endIndex
+            ) ?? plainText.endIndex
+            let prefixText = String(plainText[prefixStart..<range.lowerBound])
+            let suffixText = String(plainText[range.upperBound..<suffixEnd])
+            var payload = baseLocator.payload
+            ["scrollFraction", "domPath", "outlineDOMPath", "fragment"].forEach { payload[$0] = nil }
+            let locator = Locator(
+                sourceID: baseLocator.sourceID,
+                snapshotID: baseLocator.snapshotID,
+                adapterID: baseLocator.adapterID,
+                schemaVersion: baseLocator.schemaVersion,
+                payload: payload,
+                structuralPath: baseLocator.relativePath ?? baseLocator.structuralPath,
+                textQuote: TextQuote(
+                    prefix: prefixText.isEmpty ? nil : prefixText,
+                    exact: String(plainText[range]),
+                    suffix: suffixText.isEmpty ? nil : suffixText
+                ),
+                fingerprint: AdapterUtilities.sha256(excerpt)
+            )
+            hits.append(
+                ContentSearchHit(
+                    id: "\(locator.stableID):find:\(hits.count)",
+                    sourceID: baseLocator.sourceID,
+                    snapshotID: baseLocator.snapshotID,
+                    adapterID: baseLocator.adapterID,
+                    locator: locator,
+                    title: title,
+                    context: excerpt,
+                    rank: 1 / Double(hits.count + 1)
+                )
+            )
+            searchRange = range.upperBound..<plainText.endIndex
+        }
+        return hits
     }
 
     private static func findMatchesInText(
@@ -485,13 +579,16 @@ extension AppModel {
                 && node.locator.snapshotID == baseLocator.snapshotID
                 && node.locator.relativePath == relativePath
         }) {
-            openLocator(fileNode.locator)
+            openLocator(Self.applyingFragment(fragment, to: fileNode.locator))
             return
         }
         let childAdapter = DirectoryAdapter.childAdapterID(for: relativePath)
         var payload: [String: String] = ["path": relativePath]
         if childAdapter == ImageAdapter.id {
             payload["pageIndex"] = "0"
+        }
+        if let fragment, !fragment.isEmpty {
+            payload["fragment"] = fragment
         }
         let target = Locator(
             sourceID: baseLocator.sourceID,
@@ -501,6 +598,104 @@ extension AppModel {
             structuralPath: relativePath
         )
         openLocator(target)
+    }
+
+    private static func applyingFragment(_ fragment: String?, to locator: Locator) -> Locator {
+        guard let fragment, !fragment.isEmpty else { return locator }
+        var payload = locator.payload
+        ["positionKind", "textViewportOffsetY", "textViewportX", "renderedStartUTF16", "startUTF16", "endUTF16", "scrollFraction", "domPath", "outlineDOMPath"]
+            .forEach { payload[$0] = nil }
+        payload["fragment"] = fragment
+        return Locator(
+            sourceID: locator.sourceID,
+            snapshotID: locator.snapshotID,
+            adapterID: locator.adapterID,
+            schemaVersion: locator.schemaVersion,
+            payload: payload,
+            structuralPath: locator.structuralPath,
+            textQuote: nil,
+            fingerprint: locator.fingerprint
+        )
+    }
+
+    static func resolvingPendingMarkdownFragment(
+        in document: PresentationDocument
+    ) -> PresentationDocument {
+        guard document.surface == .nativeMarkdown,
+              let fragment = document.locator.payload["fragment"],
+              !fragment.isEmpty,
+              document.locator.textQuote == nil,
+              let content = document.content,
+              let resolvedLocator = markdownHeadingLocator(
+                  forAnchor: fragment,
+                  in: content,
+                  baseLocator: document.locator
+              ) else {
+            return document
+        }
+        return PresentationDocument(
+            id: document.id,
+            surface: document.surface,
+            locator: resolvedLocator,
+            title: document.title,
+            mediaType: document.mediaType,
+            content: document.content,
+            contentURL: document.contentURL,
+            baseURL: document.baseURL,
+            limitations: document.limitations
+        )
+    }
+
+    private static func markdownHeadingLocator(
+        forAnchor anchor: String,
+        in content: String,
+        baseLocator: Locator
+    ) -> Locator? {
+        let targetSlug = markdownHeadingSlug(anchor)
+        var lineNumber = 1
+        var cursor = content.startIndex
+        while cursor < content.endIndex {
+            let lineEnd = content[cursor...].firstIndex(where: \.isNewline) ?? content.endIndex
+            let line = content[cursor..<lineEnd]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let headingText = trimmed.drop(while: { $0 == "#" })
+                    .trimmingCharacters(in: .whitespaces)
+                if !headingText.isEmpty,
+                   (markdownHeadingSlug(headingText) == targetSlug
+                    || headingText.caseInsensitiveCompare(anchor) == .orderedSame) {
+                    var payload = baseLocator.payload
+                    ["positionKind", "textViewportOffsetY", "textViewportX", "renderedStartUTF16", "startUTF16", "endUTF16", "fragment"]
+                        .forEach { payload[$0] = nil }
+                    payload["startLine"] = String(lineNumber)
+                    if let headingRange = line.range(of: headingText) {
+                        let nsRange = NSRange(headingRange, in: content)
+                        payload["startUTF16"] = String(nsRange.location)
+                        payload["endUTF16"] = String(NSMaxRange(nsRange))
+                    }
+                    return Locator(
+                        sourceID: baseLocator.sourceID,
+                        snapshotID: baseLocator.snapshotID,
+                        adapterID: baseLocator.adapterID,
+                        schemaVersion: baseLocator.schemaVersion,
+                        payload: payload,
+                        structuralPath: baseLocator.structuralPath,
+                        textQuote: TextQuote(prefix: nil, exact: headingText, suffix: nil),
+                        fingerprint: AdapterUtilities.sha256(headingText)
+                    )
+                }
+            }
+            if lineEnd < content.endIndex {
+                cursor = content.index(after: lineEnd)
+                if content[lineEnd] == "\r", cursor < content.endIndex, content[cursor] == "\n" {
+                    cursor = content.index(after: cursor)
+                }
+            } else {
+                cursor = content.endIndex
+            }
+            lineNumber += 1
+        }
+        return nil
     }
 
     private func openMarkdownHeadingAnchor(
@@ -517,32 +712,13 @@ extension AppModel {
             openLocator(headingNode.locator)
             return
         }
-        guard let content = presentationDocument?.content else { return }
-        let targetSlug = Self.markdownHeadingSlug(anchor)
-        for line in content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("#") else { continue }
-            let headingText = trimmed.drop(while: { $0 == "#" })
-                .trimmingCharacters(in: .whitespaces)
-            guard !headingText.isEmpty else { continue }
-            if Self.markdownHeadingSlug(headingText) == targetSlug
-                || headingText.caseInsensitiveCompare(anchor) == .orderedSame {
-                var payload = baseLocator.payload
-                ["positionKind", "textViewportOffsetY", "textViewportX", "renderedStartUTF16", "startUTF16", "endUTF16"]
-                    .forEach { payload[$0] = nil }
-                let locator = Locator(
-                    sourceID: baseLocator.sourceID,
-                    snapshotID: baseLocator.snapshotID,
-                    adapterID: baseLocator.adapterID,
-                    payload: payload,
-                    structuralPath: baseLocator.structuralPath,
-                    textQuote: TextQuote(prefix: nil, exact: headingText, suffix: nil),
-                    fingerprint: AdapterUtilities.sha256(headingText)
-                )
-                openLocator(locator)
-                return
-            }
-        }
+        guard let content = presentationDocument?.content,
+              let locator = Self.markdownHeadingLocator(
+                  forAnchor: anchor,
+                  in: content,
+                  baseLocator: baseLocator
+              ) else { return }
+        openLocator(locator)
     }
 
     private func matchingHeadingNode(

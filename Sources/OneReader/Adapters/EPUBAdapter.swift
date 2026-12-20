@@ -565,6 +565,8 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
                     )
                 )
                 childDepth = depth + 1
+            } else if !nestedLists.isEmpty {
+                childDepth = depth + 1
             }
             for nested in nestedLists {
                 collectNavList(nested, depth: childDepth, navPath: navPath, into: &entries)

@@ -185,6 +185,7 @@ final class AppModel: ObservableObject {
     @Published var isReaderFindSearching = false
     var readerFindTask: Task<Void, Never>?
     var readerFindGeneration = UUID()
+    var isNavigatingReaderFindMatch = false
     @Published var inspectorNoteDraft = ""
     @Published var inspectorQuestionDraft = ""
     @Published var unifiedSearchResults = UnifiedLibrarySearchResults()
@@ -898,9 +899,18 @@ final class AppModel: ObservableObject {
         cancelPendingAnnotationEditorLoad()
         let requestedLocator = locator ?? currentProgress.sourcePositions[sourceID]?.locator
         bilingualReading.sourceWillChange(spaceID: spaceID, sourceID: sourceID, snapshotID: snapshotID)
+        let previousLocator = presentationDocument?.locator
+        let scopeChanged = selectedSourceID != sourceID
+            || selectedSnapshot?.id != snapshotID
+            || previousLocator?.relativePath != requestedLocator?.relativePath
+            || (previousLocator?.adapterID == EPUBAdapter.id
+                && requestedLocator?.payload["href"] != nil
+                && previousLocator?.payload["href"] != requestedLocator?.payload["href"])
         if selectedSourceID != sourceID || selectedSnapshot?.id != snapshotID {
             ocrController.reset()
             ocrTextSelectionEnabled = false
+        }
+        if !isNavigatingReaderFindMatch && scopeChanged {
             resetReaderFindResults()
         }
         selectedSourceID = sourceID
@@ -963,9 +973,10 @@ final class AppModel: ObservableObject {
                 }
                 try Task.checkCancellation()
                 guard generation == contentGeneration else { return }
+                let finalDocument = Self.resolvingPendingMarkdownFragment(in: document)
                 adapterPlan = plan
                 contentNodes = nodes
-                presentationState = .ready(document)
+                presentationState = .ready(finalDocument)
                 currentObservation = observation
                 if isReaderFindPresented, !canSearchCurrentPresentation {
                     dismissReaderFind()
@@ -981,7 +992,7 @@ final class AppModel: ObservableObject {
                     searchResults = []
                 }
                 loadAnnotations()
-                recordPositionAndHistory(locator: document.locator)
+                recordPositionAndHistory(locator: finalDocument.locator)
                 appendActivity(
                     spaceID: spaceID,
                     phase: "选择适配器",

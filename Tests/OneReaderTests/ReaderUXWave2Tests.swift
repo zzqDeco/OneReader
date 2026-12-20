@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import WebKit
 #endif
 import Foundation
 import PDFKit
@@ -48,7 +49,12 @@ final class ReaderUXWave2Tests: XCTestCase {
                     <li><a href="text/ch1.xhtml#sec1-1">1.1 背景</a></li>
                   </ol>
                 </li>
-                <li><a href="text/ch2.xhtml">第二章 深入</a></li>
+                <li>
+                  <span>第二部分</span>
+                  <ol>
+                    <li><a href="text/ch2.xhtml">第二章 深入</a></li>
+                  </ol>
+                </li>
               </ol>
             </nav>
           </body>
@@ -84,7 +90,7 @@ final class ReaderUXWave2Tests: XCTestCase {
         let nodes = try await adapter.listContent(in: context, under: nil, limit: 50)
 
         XCTAssertEqual(nodes.map(\.title), ["封面", "第一章 导论", "1.1 背景", "第二章 深入"])
-        XCTAssertEqual(nodes.map(\.depth), [0, 0, 1, 0])
+        XCTAssertEqual(nodes.map(\.depth), [0, 0, 1, 1])
         XCTAssertEqual(nodes[2].locator.payload["fragment"], "sec1-1")
         XCTAssertEqual(nodes[2].kind, .section)
 
@@ -599,6 +605,108 @@ final class ReaderUXWave2Tests: XCTestCase {
         XCTAssertEqual(model.inspectorQuestionDraft, "")
     }
 
+    // MARK: - 8. Codex Review Regression Coverage (Directory HTML Multi-Match, Cross-File Markdown Fragment, Find Invalidation, Cross-Element Web Anchor)
+
+    func testDirectoryHTMLMultiMatchFindInvalidatesOnSwitchAndMarkdownFragmentResolvesInTargetFile() async throws {
+        let root = try makeTempDir("DirHTMLAndFragment")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try Data("# Home\n\nSee [Deep](guide.md#deep-section).\n".utf8)
+            .write(to: repo.appendingPathComponent("README.md"))
+        try Data("# Guide\n\nIntro paragraph.\n\n## Deep Section\n\nDetails here.\n".utf8)
+            .write(to: repo.appendingPathComponent("guide.md"))
+        try Data("<html><body><p>Alpha token one.</p><p>Beta token two.</p><p>Gamma token three.</p></body></html>".utf8)
+            .write(to: repo.appendingPathComponent("page.html"))
+
+        let suite = "OneReaderTests.Wave2.CodexFixes.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            libraryRootURL: root.appendingPathComponent("Library"),
+            defaults: defaults,
+            secretStore: InMemoryProviderSecretStore()
+        )
+        try await waitUntil { model.isBootstrapComplete }
+        model.importLocalURLs([repo], destination: .newSpace)
+        try await waitUntil(timeout: .seconds(8)) {
+            model.presentationDocument?.locator.relativePath == "README.md" && !model.contentNodes.isEmpty
+        }
+
+        // Cross-file Markdown link with fragment preserves fragment and resolves heading in guide.md.
+        let readmeBase = try XCTUnwrap(model.presentationDocument?.locator)
+        model.openPresentationLink(
+            try XCTUnwrap(URL(string: "onereader-link://relative/guide.md#deep-section")),
+            from: readmeBase
+        )
+        try await waitUntil(timeout: .seconds(8)) {
+            model.presentationDocument?.locator.relativePath == "guide.md"
+        }
+        XCTAssertEqual(model.presentationDocument?.locator.textQuote?.exact, "Deep Section")
+
+        // Open child HTML file in directory and verify multi-match find finds all 3 occurrences.
+        let htmlNode = try XCTUnwrap(model.contentNodes.first { $0.locator.relativePath == "page.html" })
+        model.openNode(htmlNode)
+        try await waitUntil(timeout: .seconds(8)) {
+            model.presentationDocument?.locator.relativePath == "page.html"
+        }
+
+        model.presentReaderFind()
+        model.readerFindQuery = "token"
+        model.performReaderFind()
+        try await waitUntil(timeout: .seconds(5)) {
+            !model.isReaderFindSearching && model.readerFindMatches.count == 3
+        }
+        XCTAssertTrue(model.readerFindMatches[1].locator.textQuote?.prefix?.contains("Beta") == true)
+
+        // Switching to another document in the same directory invalidates old find results.
+        let readmeNode = try XCTUnwrap(model.contentNodes.first { $0.locator.relativePath == "README.md" })
+        model.openNode(readmeNode)
+        try await waitUntil(timeout: .seconds(5)) {
+            model.presentationDocument?.locator.relativePath == "README.md"
+        }
+        XCTAssertTrue(model.readerFindMatches.isEmpty)
+    }
+
+#if os(macOS)
+    func testWebAnchorScriptMatchesAcrossBlockAndInlineElementBoundaries() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), configuration: config)
+        let nav = Wave2WebNavProbe()
+        webView.navigationDelegate = nav
+        webView.loadHTMLString(
+            "<html><body><p>alpha</p><p>beta</p><p>he<b>llo</b> world</p></body></html>",
+            baseURL: nil
+        )
+        try await waitUntil(timeout: .seconds(5)) { nav.didFinish }
+
+        let crossBlockLocator = Locator(
+            sourceID: "s",
+            snapshotID: "snap",
+            adapterID: HTMLAdapter.id,
+            textQuote: TextQuote(prefix: nil, exact: "alpha beta", suffix: nil)
+        )
+        _ = try await webView.evaluateJavaScript(ControlledWebPresentation.anchorScript(for: crossBlockLocator))
+        let blockSelected = try await webView.evaluateJavaScript("window.getSelection().toString()") as? String
+        XCTAssertEqual(
+            blockSelected?.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " "),
+            "alpha beta"
+        )
+
+        let inlineLocator = Locator(
+            sourceID: "s",
+            snapshotID: "snap",
+            adapterID: HTMLAdapter.id,
+            textQuote: TextQuote(prefix: nil, exact: "hello world", suffix: nil)
+        )
+        _ = try await webView.evaluateJavaScript(ControlledWebPresentation.anchorScript(for: inlineLocator))
+        let inlineSelected = try await webView.evaluateJavaScript("window.getSelection().toString()") as? String
+        XCTAssertEqual(inlineSelected, "hello world")
+    }
+#endif
+
     // MARK: - Helpers
 
     private func makeTempDir(_ name: String) throws -> URL {
@@ -713,6 +821,16 @@ final class ReaderUXWave2Tests: XCTestCase {
         XCTAssertTrue(condition(), "Timed out waiting for condition")
     }
 }
+
+#if os(macOS)
+@MainActor
+private final class Wave2WebNavProbe: NSObject, WKNavigationDelegate {
+    var didFinish = false
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        didFinish = true
+    }
+}
+#endif
 
 private final class LockedBox<Value>: @unchecked Sendable {
     private let lock = NSLock()

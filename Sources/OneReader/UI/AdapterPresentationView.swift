@@ -1494,61 +1494,81 @@ struct ControlledWebPresentation: NSViewRepresentable {
                 }
                 function findTextMatch(root, needle, prefix, suffix) {
                   if (!root || !needle) return null;
+                  const inlineTags = new Set(['A','ABBR','B','BDI','BDO','CITE','CODE','DATA','DEL','DFN','EM','FONT','I','INS','KBD','MARK','Q','RP','RT','RUBY','S','SAMP','SMALL','SPAN','STRONG','SUB','SUP','TIME','U','VAR','WBR']);
+                  function closestBlock(el) {
+                    let cur = el;
+                    while (cur && cur !== document.body && inlineTags.has(cur.tagName)) cur = cur.parentElement;
+                    return cur || document.body;
+                  }
                   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                  const nodes = [];
-                  let fullText = '';
+                  const normChars = [];
+                  const charMap = [];
+                  let prevBlock = null;
+                  let prevWasSpace = true;
                   let node;
                   while ((node = walker.nextNode())) {
                     const value = node.nodeValue || '';
                     if (!value) continue;
-                    nodes.push({ node, start: fullText.length, length: value.length });
-                    fullText += value;
+                    const block = closestBlock(node.parentElement);
+                    if (prevBlock && block !== prevBlock && !prevWasSpace && !/^\\s/.test(value)) {
+                      normChars.push(' ');
+                      charMap.push(null);
+                      prevWasSpace = true;
+                    }
+                    prevBlock = block;
+                    for (let i = 0; i < value.length; i++) {
+                      const ch = value[i];
+                      if (/\\s/.test(ch)) {
+                        if (!prevWasSpace) {
+                          normChars.push(' ');
+                          charMap.push({ node, offset: i });
+                          prevWasSpace = true;
+                        }
+                      } else {
+                        normChars.push(ch);
+                        charMap.push({ node, offset: i });
+                        prevWasSpace = false;
+                      }
+                    }
                   }
-                  if (!fullText) return null;
+                  const normalizedText = normChars.join('');
                   const norm = (s) => (s || '').replace(/\\s+/g, ' ');
+                  const normNeedle = norm(needle).trim();
+                  if (!normalizedText || !normNeedle) return null;
                   const normPrefix = prefix ? norm(prefix).trimStart() : '';
                   const normSuffix = suffix ? norm(suffix).trimEnd() : '';
                   let fallbackPos = -1;
-                  let normalizedPos = -1;
                   let chosenPos = -1;
                   let searchFrom = 0;
-                  while (searchFrom <= fullText.length - needle.length) {
-                    const pos = fullText.indexOf(needle, searchFrom);
+                  while (searchFrom <= normalizedText.length - normNeedle.length) {
+                    const pos = normalizedText.indexOf(normNeedle, searchFrom);
                     if (pos < 0) break;
                     if (fallbackPos < 0) fallbackPos = pos;
-                    const before = fullText.slice(Math.max(0, pos - 64), pos);
-                    const after = fullText.slice(pos + needle.length, pos + needle.length + 64);
-                    const prefixOK = !prefix || before.endsWith(prefix);
-                    const suffixOK = !suffix || after.startsWith(suffix);
+                    const before = normalizedText.slice(Math.max(0, pos - 64), pos);
+                    const after = normalizedText.slice(pos + normNeedle.length, pos + normNeedle.length + 64);
+                    const prefixOK = !normPrefix || before.endsWith(normPrefix);
+                    const suffixOK = !normSuffix || after.startsWith(normSuffix);
                     if (prefixOK && suffixOK) {
                       chosenPos = pos;
                       break;
                     }
-                    if (normalizedPos < 0) {
-                      const normPrefixOK = !normPrefix || norm(before).endsWith(normPrefix);
-                      const normSuffixOK = !normSuffix || norm(after).startsWith(normSuffix);
-                      if (normPrefixOK && normSuffixOK) normalizedPos = pos;
-                    }
                     searchFrom = pos + 1;
                   }
-                  const matchPos = chosenPos >= 0 ? chosenPos : (normalizedPos >= 0 ? normalizedPos : fallbackPos);
+                  const matchPos = chosenPos >= 0 ? chosenPos : fallbackPos;
                   if (matchPos < 0) return null;
-                  const matchEnd = matchPos + needle.length;
-                  let startNode = null, startOffset = 0, endNode = null, endOffset = 0;
-                  for (const entry of nodes) {
-                    const entryEnd = entry.start + entry.length;
-                    if (!startNode && matchPos >= entry.start && matchPos < entryEnd) {
-                      startNode = entry.node;
-                      startOffset = matchPos - entry.start;
-                    }
-                    if (matchEnd > entry.start && matchEnd <= entryEnd) {
-                      endNode = entry.node;
-                      endOffset = matchEnd - entry.start;
-                      break;
-                    }
-                  }
-                  if (!startNode || !endNode) return null;
-                  return { startNode, startOffset, endNode, endOffset };
+                  let startIdx = matchPos;
+                  let endIdx = matchPos + normNeedle.length - 1;
+                  while (startIdx <= endIdx && !charMap[startIdx]) startIdx++;
+                  while (endIdx >= startIdx && !charMap[endIdx]) endIdx--;
+                  if (startIdx > endIdx) return null;
+                  const startEntry = charMap[startIdx];
+                  const endEntry = charMap[endIdx];
+                  return {
+                    startNode: startEntry.node,
+                    startOffset: startEntry.offset,
+                    endNode: endEntry.node,
+                    endOffset: endEntry.offset + 1
+                  };
                 }
                 let textMatch = findTextMatch(target || document.body, quote, quotePrefix, quoteSuffix);
                 if (!textMatch && target) textMatch = findTextMatch(document.body, quote, quotePrefix, quoteSuffix);
