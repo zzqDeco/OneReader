@@ -1,6 +1,10 @@
 # v0.6.0 Reader UX, Native Agent Driver & Bilingual Reading Release
 
-Status: Delivered
+Status: Superseded
+
+Superseded by: [v0.6.1 release](release-v0.6.1.plan.md) (`0.6.1 (11)`, `release/v0.6.1`)
+
+Note: Immutable archive ref `release/v0.6.0` (`487d8a3`) halted during hosted Xcode 26.6 iOS Simulator validation ([Run #50797451290](https://github.com/zzqDeco/OneReader/actions/runs/50797451290)) before creating any `v0.6.0` tag or GitHub Release after exposing a SwiftUI 26 `GraphHost.invalidate()` Swift runtime exclusivity crash during synchronous dismantle position publication. Per immutable-archive rules, `release/v0.6.0` remains untouched; the fix landed on `main` and shipped as **`v0.6.1 (11)`**.
 
 Branch: `chore/prepare-release-v0.6.0` → `main` → immutable archive `release/v0.6.0`
 

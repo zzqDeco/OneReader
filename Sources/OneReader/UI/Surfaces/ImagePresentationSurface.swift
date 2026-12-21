@@ -225,7 +225,7 @@ private struct NativeZoomImage: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
-        coordinator.capture()
+        coordinator.captureForDismantle()
         coordinator.stop()
     }
 
@@ -331,6 +331,14 @@ private struct NativeZoomImage: NSViewRepresentable {
 
         func capture() {
             if let update = update() { parent.onPosition(update) }
+        }
+
+        func captureForDismantle() {
+            guard let update = update() else { return }
+            let onPosition = parent.onPosition
+            Task { @MainActor in
+                onPosition(update)
+            }
         }
 
         @objc private func changed() {
@@ -506,7 +514,7 @@ private struct NativeZoomImage: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ scroll: UIScrollView, coordinator: Coordinator) {
-        coordinator.capture()
+        coordinator.captureForDismantle()
         coordinator.stop()
     }
 
@@ -622,6 +630,14 @@ private struct NativeZoomImage: UIViewRepresentable {
 
         func capture() {
             if let update = update() { parent.onPosition(update) }
+        }
+
+        func captureForDismantle() {
+            guard let update = update() else { return }
+            let onPosition = parent.onPosition
+            Task { @MainActor in
+                onPosition(update)
+            }
         }
 
         @objc private func requested(_ notification: Notification) {

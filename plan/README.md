@@ -17,7 +17,8 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 
 | Document | Purpose | Status |
 | --- | --- | --- |
-| [v0.6.0 release](release-v0.6.0.plan.md) | Version 0.6.0 (10) milestone release preparation across Waves 1–6 (#43–#48), physical iPhone acceptance, and immutable `release/v0.6.0` archive publication | Delivered |
+| [v0.6.1 release](release-v0.6.1.plan.md) | Version 0.6.1 (11) milestone release across Waves 1–6 (#43–#48), SwiftUI 26 dismantle exclusivity fix, physical iPhone acceptance, and immutable `release/v0.6.1` publication | Delivered |
+| [v0.6.0 release](release-v0.6.0.plan.md) | Unpublished `0.6.0 (10)` candidate halted in hosted iOS Simulator Release validation before tagging; superseded by `v0.6.1 (11)` | Superseded |
 | [Post-v0.5.1 UX and debt roadmap](reader-ux-and-debt-roadmap.plan.md) | Six-wave post-v0.5.1 reader UX, highlight, typography, debt-paydown, Ollama removal, and bilingual-launch roadmap | Delivered |
 | [v0.5.1 release](release-v0.5.1.plan.md) | Version 0.5.1 (9) maintenance release preparation, macOS/simulator validation, and immutable `release/v0.5.1` archive publication | Delivered |
 | [P0 audit remediation](p0-audit-remediation.plan.md) | Fix high-severity correctness, overly defensive network/adapter/agent, packaging, and privacy-redaction findings from the post-v0.5.0 audit | Delivered |
