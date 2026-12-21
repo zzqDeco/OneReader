@@ -1,10 +1,12 @@
 # `Sources/OneReader/UI/AdapterPresentationView.swift`
 
-Owns platform-neutral presentation-surface registration, content loading, and
-the macOS native bridges for PDFKit, selectable Markdown/text/code, sanitized
-WebKit, and Quick Look. The iOS/UIKit representables live in the adjacent
-`AdapterPresentationView+iOS.swift`; both consume the same descriptors,
-sanitizer, resource scheme handler, and Locators.
+Owns platform-neutral presentation-surface registration (`PresentationRegistry`),
+viewport sizing helpers (`ReaderViewportSizing`), shared PDF geometry parsing
+(`PDFPageRectAnchor`), and the cross-platform `AdapterPresentationView` router.
+The native platform bridges live under `Sources/OneReader/UI/Surfaces/`
+(`WebPresentationSurface`, `PDFPresentationSurface`, `TextPresentationSurface`,
+`ImagePresentationSurface`, and `QuickLookPresentationSurface`); see
+[Presentation surfaces](Surfaces/PresentationSurfaces.swift.md).
 
 WebKit is non-persistent and has JavaScript disabled. Managed resources are
 served through a read-only custom scheme rooted at one snapshot directory;

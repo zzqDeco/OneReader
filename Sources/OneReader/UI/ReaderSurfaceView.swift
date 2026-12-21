@@ -13,6 +13,7 @@ struct ReaderSurfaceView: View {
     @State private var pdfZoomRequestToken: UUID?
     @State private var pdfZoomFactor = 1.0
     @State private var isAppearancePresented = false
+    @State private var pendingBilingualAfterAppearanceDismiss = false
 
     let onShowNavigation: (() -> Void)?
     let onShowAssistance: (() -> Void)?
@@ -90,12 +91,22 @@ struct ReaderSurfaceView: View {
             isPresented: Binding(
                 get: { usesCompactLayout && isAppearancePresented },
                 set: { isAppearancePresented = $0 }
-            )
+            ),
+            onDismiss: {
+                if pendingBilingualAfterAppearanceDismiss {
+                    pendingBilingualAfterAppearanceDismiss = false
+                    model.openBilingualReading(useSelection: false)
+                }
+            }
         ) {
             NavigationStack {
                 ReaderAppearancePanel(
                     showsLineWidth: false,
-                    showsTypography: supportsProseTypography
+                    showsTypography: supportsProseTypography,
+                    onOpenBilingualReading: {
+                        pendingBilingualAfterAppearanceDismiss = true
+                        isAppearancePresented = false
+                    }
                 )
                 .environmentObject(model)
                 .navigationTitle("阅读外观")
@@ -236,7 +247,11 @@ struct ReaderSurfaceView: View {
             ) {
                 ReaderAppearancePanel(
                     showsLineWidth: true,
-                    showsTypography: supportsProseTypography
+                    showsTypography: supportsProseTypography,
+                    onOpenBilingualReading: {
+                        isAppearancePresented = false
+                        model.openBilingualReading(useSelection: false)
+                    }
                 )
                 .environmentObject(model)
                 .frame(width: 320)
@@ -335,6 +350,28 @@ struct ReaderSurfaceView: View {
     }
 
     private func contextualSelectionBar(for selection: ReaderSelection) -> some View {
+        ViewThatFits(in: .horizontal) {
+            contextualSelectionBarActions(for: selection)
+            ScrollView(.horizontal, showsIndicators: false) {
+                contextualSelectionBarActions(for: selection)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            EditorialPalette.raised,
+            in: RoundedRectangle(cornerRadius: EditorialPalette.panelRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: EditorialPalette.panelRadius, style: .continuous)
+                .strokeBorder(.separator.opacity(0.48), lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("reader-selection-bar")
+    }
+
+    private func contextualSelectionBarActions(for selection: ReaderSelection) -> some View {
         HStack(spacing: 10) {
             if model.canCreateHighlight {
                 HStack(spacing: 6) {
@@ -399,6 +436,23 @@ struct ReaderSurfaceView: View {
             .accessibilityLabel("记笔记")
             .accessibilityIdentifier("reader-selection-note-button")
 
+            if model.canTranslateCurrentPresentation {
+                Divider()
+                    .frame(height: 14)
+
+                Button {
+                    model.openBilingualReading(useSelection: true)
+                } label: {
+                    Label("译此段", systemImage: "character.book.closed")
+                        .font(.callout.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(EditorialPalette.teal)
+                .help("在双语面板加载当前选区")
+                .accessibilityLabel("译此段")
+                .accessibilityIdentifier("reader-selection-translate-button")
+            }
+
             if model.spaceSupportsAgentEvidence {
                 Divider()
                     .frame(height: 14)
@@ -433,19 +487,6 @@ struct ReaderSurfaceView: View {
             .accessibilityLabel("清除选区")
             .accessibilityIdentifier("reader-selection-dismiss-button")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(
-            EditorialPalette.raised,
-            in: RoundedRectangle(cornerRadius: EditorialPalette.panelRadius, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: EditorialPalette.panelRadius, style: .continuous)
-                .strokeBorder(.separator.opacity(0.48), lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("reader-selection-bar")
     }
 
     private func activeHighlightBar(for highlight: Annotation) -> some View {
@@ -762,6 +803,7 @@ struct ReaderAppearancePanel: View {
     @EnvironmentObject private var model: AppModel
     let showsLineWidth: Bool
     let showsTypography: Bool
+    var onOpenBilingualReading: (() -> Void)? = nil
 
     var body: some View {
         Form {
@@ -833,11 +875,15 @@ struct ReaderAppearancePanel: View {
             if model.isBilingualReadingAvailable {
                 Section {
                     Button {
-                        model.inspectorTab = .translation
-                        model.isInspectorPresented = true
+                        if let onOpenBilingualReading {
+                            onOpenBilingualReading()
+                        } else {
+                            model.openBilingualReading(useSelection: false)
+                        }
                     } label: {
                         Label("打开双语对照", systemImage: "character.book.closed")
                     }
+                    .disabled(!model.canTranslateCurrentPresentation)
                 }
             }
         }

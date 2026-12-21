@@ -1,5 +1,9 @@
 # `Sources/OneReader/Persistence/ManagedLibrary.swift`
 
+Coordinates SQLite metadata transactions (`LibraryDatabase`), free-space policy,
+platform security-scoped bookmarks, and immutable content storage delegated to
+the `ContentBlobStore` actor (see [Content blob store](ContentBlobStore.swift.md)).
+
 Capture imports reuse the same inspector, sidecar rules, digest storage and
 transaction. An optional attempt token records the Source/Snapshot/Space IDs
 atomically with the capture job and reuses them after interruption. Captured

@@ -1,11 +1,21 @@
 # `Sources/OneReader/App/AppModel.swift`
 
-`isBilingualReadingAvailable` is a host-owned shipping decision, currently false
-after the user's 2026-10-14 deferral. It removes the translation Inspector tab
-and reading-menu entry without deleting enums, migration/cache records or
-backend regression coverage. Source text and Provider configuration cannot
-enable it. A stale programmatic translation selection renders an unavailable
-surface instead of a generation control.
+`AppModel` is organized into focused domain files within `Sources/OneReader/App/`:
+`AppModel.swift` (published state, bootstrap, Space/Source opening, sync
+reconciliation), `AppModel+ImportAndRefresh.swift` (import, refresh, removal,
+indexing), `AppModel+ReadingPositionAndAnnotations.swift` (positions,
+navigation, annotations, zoom, bilingual entrypoints),
+`AppModel+AgentAndProviders.swift` (reading plans, Agent pipeline, Provider
+profiles), plus `+Capture`, `+DeskLifecycle`, `+IntentAgent`, `+ReaderFind`,
+`+Sync`, and `+UnifiedSearch`.
+
+`isBilingualReadingAvailable` is enabled (`true`), exposing the Reading
+Assistance **双语** tab, `canTranslateCurrentPresentation` capability gating
+(`.nativeCode` and `.quickLook` remain non-translatable with explicit empty
+states), contextual selection bar `"译此段"`, `Aa` appearance panel action, and
+macOS `"阅读"` menu shortcuts (`⇧⌘B` / `⇧⌘T`). Bootstrap and Provider saves
+refresh `bilingualReading` settings without triggering automatic translation or
+network calls.
 
 The notes-center hooks initialize the shared NotesCenterModel, refresh Inspector
 annotations after edits, and resolve strict local routes. Original-snapshot

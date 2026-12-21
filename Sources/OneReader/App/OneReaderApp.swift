@@ -120,6 +120,26 @@ public struct OneReaderScene: Scene {
                 .keyboardShortcut("h", modifiers: [.command, .shift])
                 .disabled(!model.canCreateHighlight)
 
+                if model.isBilingualReadingAvailable {
+                    Divider()
+
+                    Button("双语对照") {
+                        model.openBilingualReading(useSelection: false)
+                    }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .disabled(!model.isReadingWorkspaceOpen || !model.canTranslateCurrentPresentation)
+
+                    Button("翻译所选片段") {
+                        model.openBilingualReading(useSelection: true)
+                    }
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
+                    .disabled(
+                        !model.isReadingWorkspaceOpen
+                            || !model.canTranslateCurrentPresentation
+                            || model.currentSelection == nil
+                    )
+                }
+
                 Divider()
 
                 Button("在当前材料中查找…") {

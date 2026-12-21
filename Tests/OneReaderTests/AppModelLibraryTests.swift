@@ -19,15 +19,15 @@ final class AppModelLibraryTests: XCTestCase {
         XCTAssertTrue(model.sources.isEmpty)
         XCTAssertFalse(model.isReadingWorkspaceOpen)
         XCTAssertNil(model.selectedSpaceID)
-        XCTAssertFalse(model.isBilingualReadingAvailable)
-        XCTAssertFalse(model.availableInspectorTabs.contains(.translation))
-        // Preserve enum identity and cache compatibility for the deferred code.
+        XCTAssertTrue(model.isBilingualReadingAvailable)
+        XCTAssertTrue(model.availableInspectorTabs.contains(.translation))
         XCTAssertTrue(ReaderInspectorTab.allCases.contains(.translation))
+        XCTAssertTrue(model.bilingualReading.rows.isEmpty)
         XCTAssertTrue(model.availableInspectorTabs.contains(.annotations))
     }
 
-    func testProviderConfigurationDoesNotEnableDeferredBilingualEntrypoints() async throws {
-        let root = temporaryRoot("DeferredBilingual")
+    func testProviderConfigurationUpdatesBilingualSettingsWithoutAutoExecution() async throws {
+        let root = temporaryRoot("BilingualProviderConfig")
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "OneReaderTests.\(UUID().uuidString)"))
         let model = AppModel(libraryRootURL: root, defaults: defaults,
@@ -38,9 +38,10 @@ final class AppModelLibraryTests: XCTestCase {
         // Saving metadata must not construct or invoke a model in an empty Library.
         model.saveProviderProfile(profile, secret: nil)
         try await waitUntil { model.providerProfiles.contains { $0.id == profile.id } }
-        XCTAssertFalse(model.isBilingualReadingAvailable)
-        XCTAssertFalse(model.availableInspectorTabs.contains(.translation))
-        XCTAssertTrue(ReaderInspectorTab.allCases.contains(.translation))
+        XCTAssertTrue(model.isBilingualReadingAvailable)
+        XCTAssertTrue(model.availableInspectorTabs.contains(.translation))
+        XCTAssertEqual(model.bilingualReading.settings?.providerProfileID, profile.id)
+        XCTAssertTrue(model.bilingualReading.rows.isEmpty)
         XCTAssertTrue(model.agentRuns.isEmpty)
     }
 

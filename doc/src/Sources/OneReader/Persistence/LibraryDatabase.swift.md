@@ -1,11 +1,21 @@
 # `Sources/OneReader/Persistence/LibraryDatabase.swift`
 
-Owns the GRDB `DatabasePool`, ordered migrations, WAL/foreign-key setup,
-transactional source/snapshot/Space commits, schema metadata, and legacy
-progress migration manifest. It also computes shared-content-aware removal
-plans and commits Source removal with Space detachment, annotation/history
-cleanup, graph/plan invalidation, progress reset, active-Run cancellation, and
-durable Agent-generation advancement in one transaction.
+Owns the GRDB `DatabasePool`, WAL/foreign-key setup, transactional
+source/snapshot/Space commits, schema metadata, and core row decoders, alongside
+focused sibling persistence modules:
+
+- `LibraryDatabaseMigrations.swift`: ordered schema migrations `v1`–`v17`,
+  `migrationManifest(kind:)`, and `LegacyProgressMigration`.
+- `ObservationSearchPersistence.swift`: `AdapterPlan` active-plan/OCR binding,
+  raw `Observation` writes, atomic FTS5 search staging/publication, and search
+  queries.
+- `SourceRevisionCoordinator.swift`: `ManagedRemovalPlan`, revision migration
+  batches, and the `SourceRevisionCoordinator` Agent-session refresh barrier.
+
+It also computes shared-content-aware removal plans and commits Source removal
+with Space detachment, annotation/history cleanup, graph/plan invalidation,
+progress reset, active-Run cancellation, and durable Agent-generation
+advancement in one transaction.
 
 Migration v11 and capture claims live in CapturePersistence. commitImport
 fences capture attempts and records job result IDs in the source transaction;

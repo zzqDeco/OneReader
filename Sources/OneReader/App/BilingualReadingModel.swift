@@ -79,14 +79,53 @@ final class BilingualReadingModel: ObservableObject {
         if let value = defaults?.string(forKey: "bilingual.layout").flatMap(BilingualLayout.init(rawValue:)) { layout = value }
     }
 
-    func sourceWillChange(spaceID: String, sourceID: String, snapshotID: String) {
-        let identity = spaceID + ":" + sourceID + "@" + snapshotID
+    private static func makeSourceIdentity(
+        spaceID: String,
+        sourceID: String,
+        snapshotID: String,
+        subpath: String?
+    ) -> String {
+        "\(spaceID):\(sourceID)@\(snapshotID)#\(subpath ?? "")"
+    }
+
+    func resetSession() {
+        cancel()
+        spaceID = nil
+        sourceIdentity = nil
+        lastReadLocator = nil
+        rows = []
+        pendingDisclosureRunID = nil
+        sourceLanguageSuggestion = nil
+        reloadSettings(cancelWork: false)
+        if settings != nil || profile == nil {
+            status = "当前来源尚未加载对照片段；不会自动发送原文。"
+        }
+    }
+
+    func sourceWillChange(
+        spaceID: String,
+        sourceID: String,
+        snapshotID: String,
+        subpath: String? = nil
+    ) {
+        let identity = Self.makeSourceIdentity(
+            spaceID: spaceID,
+            sourceID: sourceID,
+            snapshotID: snapshotID,
+            subpath: subpath
+        )
         guard sourceIdentity != identity else { return }
         cancel()
+        self.spaceID = spaceID
         sourceIdentity = identity
         lastReadLocator = nil
-        rows = []; settings = nil; pendingDisclosureRunID = nil
-        status = "当前来源尚未加载对照片段；不会自动发送原文。"
+        rows = []
+        pendingDisclosureRunID = nil
+        sourceLanguageSuggestion = nil
+        reloadSettings(cancelWork: false)
+        if settings != nil || profile == nil {
+            status = "当前来源尚未加载对照片段；不会自动发送原文。"
+        }
     }
 
     func providerDidChange(_ profile: ProviderProfile?) {
@@ -101,7 +140,16 @@ final class BilingualReadingModel: ObservableObject {
         cancel()
         guard let database, let coordinator else { return }
         self.spaceID = spaceID; self.profile = profile
-        sourceIdentity = spaceID + ":" + locator.sourceID + "@" + locator.snapshotID
+        let subpath = document.locator.relativePath
+            ?? document.locator.payload["href"]
+            ?? locator.relativePath
+            ?? locator.payload["href"]
+        sourceIdentity = Self.makeSourceIdentity(
+            spaceID: spaceID,
+            sourceID: locator.sourceID,
+            snapshotID: locator.snapshotID,
+            subpath: subpath
+        )
         let expected = generation
         isBusy = true; rows = []; pendingDisclosureRunID = nil
         status = "正在读取本地原文；尚未访问模型。"
