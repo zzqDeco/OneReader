@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -620,6 +623,85 @@ final class Wave6ArchitectureAndBilingualTests: XCTestCase {
         )
         XCTAssertEqual(insetOrigin.y, 648, accuracy: 0.001)
     }
+
+#if os(macOS)
+    func testHostingViewDeallocationWithDirtyTextScrollDefersPositionWithoutExclusivityTrap() async throws {
+        let root = temporaryRoot("MacDismantleExclusivity")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let paragraphs = (1...80).map { "Paragraph \($0): Verifying safe dismantle deferral without GraphHost exclusivity conflicts." }
+        let mdFile = root.appendingPathComponent("long.md")
+        try Data(paragraphs.joined(separator: "\n\n").utf8).write(to: mdFile)
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "Wave6Dismantle.\(UUID().uuidString)"))
+        let model = AppModel(
+            libraryRootURL: root.appendingPathComponent("Library"),
+            defaults: defaults,
+            secretStore: InMemoryProviderSecretStore(),
+            automaticBootstrap: false
+        )
+        await model.bootstrap()
+        model.importLocalURLs([mdFile])
+        try await waitUntil { model.presentationDocument?.surface == .nativeMarkdown }
+
+        let targetID = UUID()
+        model.activateReadingPositionCaptureTarget(targetID)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        var host: NSHostingView<AnyView>? = NSHostingView(
+            rootView: AnyView(
+                ReaderSurfaceView()
+                    .environment(\.readingPositionCaptureTargetID, targetID)
+                    .environmentObject(model)
+            )
+        )
+        window.contentView = host
+        host?.frame = window.contentLayoutRect
+        host?.needsLayout = true
+        host?.layoutSubtreeIfNeeded()
+
+        func findTextView(in view: NSView?) -> NSTextView? {
+            guard let view else { return nil }
+            if let tv = view as? NSTextView { return tv }
+            for sub in view.subviews {
+                if let found = findTextView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        try await waitUntil {
+            guard let tv = findTextView(in: host) else { return false }
+            return !tv.string.isEmpty && tv.bounds.height > 100
+        }
+        // Let initial anchor settle so dismantle runs with !textView.isApplyingAnchor.
+        try await Task.sleep(for: .milliseconds(100))
+
+        let textView = try XCTUnwrap(findTextView(in: host))
+        textView.scroll(NSPoint(x: 0, y: 360))
+        let beforeDismantleOffset = model.currentPositionLocator?.payload["startUTF16"]
+
+        // Dismantle NSHostingView synchronously while scroll position is dirty -> GraphHost.invalidate()
+        // must NOT trap on @Published mutation, and deferred Task delivers the captured position cleanly.
+        window.contentView = nil
+        host = nil
+        window.close()
+        try await waitUntil { model.currentPositionLocator?.payload["startUTF16"] != nil }
+
+        let afterDismantleOffset = model.currentPositionLocator?.payload["startUTF16"]
+        XCTAssertNotNil(afterDismantleOffset)
+        if let before = beforeDismantleOffset.flatMap(Int.init),
+           let after = afterDismantleOffset.flatMap(Int.init) {
+            XCTAssertGreaterThanOrEqual(after, before)
+        }
+    }
+#endif
 
     // MARK: - Helpers
 

@@ -243,7 +243,7 @@ final class PDFPresentationCoordinator: NSObject {
         view.pendingAnchor = nil
         view.onViewportLayout = nil
         stopZoomPublication()
-        positionObserver.captureImmediately()
+        positionObserver.captureForDismantle()
         positionObserver.stop()
     }
 

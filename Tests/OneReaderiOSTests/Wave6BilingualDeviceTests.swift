@@ -9,7 +9,7 @@ import XCTest
 final class Wave6BilingualDeviceTests: XCTestCase {
     func testUnifiedTextSurfaceMultiColorHighlightsFindAndCompactSelectionBarLightAndDark() async throws {
         let root = temporaryRoot("UnifiedTextUX")
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
         let markdownText = """
@@ -64,27 +64,26 @@ final class Wave6BilingualDeviceTests: XCTestCase {
         try await waitUntil { !model.isReaderFindSearching && model.readerFindMatches.count >= 2 }
 
         let window = makeLiveWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-        defer {
-            window.isHidden = true
-            window.rootViewController = nil
-        }
-        let host = UIHostingController(
-            rootView: WorkspaceView()
-                .environment(\.horizontalSizeClass, .compact)
-                .environmentObject(model)
+        var host: UIHostingController<AnyView>? = UIHostingController(
+            rootView: AnyView(
+                WorkspaceView()
+                    .environment(\.horizontalSizeClass, .compact)
+                    .environmentObject(model)
+            )
         )
-        host.traitOverrides.horizontalSizeClass = .compact
+        host?.traitOverrides.horizontalSizeClass = .compact
         window.rootViewController = host
         window.makeKeyAndVisible()
 
         for style in [UIUserInterfaceStyle.light, .dark] {
             window.overrideUserInterfaceStyle = style
-            host.view.frame = window.bounds
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
+            host?.view.frame = window.bounds
+            host?.view.setNeedsLayout()
+            host?.view.layoutIfNeeded()
 
             try await waitUntil {
-                guard let textView = self.findTextView(in: host.view),
+                guard let view = host?.view,
+                      let textView = self.findTextView(in: view),
                       let attr = textView.attributedText,
                       attr.length > 0 else { return false }
                 let range = (attr.string as NSString).range(of: targetText)
@@ -93,12 +92,22 @@ final class Wave6BilingualDeviceTests: XCTestCase {
             }
         }
 
+        // Dirty the text scroll offset and tear down the UIHostingController to verify
+        // GraphHost.invalidate() -> dismantleUIView does not trigger Swift exclusivity traps.
+        if let view = host?.view, let textView = findTextView(in: view) {
+            textView.setContentOffset(CGPoint(x: 0, y: 28), animated: false)
+        }
+        window.rootViewController = nil
+        host = nil
+        window.isHidden = true
+        try await Task.sleep(for: .milliseconds(100))
+
         await model.syncCoordinator?.stop()
     }
 
     func testBilingualReadingCompactSheetHandoffAndRegularWideInspectorOnDevice() async throws {
         let root = temporaryRoot("BilingualDevice")
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let repoDir = root.appendingPathComponent("repo", isDirectory: true)
         try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
 
@@ -164,30 +173,26 @@ final class Wave6BilingualDeviceTests: XCTestCase {
         // Mount in compact (390x844) and regular wide (1180x820) live windows across Paper/Sepia/Dark.
         XCTAssertEqual(WorkspaceView.inspectorColumnWidth(for: 1180, tab: .translation), 531)
         let window = makeLiveWindow(frame: CGRect(x: 0, y: 0, width: 1180, height: 820))
-        defer {
-            window.isHidden = true
-            window.rootViewController = nil
-        }
         model.inspectorTab = .translation
         model.isInspectorPresented = true
 
-        let host = UIHostingController(
+        var host: UIHostingController<AnyView>? = UIHostingController(
             rootView: AnyView(
                 WorkspaceView()
                     .environment(\.horizontalSizeClass, .regular)
                     .environmentObject(model)
             )
         )
-        host.traitOverrides.horizontalSizeClass = .regular
+        host?.traitOverrides.horizontalSizeClass = .regular
         window.rootViewController = host
         window.makeKeyAndVisible()
 
         for theme in [ReaderThemePreference.paper, .sepia, .dark] {
             model.preferences.theme = theme
             window.overrideUserInterfaceStyle = theme == .dark ? .dark : .light
-            host.view.frame = window.bounds
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
+            host?.view.frame = window.bounds
+            host?.view.setNeedsLayout()
+            host?.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(80))
         }
 
@@ -200,6 +205,15 @@ final class Wave6BilingualDeviceTests: XCTestCase {
         XCTAssertFalse(model.canTranslateCurrentPresentation)
         XCTAssertTrue(model.bilingualReading.rows.isEmpty)
         XCTAssertEqual(model.bilingualReading.settings?.providerProfileID, profile.id)
+
+        // Deterministically tear down UIHostingController & flush CA commit queue before releasing SQLite.
+        if let view = host?.view, let textView = findTextView(in: view) {
+            textView.setContentOffset(CGPoint(x: 0, y: 20), animated: false)
+        }
+        window.rootViewController = nil
+        host = nil
+        window.isHidden = true
+        try await Task.sleep(for: .milliseconds(100))
 
         // Fresh AppModel reloads v13 cached translation offline with zero network/model calls.
         await model.syncCoordinator?.stop()
@@ -231,7 +245,7 @@ final class Wave6BilingualDeviceTests: XCTestCase {
 
     func testUnifiedImageSurfaceInsetAndTopEdgeRestorationOnDevice() async throws {
         let root = temporaryRoot("UnifiedImageDevice")
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
         let imageURL = root.appendingPathComponent("scan.png")
@@ -272,11 +286,7 @@ final class Wave6BilingualDeviceTests: XCTestCase {
         )
 
         let window = makeLiveWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
-        defer {
-            window.isHidden = true
-            window.rootViewController = nil
-        }
-        let host = UIHostingController(
+        var host: UIHostingController<OCRImagePresentation>? = UIHostingController(
             rootView: OCRImagePresentation(
                 document: document,
                 revision: nil,
@@ -288,14 +298,20 @@ final class Wave6BilingualDeviceTests: XCTestCase {
         )
         window.rootViewController = host
         window.makeKeyAndVisible()
-        host.view.frame = window.bounds
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
+        host?.view.frame = window.bounds
+        host?.view.setNeedsLayout()
+        host?.view.layoutIfNeeded()
 
         try await waitUntil {
-            guard let scrollView = self.findScrollView(in: host.view) else { return false }
+            guard let view = host?.view,
+                  let scrollView = self.findScrollView(in: view) else { return false }
             return scrollView.contentSize.height > 0 && abs(scrollView.contentOffset.y - 300) < 25
         }
+
+        window.rootViewController = nil
+        host = nil
+        window.isHidden = true
+        try await Task.sleep(for: .milliseconds(80))
 
         // Verify inset headroom and malformed anchor fallback directly on iOS geometry.
         let malformed = Locator(

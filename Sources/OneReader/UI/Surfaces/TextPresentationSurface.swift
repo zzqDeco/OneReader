@@ -243,7 +243,9 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
             textView.appliedClearSelectionToken = clearSelectionToken
             let range = textView.selectedRange()
             if range.length > 0 {
+                textView.isApplyingContent = true
                 textView.setSelectedRange(NSRange(location: range.location, length: 0))
+                textView.isApplyingContent = false
             }
         }
         apply(to: textView)
@@ -252,12 +254,14 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
         if let textView = scrollView.documentView as? ReaderTextView {
             textView.pendingAnchor = nil
-            coordinator.publishPositionImmediately(from: textView)
+            coordinator.publishPositionForDismantle(from: textView)
         }
         coordinator.stopObserving()
     }
 
     private func apply(to textView: ReaderTextView) {
+        textView.isApplyingContent = true
+        defer { textView.isApplyingContent = false }
         let signature = [
             kind.rawValue,
             contentIdentity,
@@ -500,13 +504,15 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
 
         @objc private func selectionDidChange(_ notification: Notification) {
             guard let textView = notification.object as? ReaderTextView,
-                  !textView.isApplyingAnchor else { return }
+                  !textView.isApplyingAnchor,
+                  !textView.isApplyingContent else { return }
             publishSelection(from: textView)
         }
 
         @objc private func visibleBoundsDidChange(_ notification: Notification) {
             guard let textView = observedTextView,
-                  !textView.isApplyingAnchor else { return }
+                  !textView.isApplyingAnchor,
+                  !textView.isApplyingContent else { return }
             schedulePositionPublish(from: textView)
         }
 
@@ -564,6 +570,17 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
             publishPosition(from: textView)
         }
 
+        fileprivate func publishPositionForDismantle(from textView: ReaderTextView) {
+            positionPublishTask?.cancel()
+            positionPublishTask = nil
+            guard !textView.isApplyingAnchor,
+                  let update = computePositionUpdate(from: textView) else { return }
+            let onPositionChange = parent.onPositionChange
+            Task { @MainActor in
+                onPositionChange(update)
+            }
+        }
+
         private func publishSelection(from textView: NSTextView) {
             let selection = TextPresentationSupport.makeSelection(
                 renderedRange: textView.selectedRange(),
@@ -577,9 +594,23 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
         }
 
         private func publishPosition(from textView: ReaderTextView) {
+            guard let update = computePositionUpdate(from: textView) else { return }
+            parent.onPositionChange(update)
+        }
+
+        private func computePositionUpdate(from textView: ReaderTextView) -> ReadingPositionUpdate? {
             let value = textView.string as NSString
-            guard value.length > 0 else { return }
-            let visible = textView.visibleRect
+            guard value.length > 0 else { return nil }
+            let visible: NSRect = {
+                if textView.window != nil {
+                    return textView.visibleRect
+                }
+                if let clipBounds = textView.enclosingScrollView?.contentView.bounds,
+                   clipBounds.width > 0, clipBounds.height > 0 {
+                    return clipBounds
+                }
+                return textView.visibleRect
+            }()
             let point = NSPoint(
                 x: textView.textContainerOrigin.x + 2,
                 y: max(textView.textContainerOrigin.y, visible.minY + 2)
@@ -589,7 +620,7 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
             let rawRange = NSRange(location: start, length: exactLength)
             let exactRange = value.rangeOfComposedCharacterSequences(for: rawRange)
             let exact = value.substring(with: exactRange)
-            guard !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            guard !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let prefix = TextPresentationSupport.quoteContext(
                 in: value,
                 location: max(0, exactRange.location - 48),
@@ -609,10 +640,10 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
                       let anchor = MarkdownSourceMap.positionAnchor(
                           forRenderedRange: exactRange,
                           in: storage
-                      ) else { return }
+                      ) else { return nil }
                 let sourceRange = anchor.sourceRange
                 let source = parent.content as NSString
-                guard NSMaxRange(sourceRange) <= source.length else { return }
+                guard NSMaxRange(sourceRange) <= source.length else { return nil }
                 let sourceExact = source.substring(with: sourceRange)
                 let sourcePrefix = TextPresentationSupport.quoteContext(
                     in: source,
@@ -668,21 +699,19 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
                 fingerprint: locatorFingerprint
             )
             let signature = AdapterUtilities.sha256("\(locator.payload)|\(exact)|\(prefix)|\(suffix)")
-            guard signature != lastPositionSignature else { return }
+            guard signature != lastPositionSignature else { return nil }
             lastPositionSignature = signature
             let sourceLength = max(1, (parent.content as NSString).length)
             let sourceOffset = Int(payload["startUTF16"] ?? "") ?? 0
             let fraction = Double(sourceOffset) / Double(sourceLength)
             let line = Int(payload["startLine"] ?? "") ?? 1
-            parent.onPositionChange(
-                ReadingPositionUpdate(
-                    locator: locator,
-                    progressFraction: fraction,
-                    granularity: .text,
-                    displayLabel: ReadingPositionUpdate.label(
-                        for: locator,
-                        detail: "第 \(line) 行 · \(Int(fraction * 100))%"
-                    )
+            return ReadingPositionUpdate(
+                locator: locator,
+                progressFraction: fraction,
+                granularity: .text,
+                displayLabel: ReadingPositionUpdate.label(
+                    for: locator,
+                    detail: "第 \(line) 行 · \(Int(fraction * 100))%"
                 )
             )
         }
@@ -698,11 +727,22 @@ private final class ReaderTextView: NSTextView {
     var appliedClearSelectionToken: UUID?
     var onHighlightTap: ((String) -> Void)?
     var isApplyingAnchor = false
+    var isApplyingContent = false
     var pendingAnchor: ((ReaderTextView) -> Void)?
     private var anchorScheduled = false
 
     override func layout() {
         super.layout()
+        schedulePendingAnchor()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        schedulePendingAnchor()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
         schedulePendingAnchor()
     }
 
@@ -762,6 +802,7 @@ private final class ReaderTextScrollView: NSScrollView {
 
     override func layout() {
         super.layout()
+        (documentView as? ReaderTextView)?.schedulePendingAnchor()
         let width = contentSize.width
         guard width > 0,
               abs(width - lastReportedContentWidth) >= 1 else { return }
@@ -852,7 +893,7 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
 
     static func dismantleUIView(_ textView: ReaderTextView, coordinator: Coordinator) {
         textView.pendingAnchor = nil
-        coordinator.publishPositionImmediately(from: textView)
+        coordinator.publishPositionForDismantle(from: textView)
         coordinator.stopObservingCaptureRequests()
     }
 
@@ -1362,6 +1403,17 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
             publishPosition(from: textView)
         }
 
+        func publishPositionForDismantle(from textView: UITextView) {
+            positionPublishTask?.cancel()
+            positionPublishTask = nil
+            guard !isApplyingAnchor,
+                  let update = computePositionUpdate(from: textView) else { return }
+            let onPositionChange = parent.onPositionChange
+            Task { @MainActor in
+                onPositionChange(update)
+            }
+        }
+
         private func publishSelection(from textView: UITextView) {
             let selection = TextPresentationSupport.makeSelection(
                 renderedRange: textView.selectedRange,
@@ -1375,8 +1427,13 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
         }
 
         private func publishPosition(from textView: UITextView) {
+            guard let update = computePositionUpdate(from: textView) else { return }
+            parent.onPositionChange(update)
+        }
+
+        private func computePositionUpdate(from textView: UITextView) -> ReadingPositionUpdate? {
             let renderedValue = textView.attributedText.string as NSString
-            guard renderedValue.length > 0 else { return }
+            guard renderedValue.length > 0 else { return nil }
             let point = CGPoint(
                 x: max(2, textView.contentOffset.x + 2),
                 y: max(0, textView.contentOffset.y - textView.textContainerInset.top + 2)
@@ -1392,7 +1449,7 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
             )
             let raw = NSRange(location: start, length: min(96, renderedValue.length - start))
             let renderedRange = renderedValue.rangeOfComposedCharacterSequences(for: raw)
-            guard renderedRange.length > 0 else { return }
+            guard renderedRange.length > 0 else { return nil }
             var payload = parent.locator.payload
             let sourceValue = parent.content as NSString
             let sourceRange: NSRange
@@ -1400,7 +1457,7 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
                 guard let anchor = MarkdownSourceMap.positionAnchor(
                     forRenderedRange: renderedRange,
                     in: textView.attributedText
-                ) else { return }
+                ) else { return nil }
                 sourceRange = anchor.sourceRange
                 payload["renderedStartUTF16"] = String(anchor.renderedLocation)
             } else {
@@ -1412,9 +1469,9 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
             payload["positionKind"] = "textViewport"
             payload["textViewportOffsetY"] = String(Double(textView.contentOffset.y - lineRect.minY - textView.textContainerInset.top))
             payload["textViewportX"] = String(Double(textView.contentOffset.x))
-            guard NSMaxRange(sourceRange) <= sourceValue.length else { return }
+            guard NSMaxRange(sourceRange) <= sourceValue.length else { return nil }
             let exact = sourceValue.substring(with: sourceRange)
-            guard !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            guard !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             payload["startUTF16"] = String(sourceRange.location)
             payload["endUTF16"] = String(NSMaxRange(sourceRange))
             let startLine = TextPresentationSupport.lineNumber(at: sourceRange.location, in: sourceValue)
@@ -1446,20 +1503,18 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
                 fingerprint: AdapterUtilities.sha256(exact)
             )
             let signature = AdapterUtilities.sha256("\(payload)|\(exact)|\(prefix)|\(suffix)")
-            guard signature != lastPositionSignature else { return }
+            guard signature != lastPositionSignature else { return nil }
             lastPositionSignature = signature
             let sourceLength = max(1, sourceValue.length)
             let fraction = Double(sourceRange.location) / Double(sourceLength)
             let line = Int(payload["startLine"] ?? "") ?? 1
-            parent.onPositionChange(
-                ReadingPositionUpdate(
-                    locator: locator,
-                    progressFraction: fraction,
-                    granularity: .text,
-                    displayLabel: ReadingPositionUpdate.label(
-                        for: locator,
-                        detail: "第 \(line) 行 · \(Int(fraction * 100))%"
-                    )
+            return ReadingPositionUpdate(
+                locator: locator,
+                progressFraction: fraction,
+                granularity: .text,
+                displayLabel: ReadingPositionUpdate.label(
+                    for: locator,
+                    detail: "第 \(line) 行 · \(Int(fraction * 100))%"
                 )
             )
         }

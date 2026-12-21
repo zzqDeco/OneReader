@@ -13,7 +13,7 @@ Library 的“笔记中心”可跨空间查找书签、高亮和笔记，管理
 可折叠的筛选与识别设置，以及窄屏下自动堆叠的操作。继续阅读、阅读工具栏
 和笔记状态按可用宽度适配；笔记尚未载入时不冒充空结果。阅读画布和原生
 滚动、缩放行为不变；完整 macOS 与物理 iPhone 真机回归记录见
-[v0.6.0 发布说明](doc/release-v0.6.0.md) 与 [UI 优化记录](plan/native-ui-polish.plan.md)。
+[v0.6.1 发布说明](doc/release-v0.6.1.md) 与 [UI 优化记录](plan/native-ui-polish.plan.md)。
 
 The Library core, source adapters, optional Reading Agent, and reading facts are
 shared by all three platforms. SwiftUI adapts the shell to an iPhone drill-down
@@ -137,7 +137,7 @@ not publish, tag, or push anything.
 
 ## Current architecture
 
-The v0.6.0 Developer Preview unites paragraph-level bilingual reading
+The v0.6.1 Developer Preview unites paragraph-level bilingual reading
 (Issue #25), in-document Find, multi-color inline highlights, live `Aa`
 typography controls, the Progressive Evidence Desk workflow (Space/Source
 lifecycle, unified Library search, contextual selection bar, and intent-driven
@@ -145,7 +145,7 @@ Reading Agent Q&A-to-note loop powered by a native `URLSession` driver with
 5 locked dependencies), native `CKSyncEngine` CloudKit sync, local on-device
 OCR, Quick Capture & Reading Inbox, Global Notes Center with static Markdown
 export, and unified cross-platform `UI/Surfaces/`. See the
-[v0.6.0 release notes](doc/release-v0.6.0.md) for evidence, current schema
+[v0.6.1 release notes](doc/release-v0.6.1.md) for evidence, current schema
 versions (17/1/6), and distribution boundaries. Prior release notes remain
 available in [v0.5.1](doc/release-v0.5.1.md), [v0.5.0](doc/release-v0.5.0.md),
 [v0.4.0](doc/release-v0.4.0.md), [v0.3.3](doc/release-v0.3.3.md), and

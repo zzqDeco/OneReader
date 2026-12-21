@@ -1,16 +1,19 @@
-# OneReader v0.6.0 release notes
+# OneReader v0.6.1 release notes
 
-Version: **0.6.0 (10)**. Distribution: macOS Developer Preview.
-This milestone release delivers the complete six-wave post-v0.5.1 UX,
-architecture-consolidation, and technical-debt roadmap
+Version: **0.6.1 (11)**. Distribution: macOS Developer Preview.
+This milestone release is the first published `0.6.x` Developer Preview
+(superseding the unpublished `release/v0.6.0` candidate that halted in hosted
+iOS Simulator validation before tagging). It delivers the complete six-wave
+post-v0.5.1 UX, architecture-consolidation, and technical-debt roadmap
 ([PRs #43–#48](https://github.com/zzqDeco/OneReader/pulls?q=is%3Apr+is%3Amerged),
 closing [Issue #25](https://github.com/zzqDeco/OneReader/issues/25)),
 introducing paragraph-level Bilingual Reading, in-document Find, multi-color
 highlights, live typography controls, a native `URLSession` Reading Agent
 driver (slimming SwiftPM dependencies from 28 pins to 5 and removing Ollama
-support), unified cross-platform presentation surfaces, and Database Schema
-**17** (`v17-drop-redundant-observation-source-index`). See the
-[delivery plan](../plan/release-v0.6.0.plan.md) and the
+support), unified cross-platform presentation surfaces with SwiftUI 26
+dismantle-exclusivity safety, and Database Schema **17**
+(`v17-drop-redundant-observation-source-index`). See the
+[delivery plan](../plan/release-v0.6.1.plan.md) and the
 [post-v0.5.1 roadmap](../plan/reader-ux-and-debt-roadmap.plan.md).
 
 ## Highlights
@@ -64,16 +67,20 @@ support), unified cross-platform presentation surfaces, and Database Schema
   overly defensive fallbacks, and introduced forward-only Database Schema **17**
   (`v17-drop-redundant-observation-source-index`).
 
-### Unified `UI/Surfaces/` & Core Decomposition (PR #48)
+### Unified `UI/Surfaces/`, SwiftUI 26 Dismantle Safety & Core Decomposition (PR #48, v0.6.1)
 
-- **Cross-platform presentation unification**: Slimmed
-  `AdapterPresentationView.swift` to the shared registry/router and consolidated
-  macOS and iOS controllers under `Sources/OneReader/UI/Surfaces/`
+- **Cross-platform presentation unification & SwiftUI 26 teardown safety**:
+  Slimmed `AdapterPresentationView.swift` to the shared registry/router and
+  consolidated macOS and iOS controllers under `Sources/OneReader/UI/Surfaces/`
   (`WebPresentationSurface`, `PDFPresentationSurface`,
   `TextPresentationSurface`, `ImagePresentationSurface`,
-  `QuickLookPresentationSurface`), unifying cross-platform image top-edge
+  `QuickLookPresentationSurface`). Unified cross-platform image top-edge
   restoration (`ImageViewportAnchor.restoredScrollOrigin`) with malformed-anchor
-  fallback and scroll-inset headroom.
+  fallback and scroll-inset headroom. Deferred dismantle-time position
+  publication onto the next `@MainActor` turn (`captureForDismantle` /
+  `publishPositionForDismantle`) across text, PDF, and image surfaces so
+  SwiftUI 26 `GraphHost.invalidate()` teardown never hits a synchronous
+  `@Published` Swift exclusivity crash.
 - **Focused ownership boundaries**: Decomposed `AppModel`
   (`+ImportAndRefresh`, `+ReadingPositionAndAnnotations`,
   `+AgentAndProviders`) and `LibraryDatabase` (`LibraryDatabaseMigrations`,
@@ -83,23 +90,24 @@ support), unified cross-platform presentation surfaces, and Database Schema
 
 ## Evidence and compatibility
 
-- Integrated `main` (`d65c221`, PRs `#43`–`#48`) and the `0.6.0 (10)` release
-  candidate pass **553 / 553 shared tests** on macOS (`swift test`), 5-pin
-  dependency lock validation, documentation index check, Apple metadata check
-  (28 icon slots + `Info-Share.plist`), XcodeGen sync check, `release/v0.6.0`
+- Candidate `0.6.1 (11)` passes **554 / 554 shared tests** on macOS (`swift test`,
+  including `NSHostingView` teardown exclusivity regression), 5-pin dependency
+  lock validation, documentation index check, Apple metadata check (28 icon
+  slots + `Info-Share.plist`), XcodeGen sync check, `release/v0.6.1`
   release-gate fixtures, release compilation, Sandboxed macOS `.app`
   packaging/codesign/entitlements verification (zero unexpanded `$(` in
   `Contents/Info.plist`), generic iPhone/iPad Simulator `build-for-testing`,
-  and hosted Xcode 26.6 `CI / Native validation`.
+  and hosted Xcode 26.6 `CI / Native validation` + iOS Simulator `OneReader-iOSLayoutTests`.
 - **Physical iPhone acceptance (`iPhone 18 Pro Max`, `iOS 27.2.1`)**: Executed
-  `OneReader-iOSLayoutTests` at candidate version `0.6.0 (10)` under isolated
+  `OneReader-iOSLayoutTests` at candidate version `0.6.1 (11)` under isolated
   preview bundle `io.github.zzqDeco.OneReader.ImportZoomAcceptance` (Personal
   Team empty-dict entitlements, `ONEREADER_CLOUDKIT_ENABLED=NO`; production app
-  and Library untouched): **38 / 38 passed** (0 failures, 5.16 s), including
+  and Library untouched): **38 / 38 passed** (0 failures), including
   **3 / 3 `Wave6BilingualDeviceTests`** verifying live compact/regular
   Light/Sepia/Dark windows, unified text/image surfaces, multi-color inline
   highlights, in-document Find, Bilingual Reading disclosure/offline v13 cache,
-  compact sheet dismissal handoff, and `.nativeCode` gating. `OneReader-iOSUITests`
+  compact sheet dismissal handoff, `.nativeCode` gating, and deterministic
+  `_UIHostingView` deallocation under dirty scroll offsets. `OneReader-iOSUITests`
   compiled cleanly (`build-for-testing`); on-device installation of the
   separate XCUITest runner bundle was skipped due to Apple's Personal Team
   3-installed-app device limit (last full physical XCUITest baseline: `0.4.0 (7)`,

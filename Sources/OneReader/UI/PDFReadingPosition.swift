@@ -300,6 +300,16 @@ final class PDFReadingPositionObserver: NSObject {
         publish(update)
     }
 
+    func captureForDismantle() {
+        pending?.cancel()
+        pending = nil
+        guard let update = currentUpdate() else { return }
+        let publish = self.publish
+        Task { @MainActor in
+            publish(update)
+        }
+    }
+
     private func currentUpdate() -> ReadingPositionUpdate? {
         guard !isApplyingAnchor(), let view, let base = base() else { return nil }
         return PDFViewportAnchor.capture(from: view, base: base)
