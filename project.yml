@@ -15,8 +15,8 @@ packages:
 
 settings:
   base:
-    CURRENT_PROJECT_VERSION: &current_project_version "9"
-    MARKETING_VERSION: &marketing_version "0.5.1"
+    CURRENT_PROJECT_VERSION: &current_project_version "10"
+    MARKETING_VERSION: &marketing_version "0.6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_VERSION: 6.0
     ONEREADER_IOS_BUNDLE_IDENTIFIER: io.github.zzqDeco.OneReader

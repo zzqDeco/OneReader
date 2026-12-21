@@ -20,6 +20,7 @@
 		7E711F706DE61DE4A024D81A /* CaptureStagingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2173F378D95BCDB8863E1DDE /* CaptureStagingStore.swift */; };
 		87829D4261C000A7D0B88D73 /* OneReader in Frameworks */ = {isa = PBXBuildFile; productRef = 1155E2A027D2A803661F2668 /* OneReader */; };
 		9D271553BC31B366C10E3197 /* LocalOCRDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA2DF273C7AE79DEBD1A3720 /* LocalOCRDeviceTests.swift */; };
+		9DFEC969EE65F39C0C7A8CD9 /* Wave6BilingualDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AA50E6CD0A43BF489FCA1D4 /* Wave6BilingualDeviceTests.swift */; };
 		A9B52A3CC9D98D269C0EC8D1 /* FileImportAndPDFZoomUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FF13CD63F83BEDDEE29B39D /* FileImportAndPDFZoomUITests.swift */; };
 		ADC23702128832AA7CC40F4F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 71F828313B2491EBEE250316 /* Assets.xcassets */; };
 		ADCD1BF8ADB1509C520755B4 /* OCRPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2B15D4487BA748939CB0249 /* OCRPresentationTests.swift */; };
@@ -72,6 +73,7 @@
 
 /* Begin PBXFileReference section */
 		09075E9EFCBD623AA8870117 /* CloudSyncDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncDeviceTests.swift; sourceTree = "<group>"; };
+		1AA50E6CD0A43BF489FCA1D4 /* Wave6BilingualDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Wave6BilingualDeviceTests.swift; sourceTree = "<group>"; };
 		1CCB0E0106AE71FB1BC36C14 /* InMemoryCloudSyncTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InMemoryCloudSyncTransport.swift; sourceTree = "<group>"; };
 		2173F378D95BCDB8863E1DDE /* CaptureStagingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureStagingStore.swift; sourceTree = "<group>"; };
 		22478D0908D096D22B11B2C6 /* ReaderTouchScrollUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderTouchScrollUITests.swift; sourceTree = "<group>"; };
@@ -209,6 +211,7 @@
 				5B16F9C52EC2B36DD8B3E562 /* PDFZoomControllerTests.swift */,
 				2685544E7443C5FC420EEBA6 /* ProgressiveEvidenceDeskDeviceTests.swift */,
 				F2A9FBF0456879F944C03B40 /* ReaderTextViewportTests.swift */,
+				1AA50E6CD0A43BF489FCA1D4 /* Wave6BilingualDeviceTests.swift */,
 			);
 			path = OneReaderiOSTests;
 			sourceTree = "<group>";
@@ -475,6 +478,7 @@
 				401CDDF144091281C1FD2C94 /* PDFZoomControllerTests.swift in Sources */,
 				FEB6639108E7AB9D09B527A0 /* ProgressiveEvidenceDeskDeviceTests.swift in Sources */,
 				CC528FF16A933B19B7822CC5 /* ReaderTextViewportTests.swift in Sources */,
+				9DFEC969EE65F39C0C7A8CD9 /* Wave6BilingualDeviceTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -695,7 +699,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -715,7 +719,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
 				MACOSX_DEPLOYMENT_TARGET = 26.1;
-				MARKETING_VERSION = 0.5.1;
+				MARKETING_VERSION = 0.6.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONEREADER_CAPTURE_APP_GROUP = group.io.github.zzqDeco.OneReader.capture;
@@ -786,7 +790,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -800,7 +804,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
 				MACOSX_DEPLOYMENT_TARGET = 26.1;
-				MARKETING_VERSION = 0.5.1;
+				MARKETING_VERSION = 0.6.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				ONEREADER_CAPTURE_APP_GROUP = group.io.github.zzqDeco.OneReader.capture;

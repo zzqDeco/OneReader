@@ -19,6 +19,7 @@ implementation sequencing belongs in `plan/`.
 | [Quick capture and reading inbox](capture-inbox.md) | Durable receipts, Space organization, Share Extension and recovery boundaries |
 | [CloudKit cross-device sync](cloud-sync.md) | Native `CKSyncEngine` sync, Schema v15, SHA-256 blob verification, conflict merge, and paid-team activation |
 | [Acceptance](acceptance.md) | Automated/native acceptance and scoped frame-profile evidence |
+| [v0.6.0 release notes](release-v0.6.0.md) | Bilingual reading (#25), in-document Find, multi-color highlights, live typography, native `URLSession` Agent driver (5-pin lock, Ollama removed), unified `UI/Surfaces/`, Schema v17 |
 | [v0.5.1 release notes](release-v0.5.1.md) | P0 audit remediation (Schema v16 OCR FK cascade, CloudKit sync, remote import/adapter/WebView, Agent diagnostics, expanded `Info.plist`) |
 | [v0.5.0 release notes](release-v0.5.0.md) | Native CloudKit `CKSyncEngine` cross-device sync (Schema v15), trunk-based release archive pipeline, and distribution limits |
 | [v0.4.0 release notes](release-v0.4.0.md) | Progressive Evidence Desk, local OCR, capture inbox, notes center, native UI polish, and distribution limits |
