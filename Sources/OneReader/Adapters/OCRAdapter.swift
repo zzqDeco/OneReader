@@ -91,6 +91,8 @@ struct OCRAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
     func indexContent(in context: AdapterContext, emit: @Sendable (Observation) async throws -> Void) async throws {
         let revision = try revision(context, locator: nil)
         let nodes = try await listContent(in: context, under: nil, limit: 10_000)
+        var nativePDFDocument: PDFDocument?
+        var attemptedPDFOpen = false
         for node in nodes {
             try Task.checkCancellation()
             if let page = revision.pages.first(where: { $0.pageIndex == node.order && !$0.usesNativeText }) {
@@ -98,7 +100,28 @@ struct OCRAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
                 // ordinary long scanned books. Search offsets resolve back to real spans.
                 try await emit(readFragment(in: context, at: revision.locator(page: page), maxCharacters: 1_048_576))
             } else if context.filenameExtension == "pdf" {
-                try await emit(PDFAdapter().readFragment(in: context, at: node.locator, maxCharacters: 1_048_576))
+                if !attemptedPDFOpen {
+                    attemptedPDFOpen = true
+                    nativePDFDocument = PDFDocument(url: context.managedURL)
+                }
+                guard let document = nativePDFDocument else {
+                    throw AdapterError.unsupportedContent("PDFKit 无法打开托管 Snapshot")
+                }
+                let pageIndex = node.locator.pdfPageIndex ?? node.order
+                guard (0..<document.pageCount).contains(pageIndex),
+                      let page = document.page(at: pageIndex) else {
+                    throw AdapterError.invalidLocator("PDF 页码超出范围")
+                }
+                let observation = AdapterUtilities.makeObservation(
+                    context: context,
+                    adapterID: PDFAdapter.id,
+                    locator: node.locator,
+                    mediaType: "text/plain; source=application/pdf",
+                    content: page.string ?? "",
+                    maxCharacters: 1_048_576,
+                    contentReference: context.snapshot.managedRelativePath
+                )
+                try await emit(observation)
             }
         }
     }

@@ -82,11 +82,16 @@ the bookmark in the same transaction as Source/Snapshot/Space identity; Source
 removal deletes it even though the historical Source row remains marked
 removed.
 
-Schema v14 through v16 extend the additive migration sequence without rewriting
+Schema v14 through v17 extend the additive migration sequence without rewriting
 historical sources or snapshots: v14 adds local OCR revisions, jobs, draft
 pages, and active-revision pointers (`OCRPersistence`); v15 adds native
 CloudKit sync state, outbox, tombstones, record versions, deferred envelopes,
-and blob-state tables (`SyncPersistence`); and v16 (`v16-ocr-foreign-key-cascade`
+and blob-state tables (`SyncPersistence`); v16 (`v16-ocr-foreign-key-cascade`
 in `OCRPersistence`) recreates `ocr_jobs`, `ocr_job_pages`, `ocr_revisions`, and
 `ocr_active` with `ON DELETE CASCADE` foreign keys so Source and Snapshot
-deletion never violates OCR foreign-key constraints.
+deletion never violates OCR foreign-key constraints; and v17
+(`v17-index-hygiene-and-notes-fts`) drops three redundant indexes covered by
+`UNIQUE` constraints, adds eleven missing foreign-key/query indexes, and upgrades
+`annotation_note_search` to FTS5 `trigram` tokenization. Keyed lookups
+(`fetchSource(id:)`, `fetchSnapshot(id:sourceID:)`, `fetchSpace(id:)`) avoid
+full-table scans on hot paths.

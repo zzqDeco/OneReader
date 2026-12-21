@@ -8,8 +8,10 @@ The post-copy capacity rollback clears capture result IDs and current FTS rows
 with the source transaction.
 
 Owns local file/directory inspection, streaming SHA-256 and tree digests,
-staging-copy verification, content-addressed storage, digest deduplication,
-free-space enforcement, and the source/snapshot/Space commit boundary.
+single-pass stream copy+SHA-256 staging verification for regular files,
+content-addressed storage, digest deduplication, free-space enforcement,
+safe aged sync-tombstone and orphan container maintenance GC
+(`performStorageMaintenance`), and the source/snapshot/Space commit boundary.
 
 Single Markdown/HTML files discover referenced local resources before staging.
 Only regular, non-symlink files below the selected parent are copied. Their

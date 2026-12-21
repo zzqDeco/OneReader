@@ -14,6 +14,7 @@ typealias OCRPlatformButton = UIButton
 @MainActor
 final class OCRPDFOverlayProvider: NSObject, @preconcurrency PDFPageOverlayViewProvider {
     private var signature = ""
+    private(set) var installGeneration = 0
     private var revision: OCRRevision?
     private var selectable = false
     private var selectedSpanID: String?
@@ -25,10 +26,17 @@ final class OCRPDFOverlayProvider: NSObject, @preconcurrency PDFPageOverlayViewP
     func install(in view: PDFView, revision: OCRRevision?, selectable: Bool, locator: Locator,
                  onSelection: @escaping (ReaderSelection?) -> Void) {
         self.onSelection = onSelection
-        let next = "\(revision?.id ?? ""):\(selectable):\(locator.stableID)"
+        let spanID = locator.payload["ocrSpanID"] ?? ""
+        let rectToken = (!selectable && spanID.isEmpty) ? (locator.payload["rect"] ?? "") : ""
+        let pageToken = (!selectable && spanID.isEmpty && !rectToken.isEmpty) ? String(locator.pdfPageIndex ?? -1) : ""
+        let quoteToken = (!selectable && spanID.isEmpty && !rectToken.isEmpty) ? (locator.textQuote?.exact ?? "") : ""
+        let next = "\(revision?.id ?? "")|\(selectable)|\(spanID)|\(rectToken)|\(pageToken)|\(quoteToken)"
         guard next != signature else { return }
-        signature = next; self.revision = revision; self.selectable = selectable
-        selectedSpanID = locator.payload["ocrSpanID"]
+        signature = next
+        installGeneration += 1
+        self.revision = revision
+        self.selectable = selectable
+        selectedSpanID = spanID.isEmpty ? nil : spanID
         selectedRect = PDFPageRectAnchor.parse(locator.payload["rect"])?.rect
         selectedPageIndex = locator.pdfPageIndex
         selectedText = locator.textQuote?.exact ?? "识别文字"

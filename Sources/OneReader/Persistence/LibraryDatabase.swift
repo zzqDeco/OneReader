@@ -17,7 +17,7 @@ enum LibraryDatabaseError: LocalizedError, Equatable {
 }
 
 final class LibraryDatabase: @unchecked Sendable {
-    static let schemaVersion = 16
+    static let schemaVersion = 17
     static let adapterSchemaVersion = 1
     static let agentRuntimeSchemaVersion = 6
 
@@ -97,6 +97,18 @@ final class LibraryDatabase: @unchecked Sendable {
         }
     }
 
+    func fetchSource(id: String, includeRemoved: Bool = false) throws -> Source? {
+        try pool.read { db in
+            let sql = includeRemoved
+                ? "SELECT * FROM sources WHERE id = ? LIMIT 1"
+                : "SELECT * FROM sources WHERE id = ? AND managed_state != 'removed' LIMIT 1"
+            guard let row = try Row.fetchOne(db, sql: sql, arguments: [id]) else {
+                return nil
+            }
+            return try Self.decodeSource(row)
+        }
+    }
+
     func fetchSpaces() throws -> [ReadingSpace] {
         try pool.read { db in
             let rows = try Row.fetchAll(
@@ -104,6 +116,19 @@ final class LibraryDatabase: @unchecked Sendable {
                 sql: "SELECT * FROM reading_spaces ORDER BY updated_at DESC, id"
             )
             return rows.map(Self.decodeSpace)
+        }
+    }
+
+    func fetchSpace(id: String) throws -> ReadingSpace? {
+        try pool.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM reading_spaces WHERE id = ? LIMIT 1",
+                arguments: [id]
+            ) else {
+                return nil
+            }
+            return Self.decodeSpace(row)
         }
     }
 
@@ -123,6 +148,26 @@ final class LibraryDatabase: @unchecked Sendable {
                 )
             }
             return try rows.map(Self.decodeSnapshot)
+        }
+    }
+
+    func fetchSnapshot(id: String, sourceID: String? = nil) throws -> SourceSnapshot? {
+        try pool.read { db in
+            let row: Row?
+            if let sourceID {
+                row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT * FROM snapshots WHERE id = ? AND source_id = ? LIMIT 1",
+                    arguments: [id, sourceID]
+                )
+            } else {
+                row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT * FROM snapshots WHERE id = ? LIMIT 1",
+                    arguments: [id]
+                )
+            }
+            return try row.map(Self.decodeSnapshot)
         }
     }
 
@@ -1615,7 +1660,68 @@ final class LibraryDatabase: @unchecked Sendable {
         registerOCRMigration(&migrator)
         registerCloudSyncMigration(&migrator)
         registerOCRForeignKeyCascadeMigration(&migrator)
+        registerIndexHygieneAndNotesFTSMigration(&migrator)
         return migrator
+    }
+
+    private static func registerIndexHygieneAndNotesFTSMigration(_ migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v17-index-hygiene-and-notes-fts") { db in
+            try db.execute(sql: """
+                DROP INDEX IF EXISTS agent_events_run_sequence;
+                DROP INDEX IF EXISTS agent_context_snapshots_run_sequence;
+                DROP INDEX IF EXISTS agent_model_call_metrics_run_round;
+
+                CREATE INDEX IF NOT EXISTS space_sources_by_source
+                    ON space_sources(source_id, space_id);
+                CREATE INDEX IF NOT EXISTS adapter_plans_by_snapshot
+                    ON adapter_plans(snapshot_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS adapter_plans_by_source
+                    ON adapter_plans(source_id);
+                CREATE INDEX IF NOT EXISTS reading_graphs_by_space
+                    ON reading_graphs(space_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS reading_plans_by_space
+                    ON reading_plans(space_id, graph_version);
+                CREATE INDEX IF NOT EXISTS reading_plans_by_graph
+                    ON reading_plans(graph_id);
+                CREATE INDEX IF NOT EXISTS annotations_by_snapshot
+                    ON annotations(snapshot_id);
+                CREATE INDEX IF NOT EXISTS reading_history_by_space_opened
+                    ON reading_history(space_id, opened_at DESC);
+                CREATE INDEX IF NOT EXISTS reading_history_by_source
+                    ON reading_history(source_id);
+                CREATE INDEX IF NOT EXISTS reading_history_by_snapshot
+                    ON reading_history(snapshot_id);
+                CREATE INDEX IF NOT EXISTS agent_artifacts_by_run
+                    ON agent_artifacts(run_id);
+
+                DROP TRIGGER IF EXISTS notes_annotation_insert;
+                DROP TRIGGER IF EXISTS notes_annotation_update;
+                DROP TRIGGER IF EXISTS notes_annotation_delete;
+                DROP TABLE IF EXISTS annotation_note_search;
+                CREATE VIRTUAL TABLE annotation_note_search USING fts5(
+                    annotation_id UNINDEXED,
+                    excerpt,
+                    note,
+                    tokenize = 'trigram'
+                );
+                INSERT INTO annotation_note_search(annotation_id, excerpt, note)
+                    SELECT id, coalesce(selected_text, ''), coalesce(note, '') FROM annotations;
+                CREATE TRIGGER notes_annotation_insert AFTER INSERT ON annotations BEGIN
+                    INSERT INTO annotation_note_search(annotation_id, excerpt, note)
+                        VALUES (new.id, coalesce(new.selected_text, ''), coalesce(new.note, ''));
+                END;
+                CREATE TRIGGER notes_annotation_update AFTER UPDATE ON annotations BEGIN
+                    DELETE FROM annotation_note_search WHERE annotation_id = old.id;
+                    INSERT INTO annotation_note_search(annotation_id, excerpt, note)
+                        VALUES (new.id, coalesce(new.selected_text, ''), coalesce(new.note, ''));
+                END;
+                CREATE TRIGGER notes_annotation_delete AFTER DELETE ON annotations BEGIN
+                    DELETE FROM annotation_note_search WHERE annotation_id = old.id;
+                END;
+
+                UPDATE library_metadata SET value = '17' WHERE key = 'database_schema';
+                """)
+        }
     }
 
     private static func registerMigrations(_ migrator: inout DatabaseMigrator) {

@@ -343,10 +343,21 @@ extension LibraryDatabase {
         }
         let search = query.search.trimmingCharacters(in: .whitespacesAndNewlines)
         if !search.isEmpty {
-            // Literal substring matching also covers Chinese, punctuation and 1–2
-            // character searches which unicode61 token matching alone cannot do.
-            predicates.append("a.id IN (SELECT annotation_id FROM annotation_note_search WHERE instr(lower(excerpt || char(10) || note), lower(?)) > 0)")
-            args += [search]
+            if search.unicodeScalars.count >= 3,
+               !search.contains("\n"),
+               !search.contains("\r"),
+               !search.contains("\0") {
+                // Schema v17 uses FTS5 trigram tokenization, so exact case-insensitive substring
+                // matching across English, CJK (>=3 chars), and punctuation uses the inverted index.
+                let escaped = search.replacingOccurrences(of: "\"", with: "\"\"")
+                predicates.append("a.id IN (SELECT annotation_id FROM annotation_note_search WHERE annotation_note_search MATCH ?)")
+                args += ["\"\(escaped)\""]
+            } else {
+                // Queries shorter than 3 Unicode scalars (or multi-line cross-field queries)
+                // fall back to literal substring matching over the private notes FTS table.
+                predicates.append("a.id IN (SELECT annotation_id FROM annotation_note_search WHERE instr(lower(excerpt || char(10) || note), lower(?)) > 0)")
+                args += [search]
+            }
         }
         if let onlyIDs {
             predicates.append("a.id IN (\(onlyIDs.map { _ in "?" }.joined(separator: ",")))")

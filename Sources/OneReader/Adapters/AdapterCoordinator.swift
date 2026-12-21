@@ -80,7 +80,11 @@ private actor SearchIndexWriter {
               size <= policy.maximumBytes - byteCount else {
             throw AdapterError.unsupportedContent("全文索引超过容量预算，基础阅读仍可使用")
         }
-        try checkCapacity(additionalBytes: size)
+        let crossedCapacityBucket = ((byteCount + size) / (4 * 1_024 * 1_024))
+            > (byteCount / (4 * 1_024 * 1_024))
+        if fragmentCount == 0 || fragmentCount % 64 == 0 || crossedCapacityBucket {
+            try checkCapacity(additionalBytes: size)
+        }
         try database.stageObservation(observation, title: title, generationID: generationID)
         byteCount += size
         fragmentCount += 1
@@ -410,9 +414,12 @@ actor AdapterCoordinator {
     ) async throws -> Bool {
         try await registry.index(adapterID: adapterID, in: context) { observation in
             try Task.checkCancellation()
+            let stageTitle = observation.locator.relativePath
+                ?? (observation.adapterID == PDFAdapter.id ? observation.locator.textQuote?.exact : nil)
+                ?? context.source.displayName
             try await writer.stage(
                 observation,
-                title: observation.locator.relativePath ?? context.source.displayName
+                title: stageTitle
             )
         }
     }
@@ -436,7 +443,7 @@ actor AdapterCoordinator {
                 throw AdapterError.unsupportedContent("全文索引超过 \(limit) 个内容节点上限")
             }
             let adapterID = rootNode.locator.adapterID
-            guard adapterID == PDFAdapter.id || adapterID == EPUBAdapter.id,
+            guard adapterID == EPUBAdapter.id,
                   let path = rootNode.locator.payload["path"] else {
                 expanded.append(rootNode)
                 continue
@@ -493,12 +500,10 @@ actor AdapterCoordinator {
     }
 
     private func context(sourceID: String, snapshotID: String) throws -> AdapterContext {
-        guard let source = try database.fetchSources()
-            .first(where: { $0.id == sourceID }) else {
+        guard let source = try database.fetchSource(id: sourceID) else {
             throw LibraryStorageError.missingSource(sourceID)
         }
-        guard let snapshot = try database.fetchSnapshots(sourceID: sourceID)
-            .first(where: { $0.id == snapshotID }) else {
+        guard let snapshot = try database.fetchSnapshot(id: snapshotID, sourceID: sourceID) else {
             throw AdapterError.unsupportedContent("Snapshot 不存在：\(snapshotID)")
         }
         guard let relativePath = snapshot.managedRelativePath else {

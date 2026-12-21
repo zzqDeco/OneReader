@@ -88,7 +88,18 @@ final class OCRFeatureIntegrationTests: XCTestCase {
         let migrations = try await database.pool.read { db in
             try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid")
         }
-        XCTAssertEqual(Array(migrations.suffix(6)), ["v11-capture-inbox", "v12-annotation-notes-center", "v13-bilingual-translation-cache", "v14-local-ocr", "v15-cloudkit-sync", "v16-ocr-foreign-key-cascade"])
+        XCTAssertEqual(
+            Array(migrations.suffix(7)),
+            [
+                "v11-capture-inbox",
+                "v12-annotation-notes-center",
+                "v13-bilingual-translation-cache",
+                "v14-local-ocr",
+                "v15-cloudkit-sync",
+                "v16-ocr-foreign-key-cascade",
+                "v17-index-hygiene-and-notes-fts",
+            ]
+        )
     }
 }
 

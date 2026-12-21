@@ -14,13 +14,15 @@ an OCR action that would confuse multiple child files with one snapshot's page n
 
 ## Evidence and jobs
 
-Each job binds a Source/Snapshot and selected pages. Recognition uses supported local CPU
-devices, is serial, cancellable and bounded to 45 seconds of waiting per page. A stalled
+Each job binds a Source/Snapshot and selected pages. Recognition uses Apple Vision's
+available local compute devices (Neural Engine, GPU, or CPU), is serial, cancellable and bounded to 45 seconds of waiting per page via a cancellable timer task. A stalled
 framework call cannot keep the UI waiting indefinitely or create extra workers. Recognition is
 bounded to 1,000 pages per job, a 2,400-pixel raster edge and a 100-million-pixel image input.
 There must be at least 2 GiB available capacity. An immutable revision may contain at most
 32 MiB of encoded results. A malformed or unrecognized page is reported as failed rather than
-counted as recognized. Native PDF text is preferred unless the user explicitly replaces it.
+counted as recognized. Native PDF text is preferred unless the user explicitly replaces it and
+is checked before full-page bitmap rasterization so native-text PDF pages avoid unnecessary
+rendering work.
 
 Completed page records commit independently. Cancellation publishes only validated completed
 pages; restart marks unfinished jobs interrupted, and resume is explicit. Publication checks

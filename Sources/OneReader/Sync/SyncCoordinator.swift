@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 extension Notification.Name {
     static let oneReaderDidReceiveCloudKitPush = Notification.Name(
@@ -7,6 +8,11 @@ extension Notification.Name {
 }
 
 actor SyncCoordinator {
+    private static let logger = Logger(
+        subsystem: "io.github.zzqDeco.OneReader",
+        category: "SyncCoordinator"
+    )
+
     let database: LibraryDatabase
     let configuration: SyncConfiguration
     private let mergeEngine: SyncMergeEngine
@@ -66,7 +72,16 @@ actor SyncCoordinator {
         let entryGeneration = lifecycleGeneration
         availability = await transport.checkAvailability()
         guard lifecycleGeneration == entryGeneration else { return }
-        let enabled = (try? database.isCloudSyncEnabled()) ?? false
+        let enabled: Bool
+        do {
+            enabled = try database.isCloudSyncEnabled()
+        } catch {
+            let message = "无法读取同步开关状态：\(error.localizedDescription)"
+            Self.logger.error("\(message, privacy: .public)")
+            phase = .error(message: message, retryable: true)
+            await publishStatus()
+            return
+        }
 
         if !enabled {
             phase = .disabled
@@ -132,7 +147,7 @@ actor SyncCoordinator {
         }
 
         guard lifecycleGeneration == entryGeneration,
-              ((try? database.isCloudSyncEnabled()) ?? false) else {
+              readSyncEnabled(context: "setEnabled") else {
             return
         }
 
@@ -146,8 +161,7 @@ actor SyncCoordinator {
     }
 
     func handleLocalMutation() async {
-        let enabled = (try? database.isCloudSyncEnabled()) ?? false
-        guard enabled else { return }
+        guard readSyncEnabled(context: "handleLocalMutation") else { return }
 
         await publishStatus()
         guard availability.isUsable else { return }
@@ -169,7 +183,16 @@ actor SyncCoordinator {
         let entryGeneration = lifecycleGeneration
         availability = await transport.checkAvailability()
         guard lifecycleGeneration == entryGeneration else { return }
-        let enabled = (try? database.isCloudSyncEnabled()) ?? false
+        let enabled: Bool
+        do {
+            enabled = try database.isCloudSyncEnabled()
+        } catch {
+            let message = "无法读取同步开关状态：\(error.localizedDescription)"
+            Self.logger.error("\(message, privacy: .public)")
+            phase = .error(message: message, retryable: true)
+            await publishStatus()
+            return
+        }
         guard enabled else {
             phase = .disabled
             await publishStatus()
@@ -195,8 +218,9 @@ actor SyncCoordinator {
     }
 
     func handleRemotePushNotification() async {
-        let enabled = (try? database.isCloudSyncEnabled()) ?? false
-        guard enabled, availability.isUsable, isTransportStarted else { return }
+        guard readSyncEnabled(context: "handleRemotePushNotification"),
+              availability.isUsable,
+              isTransportStarted else { return }
         await syncNow()
     }
 
@@ -204,7 +228,17 @@ actor SyncCoordinator {
         let entryGeneration = lifecycleGeneration
         availability = await transport.checkAvailability()
         guard lifecycleGeneration == entryGeneration else { return }
-        let enabled = (try? database.isCloudSyncEnabled()) ?? false
+        let enabled: Bool
+        do {
+            enabled = try database.isCloudSyncEnabled()
+        } catch {
+            let message = "无法读取同步开关状态：\(error.localizedDescription)"
+            Self.logger.error("\(message, privacy: .public)")
+            persistLastSyncError(message)
+            phase = .error(message: message, retryable: true)
+            await publishStatus()
+            return
+        }
         guard enabled else {
             phase = .disabled
             await publishStatus()
@@ -232,7 +266,7 @@ actor SyncCoordinator {
         repeat {
             needsFollowUpSync = false
             guard lifecycleGeneration == runGeneration,
-                  ((try? database.isCloudSyncEnabled()) ?? false),
+                  readSyncEnabled(context: "syncNow.loop"),
                   isTransportStarted else {
                 break
             }
@@ -258,20 +292,30 @@ actor SyncCoordinator {
                 activeSyncTask = nil
             }
 
-            guard lifecycleGeneration == runGeneration,
-                  ((try? database.isCloudSyncEnabled()) ?? false),
-                  isTransportStarted else {
-                if !((try? database.isCloudSyncEnabled()) ?? false) {
-                    phase = .disabled
-                    await publishStatus()
-                }
+            guard lifecycleGeneration == runGeneration, isTransportStarted else {
+                break
+            }
+            let stillEnabled: Bool
+            do {
+                stillEnabled = try database.isCloudSyncEnabled()
+            } catch {
+                let message = "同步完成后无法读取同步开关状态：\(error.localizedDescription)"
+                Self.logger.error("\(message, privacy: .public)")
+                persistLastSyncError(message)
+                phase = .error(message: message, retryable: true)
+                await publishStatus()
+                break
+            }
+            guard stillEnabled else {
+                phase = .disabled
+                await publishStatus()
                 break
             }
 
             if let runError {
-                try? database.saveLastSyncError(runError)
+                persistLastSyncError(runError)
                 phase = .error(message: runError, retryable: true)
-            } else if let lastErr = try? database.loadLastSyncError() {
+            } else if let lastErr = readLastSyncError() {
                 phase = .error(message: lastErr, retryable: true)
             } else {
                 phase = .idle
@@ -294,7 +338,7 @@ actor SyncCoordinator {
             try database.resetCloudSyncMetadataPreservingLibrary()
             try await transport.resetState()
             guard lifecycleGeneration == resetGeneration else { return }
-            let enabled = (try? database.isCloudSyncEnabled()) ?? false
+            let enabled = try database.isCloudSyncEnabled()
             if enabled {
                 _ = try database.enqueueAllLocalRecordsForSync()
                 if isTransportStarted {
@@ -320,13 +364,43 @@ actor SyncCoordinator {
     }
 
     func currentStatus() -> SyncStatusSnapshot {
-        let isEnabled = (try? database.isCloudSyncEnabled()) ?? false
-        let deviceID = (try? database.syncDeviceID()) ?? ""
-        let lastSyncedAt = try? database.loadLastSyncDate()
-        let pendingUploads = (try? database.pendingSyncChangeCount()) ?? 0
-        let blobStats = (try? database.syncBlobStats()) ?? (pendingCount: 0, syncedCount: 0, syncedBytes: 0)
-        let deferredCount = (try? database.deferredSyncRecordCount()) ?? 0
-        let lastError = try? database.loadLastSyncError()
+        let isEnabled = readSyncEnabled(context: "currentStatus")
+        let deviceID: String
+        do {
+            deviceID = try database.syncDeviceID()
+        } catch {
+            Self.logger.error("Failed to read sync device ID: \(error.localizedDescription, privacy: .public)")
+            deviceID = ""
+        }
+        let lastSyncedAt: Date?
+        do {
+            lastSyncedAt = try database.loadLastSyncDate()
+        } catch {
+            Self.logger.error("Failed to read last sync date: \(error.localizedDescription, privacy: .public)")
+            lastSyncedAt = nil
+        }
+        let pendingUploads: Int
+        do {
+            pendingUploads = try database.pendingSyncChangeCount()
+        } catch {
+            Self.logger.error("Failed to count pending sync changes: \(error.localizedDescription, privacy: .public)")
+            pendingUploads = 0
+        }
+        let blobStats: (pendingCount: Int, syncedCount: Int, syncedBytes: Int64)
+        do {
+            blobStats = try database.syncBlobStats()
+        } catch {
+            Self.logger.error("Failed to read sync blob stats: \(error.localizedDescription, privacy: .public)")
+            blobStats = (pendingCount: 0, syncedCount: 0, syncedBytes: 0)
+        }
+        let deferredCount: Int
+        do {
+            deferredCount = try database.deferredSyncRecordCount()
+        } catch {
+            Self.logger.error("Failed to count deferred sync records: \(error.localizedDescription, privacy: .public)")
+            deferredCount = 0
+        }
+        let lastError = readLastSyncError()
 
         return SyncStatusSnapshot(
             isEnabled: isEnabled,
@@ -349,13 +423,22 @@ actor SyncCoordinator {
     private func startTransportAndSync(backfillLocal: Bool) async {
         let runGeneration = lifecycleGeneration
         if backfillLocal {
-            _ = try? database.enqueueAllLocalRecordsForSync()
+            do {
+                _ = try database.enqueueAllLocalRecordsForSync()
+            } catch {
+                let message = "排队同步本地资料库失败：\(error.localizedDescription)"
+                Self.logger.error("\(message, privacy: .public)")
+                persistLastSyncError(message)
+                phase = .error(message: message, retryable: true)
+                await publishStatus()
+                return
+            }
         }
         do {
             let started = try await ensureTransportStarted()
             guard started,
                   lifecycleGeneration == runGeneration,
-                  ((try? database.isCloudSyncEnabled()) ?? false) else {
+                  readSyncEnabled(context: "startTransportAndSync.postStart") else {
                 return
             }
             await syncNow()
@@ -363,11 +446,11 @@ actor SyncCoordinator {
             return
         } catch {
             guard lifecycleGeneration == runGeneration,
-                  ((try? database.isCloudSyncEnabled()) ?? false) else {
+                  readSyncEnabled(context: "startTransportAndSync.catch") else {
                 return
             }
             let message = error.localizedDescription
-            try? database.saveLastSyncError(message)
+            persistLastSyncError(message)
             phase = availability.isUsable
                 ? .error(message: message, retryable: true)
                 : .unavailable(message)
@@ -419,8 +502,27 @@ actor SyncCoordinator {
     }
 
     private func completeTransportStart(generation: UInt64) async -> Bool {
-        guard lifecycleGeneration == generation,
-              ((try? database.isCloudSyncEnabled()) ?? false) else {
+        guard lifecycleGeneration == generation else {
+            if !isTransportStarted && startTask == nil {
+                await transport.stop()
+            }
+            return false
+        }
+        let enabled: Bool
+        do {
+            enabled = try database.isCloudSyncEnabled()
+        } catch {
+            let message = "启动同步后无法读取同步开关状态：\(error.localizedDescription)"
+            Self.logger.error("\(message, privacy: .public)")
+            persistLastSyncError(message)
+            phase = .error(message: message, retryable: true)
+            if !isTransportStarted && startTask == nil {
+                await transport.stop()
+            }
+            await publishStatus()
+            return false
+        }
+        guard enabled else {
             if !isTransportStarted && startTask == nil {
                 await transport.stop()
             }
@@ -442,7 +544,7 @@ actor SyncCoordinator {
     }
 
     private func applyRemoteBatch(_ batch: SyncRemoteBatch) async throws -> SyncApplyResult {
-        guard isTransportStarted, ((try? database.isCloudSyncEnabled()) ?? false) else {
+        guard isTransportStarted, readSyncEnabled(context: "applyRemoteBatch") else {
             return SyncApplyResult()
         }
         let result = try mergeEngine.apply(batch: batch)
@@ -457,11 +559,37 @@ actor SyncCoordinator {
     }
 
     private func handleTransportStatusEvent(_ newPhase: SyncPhase) async {
-        guard isTransportStarted, ((try? database.isCloudSyncEnabled()) ?? false) else {
+        guard isTransportStarted, readSyncEnabled(context: "handleTransportStatusEvent") else {
             return
         }
         phase = newPhase
         await publishStatus()
+    }
+
+    private func readSyncEnabled(context: String) -> Bool {
+        do {
+            return try database.isCloudSyncEnabled()
+        } catch {
+            Self.logger.error("Failed to read sync_enabled in \(context, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private func readLastSyncError() -> String? {
+        do {
+            return try database.loadLastSyncError()
+        } catch {
+            Self.logger.error("Failed to read last_error: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    private func persistLastSyncError(_ message: String?) {
+        do {
+            try database.saveLastSyncError(message)
+        } catch {
+            Self.logger.error("Failed to persist last_error: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func publishStatus() async {

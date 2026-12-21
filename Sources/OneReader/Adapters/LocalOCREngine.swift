@@ -83,7 +83,7 @@ struct VisionOCREngine: LocalOCREngine {
 #else
     private static let requestRevision = VNRecognizeTextRequestRevision3
 #endif
-    static var engineVersion: String { "apple-vision-accurate-r\(requestRevision)-cpu-v1" }
+    static var engineVersion: String { "apple-vision-accurate-r\(requestRevision)-v2" }
     var identity: String { Self.engineVersion }
     // A single queue bounds both decode memory and Vision compute across documents.
     private static let queue = DispatchQueue(label: "OneReader.LocalOCR", qos: .utility)
@@ -94,12 +94,19 @@ struct VisionOCREngine: LocalOCREngine {
             throw OCRError.engineUnavailable
         }
         let cancellation = OCRCancellation()
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard !Task.isCancelled else { return }
+            cancellation.expire()
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 cancellation.begin(continuation)
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45) { cancellation.expire() }
                 Self.queue.async {
-                    defer { Self.gate.release() }
+                    defer {
+                        timeoutTask.cancel()
+                        Self.gate.release()
+                    }
                     do {
                         try cancellation.check()
                         let result = try autoreleasepool {
@@ -111,7 +118,10 @@ struct VisionOCREngine: LocalOCREngine {
                     } catch { cancellation.finish(.failure(error)) }
                 }
             }
-        } onCancel: { cancellation.cancel() }
+        } onCancel: {
+            timeoutTask.cancel()
+            cancellation.cancel()
+        }
     }
 
     static func pageCount(context: AdapterContext) throws -> Int {
@@ -132,13 +142,22 @@ struct VisionOCREngine: LocalOCREngine {
                                       cancellation: OCRCancellation) throws -> OCRPage {
         let count = try pageCount(context: context)
         guard (0..<count).contains(pageIndex) else { throw OCRError.invalidInput("页码超出范围。") }
-        let raster = try rasterize(context: context, pageIndex: pageIndex)
         if !settings.replaceNativeText, context.filenameExtension == "pdf",
            let text = PDFDocument(url: context.managedURL)?.page(at: pageIndex)?.string,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return OCRPage(pageIndex: pageIndex, inputDigest: raster.digest, geometry: raster.geometry,
-                           spans: [], usesNativeText: true)
+            let (_, _, geometry) = try pdfPageGeometry(context: context, pageIndex: pageIndex)
+            let nativeDigest = AdapterUtilities.sha256("pdf-native:\(context.snapshot.digest):\(pageIndex)")
+            let page = OCRPage(
+                pageIndex: pageIndex,
+                inputDigest: nativeDigest,
+                geometry: geometry,
+                spans: [],
+                usesNativeText: true
+            )
+            try page.validate()
+            return page
         }
+        let raster = try rasterize(context: context, pageIndex: pageIndex)
         try cancellation.check()
         let request = VNRecognizeTextRequest()
         guard VNRecognizeTextRequest.supportedRevisions.contains(Self.requestRevision) else {
@@ -147,13 +166,11 @@ struct VisionOCREngine: LocalOCREngine {
         request.revision = Self.requestRevision
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        // Prefer predictable local background processing in both UI and headless runs.
-        // Select only CPU devices that Vision explicitly reports as supported.
-        for (stage, devices) in try request.supportedComputeStageDevices {
-            guard let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) else {
-                throw OCRError.invalidInput("此设备没有可用的本地 CPU 文字识别能力。")
-            }
-            request.setComputeDevice(cpu, for: stage)
+        // Allow Vision to select optimal Neural Engine / GPU / CPU devices while still
+        // verifying that every compute stage exposes at least one supported local device.
+        let stageDevices = try request.supportedComputeStageDevices
+        guard !stageDevices.isEmpty, stageDevices.values.allSatisfy({ !$0.isEmpty }) else {
+            throw OCRError.invalidInput("此设备没有可用的本地文字识别计算设备。")
         }
         let supported = try Set(request.supportedRecognitionLanguages())
         guard !settings.languages.isEmpty, settings.languages.allSatisfy(supported.contains) else {
@@ -190,30 +207,58 @@ struct VisionOCREngine: LocalOCREngine {
         let digest: String
     }
 
+    private static func pdfPageGeometry(
+        context: AdapterContext,
+        pageIndex: Int
+    ) throws -> (document: CGPDFDocument, page: CGPDFPage, geometry: OCRGeometry) {
+        guard let document = CGPDFDocument(context.managedURL as CFURL),
+              let page = document.page(at: pageIndex + 1) else {
+            throw OCRError.invalidInput("PDF 页面不可读。")
+        }
+        let bounds = page.getBoxRect(.cropBox)
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0,
+              bounds.width < 100_000, bounds.height < 100_000 else {
+            throw OCRError.resourceLimit
+        }
+        let rotated = page.rotationAngle % 180 != 0
+        let width = rotated ? bounds.height : bounds.width
+        let height = rotated ? bounds.width : bounds.height
+        let scale = min(3, Double(OCRSettings.maximumRasterDimension) / max(width, height))
+        let pixelWidth = max(1, Int((width * scale).rounded(.up)))
+        let pixelHeight = max(1, Int((height * scale).rounded(.up)))
+        let transform = page.getDrawingTransform(
+            .cropBox,
+            rect: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight),
+            rotate: 0,
+            preserveAspectRatio: true
+        )
+        return (
+            document,
+            page,
+            OCRGeometry(
+                bounds: bounds,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                transform: transform
+            )
+        )
+    }
+
     private static func rasterize(context: AdapterContext, pageIndex: Int) throws -> Raster {
         if context.filenameExtension == "pdf" {
-            guard let document = CGPDFDocument(context.managedURL as CFURL),
-                  let page = document.page(at: pageIndex + 1) else { throw OCRError.invalidInput("PDF 页面不可读。") }
-            let bounds = page.getBoxRect(.cropBox)
-            guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0,
-                  bounds.width < 100_000, bounds.height < 100_000 else { throw OCRError.resourceLimit }
-            let rotated = page.rotationAngle % 180 != 0
-            let width = rotated ? bounds.height : bounds.width
-            let height = rotated ? bounds.width : bounds.height
-            let scale = min(3, Double(OCRSettings.maximumRasterDimension) / max(width, height))
-            let pixelWidth = max(1, Int((width * scale).rounded(.up)))
-            let pixelHeight = max(1, Int((height * scale).rounded(.up)))
-            guard let canvas = CGContext(data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8,
+            let (document, page, geometry) = try pdfPageGeometry(context: context, pageIndex: pageIndex)
+            guard let canvas = CGContext(data: nil, width: geometry.pixelWidth, height: geometry.pixelHeight, bitsPerComponent: 8,
                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
                 throw OCRError.resourceLimit
             }
-            canvas.setFillColor(CGColor(gray: 1, alpha: 1)); canvas.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-            let transform = page.getDrawingTransform(.cropBox,
-                rect: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight), rotate: 0, preserveAspectRatio: true)
-            canvas.concatenate(transform); canvas.drawPDFPage(page)
+            canvas.setFillColor(CGColor(gray: 1, alpha: 1))
+            canvas.fill(CGRect(x: 0, y: 0, width: geometry.pixelWidth, height: geometry.pixelHeight))
+            canvas.concatenate(geometry.transform)
+            withExtendedLifetime(document) {
+                canvas.drawPDFPage(page)
+            }
             guard let image = canvas.makeImage() else { throw OCRError.resourceLimit }
-            return try makeRaster(image: image, geometry: OCRGeometry(bounds: bounds,
-                pixelWidth: pixelWidth, pixelHeight: pixelHeight, transform: transform))
+            return try makeRaster(image: image, geometry: geometry)
         }
         guard let source = CGImageSourceCreateWithURL(context.managedURL as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -249,11 +294,51 @@ actor OCRService {
         self.database = database; self.engine = engine
     }
 
+    private struct FileIntegrityStamp: Equatable {
+        let systemFileNumber: UInt64
+        let fileSize: UInt64
+        let modificationDate: Date
+
+        static func capture(at url: URL) -> FileIntegrityStamp? {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value,
+                  let modified = attributes[.modificationDate] as? Date else {
+                return nil
+            }
+            return FileIntegrityStamp(systemFileNumber: inode, fileSize: size, modificationDate: modified)
+        }
+    }
+
+    private func verifyManagedRevision(in context: AdapterContext) async throws {
+        if context.filenameExtension == "pdf" {
+            try await PDFAdapter().verifyRevision(in: context)
+        } else {
+            try await ImageAdapter().verifyRevision(in: context)
+        }
+    }
+
+    private func verifyManagedRevisionIfChanged(
+        in context: AdapterContext,
+        initialStamp: FileIntegrityStamp?
+    ) async throws {
+        if let initialStamp,
+           let currentStamp = FileIntegrityStamp.capture(at: context.managedURL),
+           currentStamp == initialStamp {
+            return
+        }
+        try await verifyManagedRevision(in: context)
+    }
+
     func run(context: AdapterContext, pages: [Int], settings: OCRSettings, resuming: OCRJob? = nil,
              progress: @Sendable (OCRJob) async -> Void) async throws -> OCRRevision? {
         let count = try VisionOCREngine.pageCount(context: context)
-        if context.filenameExtension == "pdf" { try await PDFAdapter().verifyRevision(in: context) }
-        else { try await ImageAdapter().verifyRevision(in: context) }
+        let initialStampBefore = FileIntegrityStamp.capture(at: context.managedURL)
+        try await verifyManagedRevision(in: context)
+        let initialStampAfter = FileIntegrityStamp.capture(at: context.managedURL)
+        let verifiedStamp = (initialStampBefore != nil && initialStampBefore == initialStampAfter)
+            ? initialStampAfter
+            : nil
         guard pages.allSatisfy({ (0..<count).contains($0) }) else { throw OCRError.invalidInput("页码范围无效。") }
         let values = try context.derivedRootURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         if let bytes = values.volumeAvailableCapacityForImportantUsage, bytes < 2 * 1024 * 1024 * 1024 {
@@ -287,15 +372,13 @@ actor OCRService {
                 await progress(job)
             }
             let state: OCRJobState = job.failedPages.isEmpty && job.completedPages.count == pages.count ? .completed : .partial
-            if context.filenameExtension == "pdf" { try await PDFAdapter().verifyRevision(in: context) }
-            else { try await ImageAdapter().verifyRevision(in: context) }
+            try await verifyManagedRevisionIfChanged(in: context, initialStamp: verifiedStamp)
             let result = try database.finishOCRJob(job.id, state: state)
             job.state = state; await progress(job)
             return result
         } catch is CancellationError {
             do {
-                if context.filenameExtension == "pdf" { try await PDFAdapter().verifyRevision(in: context) }
-                else { try await ImageAdapter().verifyRevision(in: context) }
+                try await verifyManagedRevisionIfChanged(in: context, initialStamp: verifiedStamp)
                 let result = try database.finishOCRJob(job.id, state: .cancelled)
                 job.state = .cancelled; await progress(job)
                 return result

@@ -1,8 +1,13 @@
 import Foundation
 import FoundationModels
+import OSLog
 import SwiftAgent
 
 final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unchecked Sendable {
+    private static let logger = Logger(
+        subsystem: "io.github.zzqDeco.OneReader",
+        category: "AppleOnDeviceModel"
+    )
     private let systemModel = FoundationModels.SystemLanguageModel.default
 
     var isAvailable: Bool {
@@ -114,10 +119,15 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(envelope) else {
-            return "{\"hostInstructions\":[],\"hostRequests\":[],\"registeredTools\":[],\"assistantState\":[],\"untrustedEvidence\":[]}"
+        do {
+            let data = try encoder.encode(envelope)
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            Self.logger.error(
+                "Failed to encode Apple on-device prompt envelope: \(error.localizedDescription, privacy: .public)"
+            )
+            return "{\"error\":\"prompt_envelope_encode_failed\"}"
         }
-        return String(decoding: data, as: UTF8.self)
     }
 
     private static func nativeOptions(
@@ -145,23 +155,44 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
             .replacingOccurrences(of: "```", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let data = normalized.data(using: .utf8),
-           let envelope = try? JSONDecoder().decode(AppleModelEnvelope.self, from: data) {
-            if envelope.type == "tool_calls", let calls = envelope.calls, !calls.isEmpty {
+           let header = try? JSONDecoder().decode(AppleModelEnvelopeHeader.self, from: data),
+           header.type == "tool_calls" || header.type == "response" {
+            let envelope: AppleModelEnvelope
+            do {
+                envelope = try JSONDecoder().decode(AppleModelEnvelope.self, from: data)
+            } catch {
+                throw ReadingAgentError.invalidStructuredOutput("apple-envelope-decode-failed")
+            }
+            if envelope.type == "tool_calls" {
+                guard let calls = envelope.calls, !calls.isEmpty else {
+                    throw ReadingAgentError.invalidStructuredOutput("apple-empty-tool-calls")
+                }
                 let converted = try calls.map { call in
                     guard allowedTools.contains(call.name) else {
                         throw ReadingAgentError.unknownTool(call.name)
                     }
-                    let argumentsData = try JSONEncoder().encode(call.arguments ?? .object([:]))
+                    let argumentsValue = call.arguments ?? .object([:])
+                    guard case .object = argumentsValue else {
+                        throw ReadingAgentError.invalidToolArguments("apple-tool-arguments-not-object")
+                    }
+                    let argumentsData = try JSONEncoder().encode(argumentsValue)
                     let argumentsJSON = String(decoding: argumentsData, as: UTF8.self)
-                    return OpenFoundationModels.Transcript.ToolCall(
-                        id: call.id ?? UUID().uuidString.lowercased(),
-                        toolName: call.name,
-                        arguments: try OpenFoundationModels.GeneratedContent(json: argumentsJSON)
-                    )
+                    do {
+                        return OpenFoundationModels.Transcript.ToolCall(
+                            id: call.id ?? UUID().uuidString.lowercased(),
+                            toolName: call.name,
+                            arguments: try OpenFoundationModels.GeneratedContent(json: argumentsJSON)
+                        )
+                    } catch {
+                        throw ReadingAgentError.invalidToolArguments("apple-tool-arguments-invalid-json")
+                    }
                 }
                 return .toolCalls(OpenFoundationModels.Transcript.ToolCalls(converted))
             }
-            if envelope.type == "response", let response = envelope.content {
+            if envelope.type == "response" {
+                guard let response = envelope.content else {
+                    throw ReadingAgentError.invalidStructuredOutput("apple-missing-response-content")
+                }
                 return .response(OpenFoundationModels.Transcript.Response(
                     assetIDs: [],
                     segments: [.text(OpenFoundationModels.Transcript.TextSegment(content: response))]
@@ -187,6 +218,10 @@ private struct ApplePromptTool: Codable {
     let name: String
     let description: String
     let parameters: String
+}
+
+private struct AppleModelEnvelopeHeader: Decodable {
+    let type: String
 }
 
 private struct AppleModelEnvelope: Codable {

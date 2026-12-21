@@ -16,7 +16,7 @@ struct PlainTextAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, Indexi
             sourceOrigins: [.localFile, .remoteURL]
         ),
         capabilities: Set(AdapterCapability.allCases),
-        limitations: ["只保证 UTF-8 文本"]
+        limitations: ["支持 UTF-8、UTF-16（含 BOM）与常见中日韩/西文编码文本"]
     )
 
     func probe(_ context: AdapterContext) async throws -> AdapterProbeMatch? {
@@ -370,6 +370,7 @@ private struct MarkdownHeadingCollector: MarkupWalker {
 
 enum TextAdapterCore {
     static let maximumTextBytes = 64 * 1_024 * 1_024
+    static let probePrefixBytes = 64 * 1_024
     static let indexChunkCharacters = 64 * 1_024
     static let indexOverlapCharacters = 512
 
@@ -385,7 +386,7 @@ enum TextAdapterCore {
             descriptor.probeRule.mediaTypes.contains($0)
         } ?? false
         guard extensionMatches || mediaMatches else { return nil }
-        _ = try loadText(context.managedURL)
+        try probeText(context.managedURL)
         let evidence = ProbeEvidence(
             id: "\(descriptor.id):text-probe",
             adapterID: descriptor.id,
@@ -397,7 +398,7 @@ enum TextAdapterCore {
             adapterID: descriptor.id,
             confidence: confidence,
             evidence: [evidence],
-            reason: "UTF-8 文本与声明格式匹配"
+            reason: "文本编码与声明格式匹配"
         )
     }
 
@@ -715,6 +716,27 @@ enum TextAdapterCore {
         return tied ? nil : best
     }
 
+    static func probeText(
+        _ url: URL,
+        maximumBytes: Int = maximumTextBytes
+    ) throws {
+        let safeLimit = max(1, maximumBytes)
+        if let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           fileSize > safeLimit {
+            throw AdapterError.textSizeLimit(limit: safeLimit, actual: Int64(fileSize))
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let prefixLimit = min(safeLimit, probePrefixBytes)
+        let raw = try handle.read(upToCount: prefixLimit + 1) ?? Data()
+        if raw.count > safeLimit {
+            throw AdapterError.textSizeLimit(limit: safeLimit, actual: Int64(raw.count))
+        }
+        let isTruncatedPrefix = raw.count > prefixLimit
+        let prefix = isTruncatedPrefix ? Data(raw.prefix(prefixLimit)) : raw
+        _ = try decodeTextData(prefix, url: url, isTruncatedPrefix: isTruncatedPrefix)
+    }
+
     static func loadText(
         _ url: URL,
         maximumBytes: Int = maximumTextBytes
@@ -728,10 +750,301 @@ enum TextAdapterCore {
                 .map(Int64.init) ?? Int64(data.count)
             throw AdapterError.textSizeLimit(limit: safeLimit, actual: size)
         }
-        guard let text = String(data: data, encoding: .utf8) else {
+        return try decodeTextData(data, url: url, isTruncatedPrefix: false)
+    }
+
+    static func decodeTextData(
+        _ data: Data,
+        url: URL,
+        isTruncatedPrefix: Bool = false
+    ) throws -> String {
+        guard !data.isEmpty else { return "" }
+
+        // 1. Explicit Unicode BOMs (must precede NUL rejection since UTF-16 naturally contains 0x00).
+        if data.count >= 3, data[data.startIndex] == 0xEF, data[data.startIndex + 1] == 0xBB, data[data.startIndex + 2] == 0xBF {
+            let body = data.dropFirst(3)
+            guard !containsDisallowedControlBytes(body) else {
+                throw AdapterError.unreadableText(url.path)
+            }
+            if let text = decodeStrict(
+                Data(body),
+                encoding: .utf8,
+                isTruncatedPrefix: isTruncatedPrefix,
+                rejectReplacementCharacter: false
+            ) {
+                return text
+            }
             throw AdapterError.unreadableText(url.path)
         }
-        return text
+        if data.count >= 2, data[data.startIndex] == 0xFF, data[data.startIndex + 1] == 0xFE {
+            if let text = decodeUTF16(Data(data.dropFirst(2)), littleEndian: true, isTruncatedPrefix: isTruncatedPrefix) {
+                return text
+            }
+            throw AdapterError.unreadableText(url.path)
+        }
+        if data.count >= 2, data[data.startIndex] == 0xFE, data[data.startIndex + 1] == 0xFF {
+            if let text = decodeUTF16(Data(data.dropFirst(2)), littleEndian: false, isTruncatedPrefix: isTruncatedPrefix) {
+                return text
+            }
+            throw AdapterError.unreadableText(url.path)
+        }
+
+        // 2. Reject binary NUL and non-text C0 control bytes.
+        guard !containsDisallowedControlBytes(data) else {
+            throw AdapterError.unreadableText(url.path)
+        }
+
+        // 3. Strict UTF-8 fast path. Swift's String(data:encoding:.utf8) returns nil on invalid
+        // byte sequences and never synthesizes U+FFFD, so literal U+FFFD characters remain valid.
+        if let utf8 = decodeStrict(
+            data,
+            encoding: .utf8,
+            isTruncatedPrefix: isTruncatedPrefix,
+            rejectReplacementCharacter: false
+        ) {
+            return utf8
+        }
+
+        // 4. Deterministic legacy CJK and Western fallbacks (GB18030 covers GBK/GB2312).
+        // Evaluate strict decodes across supported encodings and pick the highest-scoring
+        // script-coherent candidate so Shift-JIS/Big5/Windows-1252 are never misread as
+        // rare GB18030 ideographs regardless of host locale.
+        if let decoded = decodeBestLegacyEncoding(data, isTruncatedPrefix: isTruncatedPrefix) {
+            return decoded
+        }
+        throw AdapterError.unreadableText(url.path)
+    }
+
+    private enum LegacyEncodingKind: CaseIterable {
+        case gb18030
+        case big5
+        case shiftJIS
+        case windowsCP1252
+
+        var encoding: String.Encoding {
+            switch self {
+            case .gb18030:
+                String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+                ))
+            case .big5:
+                String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(CFStringEncodings.big5.rawValue)
+                ))
+            case .shiftJIS:
+                String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(CFStringEncodings.shiftJIS.rawValue)
+                ))
+            case .windowsCP1252:
+                .windowsCP1252
+            }
+        }
+    }
+
+    private static func decodeBestLegacyEncoding(
+        _ data: Data,
+        isTruncatedPrefix: Bool
+    ) -> String? {
+        let isSampled = data.count > probePrefixBytes
+        let sampleData = isSampled ? Data(data.prefix(probePrefixBytes)) : data
+        let sampleTruncated = isTruncatedPrefix || isSampled
+        var ranked: [(kind: LegacyEncodingKind, score: Int, sampleText: String)] = []
+        for kind in LegacyEncodingKind.allCases {
+            guard let decodedSample = decodeStrict(
+                sampleData,
+                encoding: kind.encoding,
+                isTruncatedPrefix: sampleTruncated,
+                rejectReplacementCharacter: true
+            ) else {
+                continue
+            }
+            let score = legacyScriptScore(
+                decoded: decodedSample,
+                rawSample: sampleData[...],
+                kind: kind
+            )
+            if score > 0 {
+                ranked.append((kind, score, decodedSample))
+            }
+        }
+        ranked.sort { $0.score > $1.score }
+        for candidate in ranked {
+            if !isSampled {
+                return candidate.sampleText
+            }
+            if let fullText = decodeStrict(
+                data,
+                encoding: candidate.kind.encoding,
+                isTruncatedPrefix: isTruncatedPrefix,
+                rejectReplacementCharacter: true
+            ) {
+                return fullText
+            }
+        }
+        return nil
+    }
+
+    private static func legacyScriptScore(
+        decoded: String,
+        rawSample: Data.SubSequence,
+        kind: LegacyEncodingKind
+    ) -> Int {
+        var score = 0
+        var nonASCIICount = 0
+        var kanaCount = 0
+        for scalar in decoded.unicodeScalars.prefix(8_192) {
+            let v = scalar.value
+            if v < 0x80 {
+                score += 1
+                continue
+            }
+            nonASCIICount += 1
+            switch v {
+            case 0x3040...0x30FF:
+                // Full-width Japanese Hiragana / Katakana strongly signals Shift-JIS.
+                kanaCount += 1
+                score += (kind == .shiftJIS) ? 8 : 2
+            case 0x3000...0x303F, 0xFF01...0xFF5E:
+                // CJK punctuation and full-width forms.
+                score += 4
+            case 0x4E00...0x9FFF:
+                // Common CJK Unified Ideographs.
+                score += 3
+            case 0xFF61...0xFF9F:
+                // Half-width Katakana usually indicates GB18030/Big5 bytes misread as Shift-JIS.
+                score -= 5
+            case 0x0080...0x009F:
+                // C1 controls should not appear in real prose.
+                score -= 8
+            case 0x00A0...0x024F, 0x2013...0x2026:
+                // Accented Latin and Windows-1252 typographic punctuation.
+                score += (kind == .windowsCP1252) ? 3 : -1
+            default:
+                score -= 2
+            }
+        }
+        if kind == .shiftJIS, nonASCIICount > 0, kanaCount == 0 {
+            // Short Western strings with Windows-1252 smart quotes (e.g. “Café”) can accidentally
+            // pair 0x93/0xE9 with adjacent ASCII letters into stray JIS Level-2 kanji; discount
+            // Shift-JIS when ASCII-adjacent bytes form isolated kanji with zero kana.
+            var asciiLetterAdjacentLeadBytes = 0
+            var index = rawSample.startIndex
+            while index < rawSample.endIndex {
+                let b = rawSample[index]
+                if (0x81...0x9F).contains(b) || (0xE0...0xFC).contains(b) {
+                    let next = rawSample.index(after: index)
+                    if next < rawSample.endIndex {
+                        let trail = rawSample[next]
+                        if (0x41...0x5A).contains(trail) || (0x61...0x7A).contains(trail) {
+                            asciiLetterAdjacentLeadBytes += 1
+                        }
+                        index = rawSample.index(after: next)
+                        continue
+                    }
+                }
+                index = rawSample.index(after: index)
+            }
+            score -= asciiLetterAdjacentLeadBytes * 3
+        } else if kind == .gb18030, nonASCIICount > 0 {
+            // Standard Simplified Chinese (GB2312/GBK common plane) uses lead bytes 0xA1..0xF7
+            // paired with 0xA1..0xFE; heavy use of 0x81..0xA0 lead bytes indicates Shift-JIS
+            // or non-GB2312 binary misdecoded into obscure GB18030 ideographs.
+            var rareLeadBytes = 0
+            var commonGBLeadBytes = 0
+            var index = rawSample.startIndex
+            while index < rawSample.endIndex {
+                let b = rawSample[index]
+                if b < 0x80 {
+                    index = rawSample.index(after: index)
+                } else {
+                    let next = rawSample.index(after: index)
+                    if next < rawSample.endIndex {
+                        let trail = rawSample[next]
+                        if (0xA1...0xF7).contains(b), (0xA1...0xFE).contains(trail) {
+                            commonGBLeadBytes += 1
+                        } else if (0x81...0xA0).contains(b) || (0x40...0x7E).contains(trail) {
+                            rareLeadBytes += 1
+                        }
+                        index = rawSample.index(after: next)
+                    } else {
+                        break
+                    }
+                }
+            }
+            score += commonGBLeadBytes * 2 - rareLeadBytes * 3
+        } else if kind == .windowsCP1252, nonASCIICount > 0 {
+            // Only penalize long contiguous high-byte runs (>= 4 bytes), which indicate CJK
+            // multi-byte text rather than short Western sequences like «é» or “Café”.
+            var excessRunBytes = 0
+            var currentRun = 0
+            for byte in rawSample {
+                if byte >= 0x80 {
+                    currentRun += 1
+                    if currentRun >= 4 {
+                        excessRunBytes += 1
+                    }
+                } else {
+                    currentRun = 0
+                }
+            }
+            score -= excessRunBytes * 4
+        }
+        return score
+    }
+
+    private static func containsDisallowedControlBytes<C: Collection>(_ bytes: C) -> Bool where C.Element == UInt8 {
+        bytes.contains { byte in
+            byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0C && byte != 0x0D && byte != 0x1B
+        }
+    }
+
+    private static func decodeStrict(
+        _ data: Data,
+        encoding: String.Encoding,
+        isTruncatedPrefix: Bool,
+        rejectReplacementCharacter: Bool = true
+    ) -> String? {
+        let maxTrim = isTruncatedPrefix ? min(3, max(0, data.count - 1)) : 0
+        for trim in 0...maxTrim {
+            let slice = trim == 0 ? data : data.dropLast(trim)
+            if let decoded = String(data: slice, encoding: encoding),
+               !decoded.unicodeScalars.contains("\0"),
+               (!rejectReplacementCharacter || !decoded.unicodeScalars.contains("\u{FFFD}")) {
+                return decoded
+            }
+        }
+        return nil
+    }
+
+    private static func decodeUTF16(
+        _ body: Data,
+        littleEndian: Bool,
+        isTruncatedPrefix: Bool
+    ) -> String? {
+        var candidate = body
+        if isTruncatedPrefix {
+            if candidate.count % 2 == 1 {
+                candidate = candidate.dropLast(1)
+            }
+            if candidate.count >= 2 {
+                let lastHi = candidate[candidate.index(candidate.endIndex, offsetBy: -2)]
+                let lastLo = candidate[candidate.index(candidate.endIndex, offsetBy: -1)]
+                let codeUnit = littleEndian
+                    ? (UInt16(lastLo) << 8) | UInt16(lastHi)
+                    : (UInt16(lastHi) << 8) | UInt16(lastLo)
+                if (0xD800...0xDBFF).contains(codeUnit) {
+                    candidate = candidate.dropLast(2)
+                }
+            }
+        } else if candidate.count % 2 == 1 {
+            return nil
+        }
+        let encoding: String.Encoding = littleEndian ? .utf16LittleEndian : .utf16BigEndian
+        guard let decoded = String(data: candidate, encoding: encoding),
+              !decoded.unicodeScalars.contains("\0") else {
+            return nil
+        }
+        return decoded
     }
 
     static func rootLocator(_ context: AdapterContext, adapterID: String) -> Locator {

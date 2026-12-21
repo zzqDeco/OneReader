@@ -426,7 +426,7 @@ final class LibraryDatabaseTests: XCTestCase {
         }
 
         let database = try LibraryDatabase(rootURL: root)
-        XCTAssertEqual(try database.schemaMetadata()["database_schema"], "16")
+        XCTAssertEqual(try database.schemaMetadata()["database_schema"], "17")
         try database.pool.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_jobs"), 1)
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM ocr_job_pages"), 1)

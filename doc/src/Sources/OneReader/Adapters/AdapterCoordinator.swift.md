@@ -1,9 +1,10 @@
 # `Sources/OneReader/Adapters/AdapterCoordinator.swift`
 
-Reconstructs managed contexts, validates selected adapters, and orchestrates
-active-plan-bound atomic search projection. Text index hooks bypass outline
-listing; directory children receive their path-scoped context. PDF/EPUB child
-nodes retain page/spine identity.
+Reconstructs managed contexts via keyed SQLite lookups, validates selected adapters, and orchestrates
+active-plan-bound atomic search projection. Text and PDF index hooks bypass per-node
+re-reads (opening each `PDFDocument` once across standalone and directory-child PDFs);
+directory children receive their path-scoped context. EPUB child
+nodes retain spine identity.
 OCR-aware preparation retries up to three times if a recognition layer changes between
 probe and transactional plan activation. Search rejects a stale OCR-bound plan, while
 explicit historical reads/resolution remain available for evidence and annotations.
