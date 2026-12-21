@@ -2,8 +2,10 @@
 
 Owns generation clocks, model/tool budgets, the cancellation-safe four-permit
 read gate, ordered Activity/transcript recording, and four-stage context
-projection. Context size uses a conservative UTF-8 byte upper bound plus
-structure overhead; it never uses bytes divided by an assumed tokenizer ratio.
+projection. Context size uses a script-aware conservative token upper bound
+(`1` token per ASCII scalar, `1.5` rounded up per BMP non-ASCII scalar, `3` per
+astral scalar, plus explicit structure overhead) rather than an unsafe
+bytes-divided-by-4 ratio or a 3x UTF-8 byte penalty on CJK prose.
 
 Projection preserves the current tail and applies digest deduplication,
 Artifact handles, completed-phase folding, and only then a model summary. The

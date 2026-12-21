@@ -1,15 +1,19 @@
 import Foundation
-import SwiftAgent
 
-@Generable
-private struct ProviderProbeArguments: Sendable {
-    @Guide(description: "The exact nonce supplied by the host")
+private struct ProviderProbeArguments: Codable, Sendable {
     let nonce: String
-}
 
-private struct ProviderProbeOutput: PromptRepresentable, Sendable {
-    let nonce: String
-    var promptRepresentation: Prompt { Prompt("provider-probe-ok:\(nonce)") }
+    static let parametersSchema: AgentJSONValue = .object([
+        "type": .string("object"),
+        "properties": .object([
+            "nonce": .object([
+                "type": .string("string"),
+                "description": .string("The exact nonce supplied by the host"),
+            ]),
+        ]),
+        "required": .array([.string("nonce")]),
+        "additionalProperties": .bool(false),
+    ])
 }
 
 private actor ProviderProbeState {
@@ -29,14 +33,17 @@ private actor ProviderProbeState {
     }
 }
 
-private struct ProviderCapabilityProbeTool: Tool {
+private struct ProviderCapabilityProbeTool: AgentTool {
     let state: ProviderProbeState
     let name = "providerCapabilityProbe"
     let description = "Connection-test-only tool. Echo the exact nonce once."
+    let parametersSchema = ProviderProbeArguments.parametersSchema
 
-    func call(arguments: ProviderProbeArguments) async throws -> ProviderProbeOutput {
+    func call(argumentsJSON: String) async throws -> String {
+        let data = Data(argumentsJSON.utf8)
+        let arguments = try JSONDecoder().decode(ProviderProbeArguments.self, from: data)
         try await state.observe(arguments.nonce)
-        return ProviderProbeOutput(nonce: arguments.nonce)
+        return "provider-probe-ok:\(arguments.nonce)"
     }
 }
 
@@ -66,18 +73,15 @@ private final class BoundedProviderProbeLanguageModel: LanguageModel,
 {
     let base: any LanguageModel
     let budget: ProviderProbeCallBudget
-    let providerKind: ProviderKind
 
     var isAvailable: Bool { base.isAvailable }
 
     init(
         base: any LanguageModel,
-        budget: ProviderProbeCallBudget,
-        providerKind: ProviderKind
+        budget: ProviderProbeCallBudget
     ) {
         self.base = base
         self.budget = budget
-        self.providerKind = providerKind
     }
 
     func supports(locale: Locale) -> Bool {
@@ -100,17 +104,12 @@ private final class BoundedProviderProbeLanguageModel: LanguageModel,
             let task = Task {
                 do {
                     try await self.budget.consumeStreamingResponse()
-                    var normalizer = ProviderStreamEntryNormalizer(
-                        providerKind: self.providerKind
-                    )
                     for try await entry in self.base.stream(
                         transcript: transcript,
                         options: options
                     ) {
                         try Task.checkCancellation()
-                        if let normalized = try normalizer.normalize(entry) {
-                            continuation.yield(normalized)
-                        }
+                        continuation.yield(entry)
                     }
                     continuation.finish()
                 } catch {
@@ -122,13 +121,29 @@ private final class BoundedProviderProbeLanguageModel: LanguageModel,
     }
 }
 
-@Generable
-private struct ProviderProbeEnvelope: Sendable {
-    @Guide(description: "The exact host nonce")
+private struct ProviderProbeEnvelope: Codable, Sendable {
     let nonce: String
-
-    @Guide(description: "The literal value ok")
     let status: String
+
+    static let responseSchema = NamedJSONSchema(
+        name: "ProviderProbeEnvelope",
+        schema: .object([
+            "type": .string("object"),
+            "properties": .object([
+                "nonce": .object([
+                    "type": .string("string"),
+                    "description": .string("The exact host nonce"),
+                ]),
+                "status": .object([
+                    "type": .string("string"),
+                    "description": .string("The literal value ok"),
+                ]),
+            ]),
+            "required": .array([.string("nonce"), .string("status")]),
+            "additionalProperties": .bool(false),
+        ]),
+        strict: true
+    )
 }
 
 struct ProviderConnectionTester: Sendable {
@@ -199,27 +214,32 @@ struct ProviderConnectionTester: Sendable {
             }
             let model = BoundedProviderProbeLanguageModel(
                 base: instance.model,
-                budget: ProviderProbeCallBudget(),
-                providerKind: profile.kind
+                budget: ProviderProbeCallBudget()
             )
             let nonce = UUID().uuidString.lowercased()
             let state = ProviderProbeState()
             let tool = ProviderCapabilityProbeTool(state: state)
-            let session = LanguageModelSession(model: model, tools: [tool]) {
-                Instructions("This is a connection and tool-capability test. Call providerCapabilityProbe exactly once with the supplied nonce, then return the requested structured response. Do not include secrets.")
-            }
-            let step = Generate<String, ProviderProbeEnvelope>(
-                session: session,
-                options: GenerationOptions(maximumResponseTokens: 256),
-                maxRetries: 0,
-                transform: { value in
-                    "Call providerCapabilityProbe with nonce \(value). Then return nonce \(value) and status ok."
-                }
-            )
+            let probeTranscript = Transcript(entries: [
+                .instructions(Transcript.Instructions(
+                    segments: [.text(Transcript.TextSegment(
+                        content: "This is a connection and tool-capability test. Call providerCapabilityProbe exactly once with the supplied nonce, then return the requested structured response. Do not include secrets."
+                    ))],
+                    toolDefinitions: [Transcript.ToolDefinition(tool: tool)]
+                )),
+            ])
             let envelope = try await withTimeout(
                 seconds: try remainingSeconds(until: deadline)
             ) {
-                try await step.run(nonce)
+                try await NativeToolLoop.runStructured(
+                    model: model,
+                    tools: [tool],
+                    initialTranscript: probeTranscript,
+                    prompt: "Call providerCapabilityProbe with nonce \(nonce). Then return nonce \(nonce) and status ok.",
+                    responseSchema: ProviderProbeEnvelope.responseSchema,
+                    outputType: ProviderProbeEnvelope.self,
+                    options: GenerationOptions(maximumResponseTokens: 256),
+                    maxIterations: 3
+                )
             }
             guard envelope.nonce == nonce, envelope.status.lowercased() == "ok" else {
                 throw ReadingAgentError.providerUnavailable("structured-probe-mismatch")
@@ -230,23 +250,16 @@ struct ProviderConnectionTester: Sendable {
             }
             capabilities.insert(.toolCalling)
 
-            let streamSession = LanguageModelSession(model: model) {
-                Instructions("Return only the word ok. Do not include reasoning.")
-            }
             let finalStreamContent = try await withTimeout(
                 seconds: try remainingSeconds(until: deadline)
             ) {
-                var finalContent: String?
-                for try await snapshot in streamSession.streamResponse(
-                    to: "ok",
-                    options: GenerationOptions(maximumResponseTokens: 32)
-                ) {
-                    guard snapshot.content.utf8.count <= 4_096 else {
-                        throw ReadingAgentError.responseBudgetExceeded(4_096)
-                    }
-                    finalContent = snapshot.content
-                }
-                return finalContent
+                try await NativeToolLoop.streamText(
+                    model: model,
+                    instructions: "Return only the word ok. Do not include reasoning.",
+                    prompt: "ok",
+                    options: GenerationOptions(maximumResponseTokens: 32),
+                    maximumAccumulatedBytes: 4_096
+                )
             }
             guard Self.matchesStreamProbeAck(finalStreamContent) else {
                 throw ReadingAgentError.providerUnavailable("stream-probe-mismatch")

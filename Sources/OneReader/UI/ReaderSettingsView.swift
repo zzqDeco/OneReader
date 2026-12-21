@@ -294,7 +294,6 @@ private extension ProviderKind {
         case .appleOnDevice: "Apple On-device"
         case .openAIResponses: "OpenAI Responses"
         case .anthropicMessages: "Anthropic Messages"
-        case .ollama: "Ollama"
         }
     }
 }

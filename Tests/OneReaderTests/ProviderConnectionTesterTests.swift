@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import SwiftAgent
 import XCTest
 @testable import OneReader
 
@@ -37,19 +36,17 @@ final class ProviderConnectionTesterTests: XCTestCase {
             allowsLoopbackHTTP: false
         ))
 
-        let remoteOllama = ProviderProfile(
-            displayName: "Remote Ollama",
-            kind: .ollama,
-            endpoint: URL(string: "https://models.example.test"),
-            modelID: "llama"
-        )
-        XCTAssertThrowsError(try ProviderPolicy.effectiveEndpoint(for: remoteOllama))
+        XCTAssertThrowsError(try ProviderPolicy.validate(
+            XCTUnwrap(URL(string: "https://models.example.test")),
+            allowsLoopbackHTTP: true,
+            requiresLoopback: true
+        ))
 
         let invalidContext = ProviderProfile(
             displayName: "Invalid context",
-            kind: .ollama,
-            endpoint: URL(string: "http://127.0.0.1:11434"),
-            modelID: "llama",
+            kind: .appleOnDevice,
+            endpoint: nil,
+            modelID: "apple-on-device",
             contextWindow: 0
         )
         XCTAssertThrowsError(try ProviderPolicy.validateProfile(invalidContext))
@@ -77,15 +74,6 @@ final class ProviderConnectionTesterTests: XCTestCase {
                     keychainReference: "keychain:claude"
                 ),
                 "claude-secret"
-            ),
-            (
-                ProviderProfile(
-                    displayName: "Ollama",
-                    kind: .ollama,
-                    endpoint: URL(string: "http://127.0.0.1:11434/api/"),
-                    modelID: "ollama-model"
-                ),
-                nil
             ),
         ]
         var scopeTokens = Set<String>()
@@ -117,21 +105,22 @@ final class ProviderConnectionTesterTests: XCTestCase {
         XCTAssertEqual(scopeTokens.count, profiles.count)
     }
 
-    func testProviderConstructionHookDoesNotModifyOtherThreadsDefaultSession() throws {
+    func testScopedSessionFactoryDoesNotModifyDefaultSessionConfiguration() throws {
         let lease = try ProviderEndpointTransport.makeLease(
             endpoint: XCTUnwrap(URL(string: "https://models.example.test/v1"))
         )
-        let entered = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
-        let finished = expectation(description: "guarded construction finished")
-        DispatchQueue.global().async {
-            _ = try? lease.construct {
-                entered.signal()
-                _ = release.wait(timeout: .now() + 2)
-            }
-            finished.fulfill()
-        }
-        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let session = try lease.makeScopedSession(timeout: 30)
+        defer { session.invalidateAndCancel() }
+
+        XCTAssertTrue(
+            session.configuration.protocolClasses?.first
+                == ProviderEndpointURLProtocol.self
+        )
+        XCTAssertNotNil(
+            session.configuration.httpAdditionalHeaders?[
+                ProviderEndpointURLProtocol.scopeTokenHeader
+            ]
+        )
 
         let ordinary = URLSessionConfiguration.default
         XCTAssertFalse(ordinary.protocolClasses?.contains {
@@ -141,27 +130,24 @@ final class ProviderConnectionTesterTests: XCTestCase {
             ordinary.httpAdditionalHeaders?[ProviderEndpointURLProtocol.scopeTokenHeader]
         )
 
-        release.signal()
-        wait(for: [finished], timeout: 2)
+        lease.invalidate()
+        XCTAssertThrowsError(try lease.makeScopedSession()) { error in
+            XCTAssertEqual(
+                error as? ReadingAgentError,
+                .providerUnavailable("transport-expired")
+            )
+        }
     }
 
     func testControlledProviderSessionRejectsScopeEscapeAndEveryRedirect() async throws {
         let server = try LoopbackRedirectServer()
         defer { server.stop() }
         let endpoint = server.baseURL.appendingPathComponent("redirect")
-        let profile = ProviderProfile(
-            displayName: "Redirect test",
-            kind: .ollama,
+        var lease: ProviderEndpointTransportLease? = try ProviderEndpointTransport.makeLease(
             endpoint: endpoint,
-            modelID: "test-model"
+            maximumResponseBytes: AgentRuntimeLimits.standard.maxTransportResponseBytes
         )
-        var instance: ProviderLanguageModelInstance? = try DefaultProviderLanguageModelFactory()
-            .makeModel(
-                profile: profile,
-                secret: nil,
-                maximumResponseBytes: AgentRuntimeLimits.standard.maxTransportResponseBytes
-            )
-        let session = try XCTUnwrap(findURLSession(in: try XCTUnwrap(instance).model))
+        let session = try XCTUnwrap(lease).makeScopedSession()
         defer { session.invalidateAndCancel() }
 
         let countBeforeEscape = server.totalRequestCount
@@ -198,7 +184,7 @@ final class ProviderConnectionTesterTests: XCTestCase {
         _ = try await ordinary.data(from: endpoint.appendingPathComponent("302"))
         XCTAssertEqual(server.destinationRequestCount, 1)
 
-        instance = nil
+        lease = nil
         let countBeforeExpiredLease = server.totalRequestCount
         do {
             _ = try await session.data(from: endpoint.appendingPathComponent("302"))
@@ -217,9 +203,7 @@ final class ProviderConnectionTesterTests: XCTestCase {
                 endpoint: server.baseURL,
                 maximumResponseBytes: 256
             )
-            let session = try lease.construct {
-                URLSession(configuration: .default)
-            }
+            let session = try lease.makeScopedSession()
             defer { session.invalidateAndCancel() }
             do {
                 if path == "oversized-http" {
@@ -249,7 +233,7 @@ final class ProviderConnectionTesterTests: XCTestCase {
             maximumResponseBytes: 256,
             maximumCumulativeResponseBytes: 256
         )
-        let session = try lease.construct { URLSession(configuration: .default) }
+        let session = try lease.makeScopedSession()
         defer { session.invalidateAndCancel() }
         let url = server.baseURL.appendingPathComponent("bounded-chunk")
 
@@ -368,7 +352,7 @@ final class ProviderConnectionTesterTests: XCTestCase {
         ))
     }
 
-    func testAnthropicCapabilityProbeNormalizesCumulativePrefixes() async throws {
+    func testAnthropicCapabilityProbeStreamsIncrementalDeltas() async throws {
         let fixture = try ProviderTestFixture()
         defer { fixture.remove() }
         let profile = ProviderProfile(
@@ -384,7 +368,7 @@ final class ProviderConnectionTesterTests: XCTestCase {
         let tester = ProviderConnectionTester(
             database: fixture.database,
             factory: StubProviderLanguageModelFactory(
-                model: ProbeLanguageModel(behavior: .cumulativeStream)
+                model: ProbeLanguageModel(behavior: .incrementalOKStream)
             )
         )
 
@@ -395,42 +379,6 @@ final class ProviderConnectionTesterTests: XCTestCase {
             result.capabilities,
             [.connection, .structuredGeneration, .toolCalling, .streaming]
         )
-    }
-
-    func testAnthropicProbeNormalizerUsesExactUTF8ForCombiningMarksAndZWJ() throws {
-        var normalizer = ProviderStreamEntryNormalizer(providerKind: .anthropicMessages)
-        let snapshots = [
-            "e",
-            "e\u{301}",
-            "e\u{301}👩",
-            "e\u{301}👩\u{200D}",
-            "e\u{301}👩\u{200D}💻",
-        ]
-        let expectedDeltas = ["e", "\u{301}", "👩", "\u{200D}", "💻"]
-
-        for (snapshot, expectedDelta) in zip(snapshots, expectedDeltas) {
-            let normalized = try XCTUnwrap(normalizer.normalize(
-                providerResponseEntry(snapshot)
-            ))
-            XCTAssertEqual(
-                Array(providerResponseText(in: normalized).utf8),
-                Array(expectedDelta.utf8)
-            )
-        }
-    }
-
-    func testAnthropicProbeNormalizerRejectsCanonicalEquivalentNonBytePrefix() throws {
-        var normalizer = ProviderStreamEntryNormalizer(providerKind: .anthropicMessages)
-        _ = try normalizer.normalize(providerResponseEntry("é"))
-
-        XCTAssertThrowsError(
-            try normalizer.normalize(providerResponseEntry("e\u{301}x"))
-        ) { error in
-            XCTAssertEqual(
-                error as? ReadingAgentError,
-                .providerUnavailable("anthropic-stream-prefix")
-            )
-        }
     }
 
     func testCapabilityProbeRejectsStreamingContentOtherThanExactOK() async throws {
@@ -763,27 +711,6 @@ final class ProviderConnectionTesterTests: XCTestCase {
 
 }
 
-private func providerResponseEntry(_ content: String) -> Transcript.Entry {
-    .response(Transcript.Response(
-        assetIDs: [],
-        segments: [.text(.init(content: content))]
-    ))
-}
-
-private func providerResponseText(in entry: Transcript.Entry) -> String {
-    guard case .response(let response) = entry else { return "" }
-    return response.segments.reduce(into: "") { result, segment in
-        switch segment {
-        case .text(let text), .reasoning(let text):
-            result += text.content
-        case .structure(let structure):
-            result += structure.content.text
-        case .image:
-            break
-        }
-    }
-}
-
 private func findURLSession(in value: Any, depth: Int = 0) -> URLSession? {
     if let session = value as? URLSession { return session }
     guard depth < 8 else { return nil }
@@ -811,8 +738,8 @@ private struct ProviderTestFixture {
     func profile(timeout: Double) -> ProviderProfile {
         ProviderProfile(
             displayName: "Fake local provider",
-            kind: .ollama,
-            endpoint: URL(string: "http://127.0.0.1:11434"),
+            kind: .appleOnDevice,
+            endpoint: nil,
             modelID: "fake-model",
             isDefault: true,
             timeoutSeconds: timeout
@@ -852,7 +779,7 @@ private struct CumulativeTransportProbeFactory: ProviderLanguageModelFactory {
             maximumResponseBytes: maximumResponseBytes,
             maximumCumulativeResponseBytes: maximumCumulativeResponseBytes
         )
-        let session = try lease.construct { URLSession(configuration: .default) }
+        let session = try lease.makeScopedSession()
         return ProviderLanguageModelInstance(
             model: NetworkedProbeLanguageModel(
                 base: ProbeLanguageModel(behavior: .success),
@@ -866,7 +793,7 @@ private struct CumulativeTransportProbeFactory: ProviderLanguageModelFactory {
 
 private enum ProbeBehavior: Sendable {
     case success
-    case cumulativeStream
+    case incrementalOKStream
     case normalizedOKStream
     case wrongStreamContent
     case slowGenerate
@@ -1004,8 +931,8 @@ private final class ProbeLanguageModel: LanguageModel, @unchecked Sendable {
                 switch self.behavior {
                 case .oversizedStream:
                     contents = [String(repeating: "x", count: 8_192)]
-                case .cumulativeStream:
-                    contents = ["o", "ok"]
+                case .incrementalOKStream:
+                    contents = ["o", "k"]
                 case .normalizedOKStream:
                     contents = ["  OK.\n"]
                 case .wrongStreamContent:

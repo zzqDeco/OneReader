@@ -133,21 +133,22 @@ losing error after the cancellation event.
 ## Provider boundary
 
 Profiles support Apple Foundation Models on device, OpenAI Responses-compatible
-HTTPS endpoints, Anthropic Messages-compatible HTTPS endpoints, and loopback
-Ollama. The user supplies the model ID. Remote secrets live only in the device
-Keychain; SQLite, events, and logs store a Keychain reference and redacted
-metadata.
+HTTPS endpoints, and Anthropic Messages-compatible HTTPS endpoints (Ollama
+support is removed; legacy `provider_kind = 'ollama'` rows in upgraded local
+databases are safely skipped). The user supplies the model ID. Remote secrets
+live only in the device Keychain; SQLite, events, and logs store a Keychain
+reference and redacted metadata.
 
 Connection testing proves four capabilities independently: connection,
 structured generation, one exact-nonce tool call, and streaming. Each phase has
-a real deadline within one whole-probe timeout that returns even if an SDK
+a real deadline within one whole-probe timeout that returns even if an underlying
 operation ignores cancellation. A host wrapper permits at most two structured
 model responses, exactly one tool invocation, and one streaming response;
 repeated or concurrent tool calls fail the probe. All HTTP responses in that
 probe share one cumulative raw-response budget rather than resetting it per
-request. Anthropic 0.5.5 cumulative text prefixes are compared as exact UTF-8
-bytes and normalized into deltas before SwiftAgent aggregation; canonically
-equivalent but byte-distinct prefixes fail closed. The streaming probe succeeds
+request. Native `OpenAIResponsesClient` and `AnthropicMessagesClient` stream
+SSE responses incrementally in `O(N)` via `SSEEventReader`, emitting true
+incremental deltas. The streaming probe succeeds
 only when its final content normalizes (trimming surrounding whitespace and
 trailing `.`/`!`, case-insensitively) to `ok`. An unsaved Provider draft can be
 tested with its explicit in-memory secret before a Keychain reference exists.
@@ -156,10 +157,9 @@ makes the result non-persistable. Saved-profile tests capture the Provider
 revision before network work and commit capability/success fields only
 with a same-transaction revision CAS. A result from endpoint/model A becomes
 `stale-provider-revision` if the same profile ID changed to B and cannot mutate B
-or cancel B's Runs. HTTP is accepted only for `localhost`, `127.0.0.1`, or `::1`
-Ollama endpoints. URL credentials,
+or cancel B's Runs. Remote Provider endpoints require HTTPS. URL credentials,
 queries, fragments, remote plain HTTP, missing model IDs, and invalid timeouts
-are rejected before model construction.
+are rejected before client construction.
 
 Remote disclosure is bound to the Run's immutable
 `Space + profile + destination identity`, where the destination identity hashes
@@ -172,23 +172,21 @@ advances the session generation, and makes an
 old destination consent inapplicable to a new endpoint. Disclosure confirmation
 accepts a Run ID and never re-resolves a mutable profile before recording consent.
 
-The pinned Provider SDKs construct their own default `URLSession` and expose no
-session-injection API. Under a construction lock, OneReader temporarily swaps
-the default-configuration getter only while one SDK model is synchronously
-created, then restores it before returning. That SDK receives the guard protocol
-and an opaque per-session scope token; ordinary default sessions and Source
-fetchers remain unchanged. The model instance retains a lease for exactly one validated
+Native remote Provider clients receive a dedicated ephemeral `URLSession`
+directly from `ProviderEndpointTransportLease.makeScopedSession(timeout:)` with
+no ObjC runtime swizzling. Ordinary default sessions and Source fetchers remain
+completely untouched. The model instance retains a lease for exactly one validated
 scheme/host/port/base-path scope. Requests outside the scope, requests after
-lease expiry, and every redirect fail closed. Allowed requests use a
-non-caching ephemeral inner session with custom protocols disabled. SDK
-failures cross back into the runtime only as redacted categories. The transport
-also counts actual response-body bytes across every callback and cancels HTTP,
-NDJSON, or SSE after the 1 MiB per-response raw ceiling; a declared oversized
-body is rejected before delivery. Connection probes additionally apply that
-1 MiB ceiling cumulatively across every model response, explicit response-token
-options, and a 4 KiB logical streaming snapshot bound.
+lease expiry or invalidation, and every redirect fail closed. Allowed requests use a
+non-caching ephemeral inner session with custom protocols disabled. Transport
+failures cross back into the runtime only as redacted categories (`http-<code>`,
+`timeout`, etc.). The transport also counts actual response-body bytes across
+every callback and cancels HTTP or SSE after the 1 MiB per-response raw ceiling;
+a declared oversized body is rejected before delivery. Connection probes
+additionally apply that 1 MiB ceiling cumulatively across every model response,
+explicit response-token options, and a 4 KiB logical streaming accumulation bound.
 
-The Apple bridge keeps native Foundation Models behind the same SwiftAgent
+The Apple bridge keeps native `FoundationModels` behind OneReader's native
 `LanguageModel` contract. It serializes a trust-separated JSON request with
 `hostInstructions`, `hostRequests`, `registeredTools`, `assistantState`, and
 `untrustedEvidence`; Source/tool output cannot share the host-owned instruction
@@ -215,12 +213,12 @@ must match the installed plan exactly; Resolve may take a historical Locator
 but its target must be the Source's manifest-bound current Snapshot. This
 prevents another Space or stale revision from becoming accidental model
 context. Adapter/tool failures are converted to fixed error categories before
-SwiftAgent can serialize them, so managed paths, Source text, and notes cannot
-escape through error strings.
+escaping `ReadingToolRuntime` and terminating the run, so managed paths, Source
+text, and notes cannot escape through error strings.
 
 Individual searches return at most 20 hits and reads at most 16K characters.
-At most four read-only calls execute concurrently. SwiftAgent reinjects their
-results in original call order. Results above 64 KiB become immutable,
+At most four read-only calls execute concurrently. `NativeToolLoop` reinjects
+their results in original call order. Results above 64 KiB become immutable,
 digest-addressed Artifacts, and `readFragment` pages only an Artifact belonging
 to the current run.
 
@@ -230,21 +228,19 @@ The default run allows 12 model rounds and 64 tool calls. Prompt projection uses
 70 percent of the validated configured context window, or 70 percent of 32K
 when unknown. Context windows outside 1,024...2,000,000 are rejected. Main and
 summary generation receive an explicit `maximumResponseTokens`; the host also
-checks every complete response and the provider-normalized accumulation of all
-streamed delta entries against a 64 KiB logical byte ceiling. Anthropic's
-cumulative snapshots are exact-byte prefix-checked and reduced to deltas while
-their full raw encoded size still contributes to transport telemetry. Combining
-marks and ZWJ sequences therefore remain byte-stable, while Unicode canonical
-equivalence cannot conceal a rewritten prefix. It separately caps the
+checks every complete response and the cumulative accumulation of all streamed
+delta entries against a 64 KiB logical byte ceiling. It separately caps the
 cumulative encoded stream entries and raw transport body, so arbitrarily many
 small deltas cannot bypass the limit. The final aggregated entry—not merely the
 last delta—is persisted in the transcript and context snapshot. A Provider that
 ignores its option is rejected. The projected transcript is measured again
 after every compression stage and fails closed when the protected tail or
 bounded model summary still exceeds the hard target.
-Every UTF-8 byte is conservatively counted as at least one token, plus explicit
-structure overhead; code-heavy or adversarial ASCII therefore cannot exploit a
-bytes-per-token heuristic. A model-summary input is split into bounded chunks,
+Token accounting counts 1 token per ASCII scalar, 1.5 tokens (rounded up) per
+BMP non-ASCII scalar (cutting the 3x UTF-8 CJK overcharge in half while staying
+conservative), and 3 tokens per astral scalar, plus explicit structure overhead;
+code-heavy or adversarial ASCII therefore cannot exploit a bytes-per-token
+heuristic. A model-summary input is split into bounded chunks,
 and the encoded transcript for every chunk is checked against the same hard
 input budget before the Provider is called.
 The projection applies, in order:
@@ -290,9 +286,9 @@ and preservation of baseline capabilities; alternative combinations remain
 user-confirmed candidates. The host rejects unknown or unreadable adapter combinations,
 incomplete capability routes, inflated confidence, invented probe evidence,
 non-current revisions, Locators without saved Observations, graph units without
-fragments, invalid relations, stale graph bases, stale plan snapshot sets, and
-answer quotations whose exact UTF-8 byte sequence is not present in the saved
-Observation.
+fragments, invalid relations, stale graph bases, stale plan snapshot sets, and answer quotations whose exact UTF-8 byte sequence (or raw-scalar
+whitespace-collapsed UTF-8 sequence, without NFC/NFD canonical folding) is not
+present in the saved Observation.
 
 An accepted GraphPatch is materialized as a new graph version. Every final
 unit—including unchanged units inherited from a base graph—is revalidated, so
@@ -305,24 +301,17 @@ the exact manifest again, applies the domain mutation, saves the structured
 output, transitions the run, and appends the terminal Activity event. Any
 failure rolls all of those effects back together.
 
-## Dependency compatibility
+## Native implementation and minimal dependencies
 
-`SwiftAgent` is locked to 2.0.1 with its `OpenFoundationModels` trait and
-`AnyFoundationModels` to 0.5.5 with only Claude, Response, and Ollama traits.
-SwiftAgent 2.0.1 declares an unused peer-connectivity package for a different
-product; that package currently resolves to a Swift 6.4-only manifest, while
-OneReader's release toolchain is Swift tools 6.2/Xcode 26.6. The readable
-source-only shim under `Vendor/` exposes only that unused product.
-`scripts/bootstrap-dependencies.sh` deterministically creates an ignored local
-Git mirror tagged 0.2.5 and configures SwiftPM before resolution. Mirror creation
-ignores system/global Git configuration, disables signing, hooks, attributes,
-and line-ending conversion, then verifies the exact generated HEAD/tag and a
-clean tree. CI and Release resolve the package graph first, then run
-`check-dependency-lock.py` and prove the committed lock remains unchanged after
-resolution, build, and packaging. This avoids a same-identity path override (which SwiftPM warns
-will become an error) and contains no copied peer implementation. No
+The Reading Agent runtime has zero third-party agent or model-SDK dependencies:
+`NativeLanguageModel`, `NativeProviderClients`, `ReadingToolRuntime`,
+`NativeAgentModelDriver`, and `AppleOnDeviceLanguageModel` use only Apple's
+`Foundation` (`URLSession`), `FoundationModels`, and `CryptoKit`. No
 peer-connectivity, AgentTools, Bash, Write, Edit, Dispatch, MCP, or Skills code
-is linked into OneReader.
+exists in the package graph. CI and Release resolve the 5-pin `Package.resolved`
+graph (`GRDB.swift`, `ZIPFoundation`, `SwiftSoup`, `swift-markdown`, and
+`swift-cmark`), run `check-dependency-lock.py`, and prove the committed lock
+remains byte-unchanged after resolution, build, and packaging.
 
 The runtime design is a clean-room behavioral implementation informed by the
 documented session/turn, streaming, cancellation, transcript, and compaction

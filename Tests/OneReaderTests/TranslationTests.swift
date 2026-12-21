@@ -272,13 +272,13 @@ final class TranslationTests: XCTestCase {
     }
 
     func testCacheIdentityIncludesLanguageProviderRevisionPromptAndSnapshot() async throws {
-        let f = try await TranslationFixture.make()
+        let f = try await TranslationFixture.make(remote: true)
         defer { f.remove() }
         let first = f.segments[0]
         let key = try first.cacheKey(settings: f.settings)
         var changed = f.profile; changed.modelID = "different"
         XCTAssertNotEqual(key, try first.cacheKey(settings: TranslationSettings(sourceLanguage: .automatic, targetLanguage: .simplifiedChinese, profile: changed)))
-        changed = f.profile; changed.endpoint = URL(string: "http://localhost:11435")
+        changed = f.profile; changed.endpoint = URL(string: "https://alt.example.invalid/v1")
         XCTAssertNotEqual(key, try first.cacheKey(settings: TranslationSettings(sourceLanguage: .automatic, targetLanguage: .simplifiedChinese, profile: changed)))
         XCTAssertNotEqual(key, try first.cacheKey(settings: TranslationSettings(sourceLanguage: .automatic, targetLanguage: .english, profile: f.profile)))
         XCTAssertNotEqual(key, try first.cacheKey(settings: TranslationSettings(sourceLanguage: .english, targetLanguage: .simplifiedChinese, profile: f.profile)))
@@ -475,8 +475,8 @@ private struct TranslationFixture {
             nextLocator: nil, selection: nil, plan: plan, coordinator: coordinator, database: database)
         let secrets = InMemoryProviderSecretStore()
         let reference = remote ? await secrets.save(secret: "test-secret", reference: nil) : nil
-        let profile = ProviderProfile(displayName: "Fake model", kind: remote ? .openAIResponses : .ollama,
-            endpoint: URL(string: remote ? "https://example.invalid/v1" : "http://127.0.0.1:11434"),
+        let profile = ProviderProfile(displayName: "Fake model", kind: remote ? .openAIResponses : .appleOnDevice,
+            endpoint: remote ? URL(string: "https://example.invalid/v1") : nil,
             modelID: "fixture", keychainReference: reference, isDefault: true)
         try database.saveProviderProfile(profile)
         return TranslationFixture(root: root, database: database, imported: imported,

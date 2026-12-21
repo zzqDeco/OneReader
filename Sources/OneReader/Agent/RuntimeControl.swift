@@ -307,17 +307,55 @@ struct AgentContextItem: Identifiable, Codable, Hashable, Sendable {
 }
 
 enum AgentTokenCounter {
-    // The supported Provider tokenizers ultimately fall back to byte pieces.
-    // Counting every UTF-8 byte as a token, plus explicit structure overhead,
-    // is intentionally conservative and cannot undercount arbitrary code or
-    // adversarial text the way a bytes/4 heuristic can.
+    // Supported Provider tokenizers fall back to byte pieces for arbitrary ASCII/code
+    // while tokenizing CJK and other BMP non-ASCII scripts around ~1–1.5 tokens per
+    // scalar rather than 3 tokens per UTF-8 byte. Counting 1 token per ASCII scalar,
+    // 1.5 tokens (rounded up) per BMP non-ASCII scalar, and 3 tokens per astral
+    // scalar stays strictly conservative (never undercounting ASCII/code and always
+    // <= utf8.count) while cutting the 3x CJK UTF-8 overcharge in half.
     static func conservativeUpperBound(
         _ value: String,
         structuralOverhead: Int = 16
     ) -> Int {
-        let result = value.utf8.count.addingReportingOverflow(
-            max(0, structuralOverhead)
-        )
+        var asciiScalars = 0
+        var bmpNonASCIIScalars = 0
+        var astralScalars = 0
+        for scalar in value.unicodeScalars {
+            if scalar.value < 0x80 {
+                asciiScalars += 1
+            } else if scalar.value <= 0xFFFF {
+                bmpNonASCIIScalars += 1
+            } else {
+                astralScalars += 1
+            }
+        }
+        let bmpTriple = bmpNonASCIIScalars.multipliedReportingOverflow(by: 3)
+        let bmpTokens: Int
+        if bmpTriple.overflow {
+            bmpTokens = .max
+        } else {
+            let plusOne = bmpTriple.partialValue.addingReportingOverflow(1)
+            bmpTokens = plusOne.overflow ? .max : plusOne.partialValue / 2
+        }
+        let astralMul = astralScalars.multipliedReportingOverflow(by: 3)
+        let astralTokens = astralMul.overflow ? .max : astralMul.partialValue
+
+        let subtotal1 = asciiScalars.addingReportingOverflow(bmpTokens)
+        let sum1 = subtotal1.overflow ? .max : subtotal1.partialValue
+        let subtotal2 = sum1.addingReportingOverflow(astralTokens)
+        let sum2 = subtotal2.overflow ? .max : subtotal2.partialValue
+        let result = sum2.addingReportingOverflow(max(0, structuralOverhead))
+        return max(1, result.overflow ? .max : result.partialValue)
+    }
+
+    static func conservativeTranscriptUpperBound(
+        _ encodedJSON: Data,
+        structuralOverhead: Int = 256
+    ) -> Int {
+        if let text = String(bytes: encodedJSON, encoding: .utf8) {
+            return conservativeUpperBound(text, structuralOverhead: structuralOverhead)
+        }
+        let result = encodedJSON.count.addingReportingOverflow(max(0, structuralOverhead))
         return max(1, result.overflow ? .max : result.partialValue)
     }
 }

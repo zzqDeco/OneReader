@@ -17,13 +17,10 @@ release commit and fail packaging when either source document is absent.
 
 ## Compatibility review
 
-The locked runtime graph uses MIT and Apache-2.0-family terms, which are
-compatible with distributing OneReader under Apache-2.0. The complete audited
-matrix and two upstream metadata gaps are recorded in
+The locked runtime graph consists of five MIT, BSD-2-Clause, and
+Apache-2.0-family packages (`GRDB.swift`, `ZIPFoundation`, `SwiftSoup`,
+`swift-markdown`, and `swift-cmark`), all compatible with distributing
+OneReader under Apache-2.0.
+Every locked dependency includes an upstream license file copied verbatim into
+the app bundle. The complete audited matrix is recorded in
 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
-
-SwiftAgent 2.0.1 and AnyFoundationModels 0.5.5 declare MIT in their pinned
-README files but do not include standalone license files. The release bundle
-does not fabricate those missing texts. Treat this as an upstream attribution
-quality gap to re-check before moving from an unnotarized Developer Preview to
-a notarized stable binary.

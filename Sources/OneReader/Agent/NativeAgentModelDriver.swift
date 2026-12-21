@@ -1,9 +1,5 @@
-import ClaudeFoundationModels
 import CryptoKit
 import Foundation
-import OllamaFoundationModels
-import ResponseFoundationModels
-import SwiftAgent
 
 protocol ReadingAgentModelDriver: Sendable {
     func generate(
@@ -43,76 +39,69 @@ struct DefaultProviderLanguageModelFactory: ProviderLanguageModelFactory {
                 maximumCumulativeResponseBytes: maximumCumulativeResponseBytes
             )
         }
-        let construct: () throws -> any LanguageModel = {
-            switch profile.kind {
-            case .openAIResponses:
-                guard let secret else { throw ReadingAgentError.secretMissing }
-                return ResponseLanguageModel(
-                    configuration: ResponseConfiguration(
-                        baseURL: endpoint ?? URL(string: "https://api.openai.com/v1")!,
-                        apiKey: secret,
-                        timeout: profile.timeoutSeconds
-                    ),
-                    model: profile.modelID
-                )
-            case .anthropicMessages:
-                guard let secret else { throw ReadingAgentError.secretMissing }
-                let effective = endpoint ?? URL(string: "https://api.anthropic.com")!
-                let isFullMessagesEndpoint = effective.path == "/v1/messages"
-                guard var originComponents = URLComponents(
-                    url: effective,
-                    resolvingAgainstBaseURL: false
-                ) else {
-                    throw ReadingAgentError.invalidProviderEndpoint("anthropic-components")
-                }
-                originComponents.path = ""
-                originComponents.query = nil
-                originComponents.fragment = nil
-                guard let origin = originComponents.url else {
-                    throw ReadingAgentError.invalidProviderEndpoint("anthropic-origin")
-                }
-                let configuration = ClaudeConfiguration(
-                    apiKey: secret,
-                    baseURL: isFullMessagesEndpoint ? origin : effective,
-                    timeout: profile.timeoutSeconds,
-                    endpointURL: isFullMessagesEndpoint ? effective : nil
-                )
-                return ClaudeLanguageModel(
-                    configuration: configuration,
-                    modelName: profile.modelID
-                )
-            case .ollama:
-                return OllamaLanguageModel(
-                    configuration: OllamaConfiguration(
-                        baseURL: endpoint ?? OllamaConfiguration.defaultBaseURL,
-                        timeout: profile.timeoutSeconds
-                    ),
-                    modelName: profile.modelID
-                )
-            case .appleOnDevice:
-                return AppleOnDeviceLanguageModel()
-            }
-        }
         let model: any LanguageModel
-        if let lease {
-            model = try lease.construct(construct)
-        } else {
-            model = try construct()
+        switch profile.kind {
+        case .openAIResponses:
+            guard let secret else { throw ReadingAgentError.secretMissing }
+            guard let lease else {
+                throw ReadingAgentError.invalidProviderEndpoint("missing-transport-lease")
+            }
+            let session = try lease.makeScopedSession(timeout: profile.timeoutSeconds)
+            model = OpenAIResponsesClient(
+                baseURL: endpoint ?? URL(string: "https://api.openai.com/v1")!,
+                apiKey: secret,
+                modelID: profile.modelID,
+                session: session
+            )
+        case .anthropicMessages:
+            guard let secret else { throw ReadingAgentError.secretMissing }
+            guard let lease else {
+                throw ReadingAgentError.invalidProviderEndpoint("missing-transport-lease")
+            }
+            let session = try lease.makeScopedSession(timeout: profile.timeoutSeconds)
+            model = AnthropicMessagesClient(
+                baseURL: endpoint ?? URL(string: "https://api.anthropic.com")!,
+                apiKey: secret,
+                modelID: profile.modelID,
+                session: session
+            )
+        case .appleOnDevice:
+            model = AppleOnDeviceLanguageModel()
         }
         return ProviderLanguageModelInstance(model: model, transportLease: lease)
     }
 }
 
-@Generable
-struct GeneratedAgentEnvelope: Sendable {
-    @Guide(description: "One of adapterPlan, graphPatch, readingPlan, evidenceAnswer, scoutingSummary, translation")
+struct GeneratedAgentEnvelope: Codable, Hashable, Sendable {
     let kind: String
-
-    @Guide(description: "A single valid JSON object matching the requested OneReader output schema; no Markdown fences")
     let payloadJSON: String
+
+    static let responseSchema = NamedJSONSchema(
+        name: "GeneratedAgentEnvelope",
+        schema: .object([
+            "type": .string("object"),
+            "properties": .object([
+                "kind": .object([
+                    "type": .string("string"),
+                    "description": .string(
+                        "One of adapterPlan, graphPatch, readingPlan, evidenceAnswer, scoutingSummary, translation"
+                    ),
+                ]),
+                "payloadJSON": .object([
+                    "type": .string("string"),
+                    "description": .string(
+                        "A single valid JSON object matching the requested OneReader output schema; no Markdown fences"
+                    ),
+                ]),
+            ]),
+            "required": .array([.string("kind"), .string("payloadJSON")]),
+            "additionalProperties": .bool(false),
+        ]),
+        strict: true
+    )
 }
 
-final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable {
+final class NativeAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable {
     private let profile: ProviderProfile
     private let secret: String?
     private let database: LibraryDatabase
@@ -161,6 +150,7 @@ final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable 
             maximumResponseBytes: limits.maxTransportResponseBytes,
             maximumCumulativeResponseBytes: nil
         )
+        defer { instance.transportLease?.invalidate() }
         let base = instance.model
         let controlled = ControlledLanguageModel(
             base: base,
@@ -177,27 +167,32 @@ final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable 
             telemetry: telemetry
         )
         let isTranslation = request.request.task == .translateFragments
-        let tools: [any Tool] = isTranslation ? [] : ReadingAgentToolRegistry.tools(runtime: runtime)
+        let tools: [any AgentTool] = isTranslation
+            ? []
+            : ReadingAgentToolRegistry.tools(runtime: runtime)
         // Translation disclosure is only for these exact fragments, never history or unrelated sources.
-        let transcript = Self.restoredTranscript(isTranslation ? nil : previousTranscript, tools: tools)
-        let session = LanguageModelSession(
-            model: controlled,
-            tools: tools,
-            transcript: transcript
+        let transcript = Self.restoredTranscript(
+            isTranslation ? nil : previousTranscript,
+            tools: tools
         )
-        let step = Generate<AgentModelRequest, GeneratedAgentEnvelope>(
-            session: session,
-            options: GenerationOptions(
-                maximumResponseTokens: limits.responseTokenBudget(
-                    contextWindow: profile.contextWindow
-                )
+        let options = GenerationOptions(
+            maximumResponseTokens: limits.responseTokenBudget(
+                contextWindow: profile.contextWindow
             ),
-            maxRetries: 0,
-            transform: Self.prompt
+            responseSchema: GeneratedAgentEnvelope.responseSchema
         )
         let envelope: GeneratedAgentEnvelope
         do {
-            envelope = try await step.run(request)
+            envelope = try await NativeToolLoop.runStructured(
+                model: controlled,
+                tools: tools,
+                initialTranscript: transcript,
+                prompt: Self.prompt(request),
+                responseSchema: GeneratedAgentEnvelope.responseSchema,
+                outputType: GeneratedAgentEnvelope.self,
+                options: options,
+                maxIterations: limits.maxModelRounds + 1
+            )
         } catch {
             if let limit = await telemetry.responseViolationLimit() {
                 throw ReadingAgentError.responseBudgetExceeded(limit)
@@ -211,7 +206,7 @@ final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable 
 
     private static func restoredTranscript(
         _ data: Data?,
-        tools: [any Tool]
+        tools: [any AgentTool]
     ) -> Transcript {
         let previous: Transcript
         if let data, let decoded = try? JSONDecoder().decode(Transcript.self, from: data) {
@@ -219,10 +214,12 @@ final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable 
         } else {
             previous = Transcript()
         }
-        let retained = previous.filter { entry in
-            if case .instructions = entry { return false }
-            return true
-        }
+        let retained = Transcript(
+            entries: previous.filter { entry in
+                if case .instructions = entry { return false }
+                return true
+            }
+        ).sanitizingUnpairedToolEntries().entries
         let instructions = Transcript.Entry.instructions(
             Transcript.Instructions(
                 id: UUID().uuidString.lowercased(),
@@ -253,10 +250,7 @@ final class SwiftAgentModelDriver: ReadingAgentModelDriver, @unchecked Sendable 
         guard envelope.kind == expectedKind else {
             throw ReadingAgentError.invalidStructuredOutput("unexpected-kind")
         }
-        let json = envelope.payloadJSON
-            .replacingOccurrences(of: "```json", with: "")
-            .replacingOccurrences(of: "```", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let json = NativeToolLoop.stripMarkdownFences(envelope.payloadJSON)
         guard let data = json.data(using: .utf8) else {
             throw ReadingAgentError.invalidStructuredOutput("invalid-utf8")
         }
@@ -409,70 +403,6 @@ actor AgentModelTelemetry {
     }
 }
 
-struct ProviderStreamEntryNormalizer {
-    private let providerKind: ProviderKind
-    private var accumulatedTextUTF8: [UInt8] = []
-    private var accumulatedReasoningUTF8: [UInt8] = []
-
-    init(providerKind: ProviderKind) {
-        self.providerKind = providerKind
-    }
-
-    mutating func normalize(_ entry: Transcript.Entry) throws -> Transcript.Entry? {
-        guard providerKind == .anthropicMessages,
-              case .response(let response) = entry else {
-            return entry
-        }
-        var segments: [Transcript.Segment] = []
-        for segment in response.segments {
-            switch segment {
-            case .text(let text):
-                let content = try Self.delta(
-                    snapshot: text.content,
-                    accumulatedUTF8: &accumulatedTextUTF8
-                )
-                if !content.isEmpty {
-                    segments.append(.text(.init(id: text.id, content: content)))
-                }
-            case .reasoning(let reasoning):
-                let content = try Self.delta(
-                    snapshot: reasoning.content,
-                    accumulatedUTF8: &accumulatedReasoningUTF8
-                )
-                if !content.isEmpty {
-                    segments.append(.reasoning(.init(id: reasoning.id, content: content)))
-                }
-            case .structure, .image:
-                segments.append(segment)
-            }
-        }
-        guard !segments.isEmpty || !response.assetIDs.isEmpty else { return nil }
-        return .response(Transcript.Response(
-            id: response.id,
-            assetIDs: response.assetIDs,
-            segments: segments
-        ))
-    }
-
-    private static func delta(
-        snapshot: String,
-        accumulatedUTF8: inout [UInt8]
-    ) throws -> String {
-        let snapshotUTF8 = Array(snapshot.utf8)
-        guard snapshotUTF8.starts(with: accumulatedUTF8) else {
-            throw ReadingAgentError.providerUnavailable("anthropic-stream-prefix")
-        }
-        guard let value = String(
-            bytes: snapshotUTF8.dropFirst(accumulatedUTF8.count),
-            encoding: .utf8
-        ) else {
-            throw ReadingAgentError.providerUnavailable("anthropic-stream-utf8")
-        }
-        accumulatedUTF8 = snapshotUTF8
-        return value
-    }
-}
-
 private struct StreamedTranscriptEntryAccumulator {
     private var responseAssetIDs: [String] = []
     private var responseSegments: [Transcript.Segment] = []
@@ -616,7 +546,12 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
         )
         try persist(full: transcript, projection: projected)
         try requireProviderBindingCurrent()
-        let inputBytes = try Self.encoder.encode(projected.transcript).count
+        let encodedInput = try Self.encoder.encode(projected.transcript)
+        let inputBytes = encodedInput.count
+        let inputTokens = AgentTokenCounter.conservativeTranscriptUpperBound(
+            encodedInput,
+            structuralOverhead: 256
+        )
         let started = ContinuousClock.now
         let entry: Transcript.Entry
         do {
@@ -631,6 +566,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                 outcome: .cancelled,
                 inputBytes: inputBytes,
                 outputBytes: 0,
+                inputTokens: inputTokens,
+                outputTokens: 64,
                 partialEntry: nil,
                 started: started
             )
@@ -643,6 +580,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                     outcome: .cancelled,
                     inputBytes: inputBytes,
                     outputBytes: 0,
+                    inputTokens: inputTokens,
+                    outputTokens: 64,
                     partialEntry: nil,
                     started: started
                 )
@@ -655,6 +594,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                     outcome: .failed,
                     inputBytes: inputBytes,
                     outputBytes: violation.observedBytes,
+                    inputTokens: inputTokens,
+                    outputTokens: violation.observedBytes > .max - 64 ? .max : violation.observedBytes + 64,
                     partialEntry: nil,
                     started: started
                 )
@@ -667,6 +608,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                 outcome: .failed,
                 inputBytes: inputBytes,
                 outputBytes: 0,
+                inputTokens: inputTokens,
+                outputTokens: 64,
                 partialEntry: nil,
                 started: started
             )
@@ -675,7 +618,12 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
             }
             throw ReadingAgentError.providerUnavailable(AgentRedactor.category(for: error))
         }
-        let outputBytes = try Self.encode(entry).count
+        let encodedOutput = try Self.encode(entry)
+        let outputBytes = encodedOutput.count
+        let outputTokens = AgentTokenCounter.conservativeTranscriptUpperBound(
+            encodedOutput,
+            structuralOverhead: 64
+        )
         guard outputBytes <= limits.responseByteBudget(contextWindow: profile.contextWindow) else {
             try await auditModelCall(
                 round: round,
@@ -683,6 +631,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                 outcome: .failed,
                 inputBytes: inputBytes,
                 outputBytes: outputBytes,
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
                 partialEntry: entry,
                 started: started
             )
@@ -699,6 +649,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
             outcome: .succeeded,
             inputBytes: inputBytes,
             outputBytes: outputBytes,
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
             partialEntry: entry,
             started: started
         )
@@ -706,7 +658,7 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
         try await clock.check(generation)
         let completed = Transcript(entries: Array(transcript) + [entry])
         try persist(full: completed, projection: projected)
-        try await recorder.appendTranscript(role: role(for: entry), content: try Self.encode(entry))
+        try await recorder.appendTranscript(role: role(for: entry), content: encodedOutput)
         return entry
     }
 
@@ -749,13 +701,15 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                     )
                     try self.persist(full: transcript, projection: projected)
                     try self.requireProviderBindingCurrent()
-                    let inputBytes = try Self.encoder.encode(projected.transcript).count
+                    let encodedInput = try Self.encoder.encode(projected.transcript)
+                    let inputBytes = encodedInput.count
+                    let inputTokens = AgentTokenCounter.conservativeTranscriptUpperBound(
+                        encodedInput,
+                        structuralOverhead: 256
+                    )
                     let started = ContinuousClock.now
                     var finalEntry: Transcript.Entry?
                     var accumulator = StreamedTranscriptEntryAccumulator()
-                    var normalizer = ProviderStreamEntryNormalizer(
-                        providerKind: self.profile.kind
-                    )
                     var streamedEntryBytes = 0
                     do {
                         for try await entry in self.base.stream(
@@ -769,10 +723,7 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                                 encodedEntryBytes
                             )
                             streamedEntryBytes = addition.overflow ? .max : addition.partialValue
-                            guard let normalizedEntry = try normalizer.normalize(entry) else {
-                                continue
-                            }
-                            let aggregatedEntry = accumulator.ingest(normalizedEntry)
+                            let aggregatedEntry = accumulator.ingest(entry)
                             let logicalOutputBytes = try Self.encode(aggregatedEntry).count
                             let responseByteBudget = self.limits.responseByteBudget(
                                 contextWindow: self.profile.contextWindow
@@ -791,7 +742,7 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                                 )
                             }
                             finalEntry = aggregatedEntry
-                            continuation.yield(normalizedEntry)
+                            continuation.yield(entry)
                         }
                     } catch is CancellationError {
                         try await self.auditModelCall(
@@ -800,6 +751,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                             outcome: .cancelled,
                             inputBytes: inputBytes,
                             outputBytes: streamedEntryBytes,
+                            inputTokens: inputTokens,
+                            outputTokens: streamedEntryBytes > .max - 64 ? .max : streamedEntryBytes + 64,
                             partialEntry: finalEntry,
                             started: started
                         )
@@ -812,6 +765,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                                 outcome: .cancelled,
                                 inputBytes: inputBytes,
                                 outputBytes: streamedEntryBytes,
+                                inputTokens: inputTokens,
+                                outputTokens: streamedEntryBytes > .max - 64 ? .max : streamedEntryBytes + 64,
                                 partialEntry: finalEntry,
                                 started: started
                             )
@@ -829,6 +784,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                                 outcome: .failed,
                                 inputBytes: inputBytes,
                                 outputBytes: outputBytes,
+                                inputTokens: inputTokens,
+                                outputTokens: outputBytes > .max - 64 ? .max : outputBytes + 64,
                                 partialEntry: finalEntry,
                                 started: started
                             )
@@ -842,6 +799,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                             outcome: .failed,
                             inputBytes: inputBytes,
                             outputBytes: outputBytes,
+                            inputTokens: inputTokens,
+                            outputTokens: outputBytes > .max - 64 ? .max : outputBytes + 64,
                             partialEntry: finalEntry,
                             started: started
                         )
@@ -859,17 +818,26 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                             outcome: .failed,
                             inputBytes: inputBytes,
                             outputBytes: streamedEntryBytes,
+                            inputTokens: inputTokens,
+                            outputTokens: streamedEntryBytes > .max - 64 ? .max : streamedEntryBytes + 64,
                             partialEntry: nil,
                             started: started
                         )
                         throw ReadingAgentError.providerUnavailable("empty-stream")
                     }
+                    let encodedFinal = try Self.encode(finalEntry)
+                    let finalOutputTokens = AgentTokenCounter.conservativeTranscriptUpperBound(
+                        encodedFinal,
+                        structuralOverhead: 64
+                    )
                     try await self.auditModelCall(
                         round: round,
                         kind: .generation,
                         outcome: .succeeded,
                         inputBytes: inputBytes,
                         outputBytes: streamedEntryBytes,
+                        inputTokens: inputTokens,
+                        outputTokens: finalOutputTokens,
                         partialEntry: finalEntry,
                         started: started
                     )
@@ -878,7 +846,7 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
                     try self.persist(full: completed, projection: projected)
                     try await self.recorder.appendTranscript(
                         role: self.role(for: finalEntry),
-                        content: try Self.encode(finalEntry)
+                        content: encodedFinal
                     )
                     continuation.finish()
                 } catch is CancellationError {
@@ -932,6 +900,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
         outcome: AgentModelCallMetric.Outcome,
         inputBytes: Int,
         outputBytes: Int,
+        inputTokens: Int,
+        outputTokens: Int,
         started: ContinuousClock.Instant
     ) -> AgentModelCallMetric {
         AgentModelCallMetric(
@@ -942,8 +912,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
             outcome: outcome,
             inputBytes: inputBytes,
             outputBytes: outputBytes,
-            inputTokenUpperBound: inputBytes > .max - 256 ? .max : inputBytes + 256,
-            outputTokenUpperBound: outputBytes > .max - 64 ? .max : outputBytes + 64,
+            inputTokenUpperBound: inputTokens,
+            outputTokenUpperBound: outputTokens,
             durationMilliseconds: Self.milliseconds(since: started),
             createdAt: .now
         )
@@ -955,6 +925,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
         outcome: AgentModelCallMetric.Outcome,
         inputBytes: Int,
         outputBytes: Int,
+        inputTokens: Int,
+        outputTokens: Int,
         partialEntry: Transcript.Entry?,
         started: ContinuousClock.Instant
     ) async throws {
@@ -968,6 +940,8 @@ final class ControlledLanguageModel: LanguageModel, @unchecked Sendable {
             outcome: preflightOutcome,
             inputBytes: inputBytes,
             outputBytes: outputBytes,
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
             started: started
         )
         // Always prepare the bounded observed entry. The persistence transaction
@@ -1112,8 +1086,11 @@ private struct TranscriptProjectionAdapter: Sendable {
     private func enforceBudget(_ transcript: Transcript, targetTokens: Int) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let encodedBytes = try encoder.encode(transcript).count
-        let estimated = encodedBytes > .max - 256 ? .max : encodedBytes + 256
+        let encoded = try encoder.encode(transcript)
+        let estimated = AgentTokenCounter.conservativeTranscriptUpperBound(
+            encoded,
+            structuralOverhead: 256
+        )
         guard estimated <= max(1, targetTokens) else {
             throw ReadingAgentError.contextBudgetExceeded(max(1, targetTokens))
         }
@@ -1223,7 +1200,12 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                     revisionIdentity: try ProviderPolicy.revisionIdentity(profile)
                 )
             }
-            let inputBytes = try Self.encoder.encode(transcript).count
+            let encodedInput = try Self.encoder.encode(transcript)
+            let inputBytes = encodedInput.count
+            let inputTokens = AgentTokenCounter.conservativeTranscriptUpperBound(
+                encodedInput,
+                structuralOverhead: 256
+            )
             let started = ContinuousClock.now
             let requestedTokens = min(
                 perChunkOutput,
@@ -1243,6 +1225,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                     outcome: .cancelled,
                     inputBytes: inputBytes,
                     outputBytes: 0,
+                    inputTokens: inputTokens,
+                    outputTokens: 64,
                     partialEntry: nil,
                     started: started
                 )
@@ -1254,6 +1238,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                         outcome: .cancelled,
                         inputBytes: inputBytes,
                         outputBytes: 0,
+                        inputTokens: inputTokens,
+                        outputTokens: 64,
                         partialEntry: nil,
                         started: started
                     )
@@ -1265,6 +1251,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                         outcome: .failed,
                         inputBytes: inputBytes,
                         outputBytes: violation.observedBytes,
+                        inputTokens: inputTokens,
+                        outputTokens: violation.observedBytes > .max - 64 ? .max : violation.observedBytes + 64,
                         partialEntry: nil,
                         started: started
                     )
@@ -1276,6 +1264,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                     outcome: .failed,
                     inputBytes: inputBytes,
                     outputBytes: 0,
+                    inputTokens: inputTokens,
+                    outputTokens: 64,
                     partialEntry: nil,
                     started: started
                 )
@@ -1284,15 +1274,22 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                 }
                 throw ReadingAgentError.providerUnavailable(AgentRedactor.category(for: error))
             }
-            let outputBytes = try Self.encoder.encode(
+            let encodedOutput = try Self.encoder.encode(
                 Transcript(entries: [entry])
-            ).count
+            )
+            let outputBytes = encodedOutput.count
+            let outputTokens = AgentTokenCounter.conservativeTranscriptUpperBound(
+                encodedOutput,
+                structuralOverhead: 64
+            )
             guard case .response(let response) = entry else {
                 try await auditSummaryCall(
                     round: round,
                     outcome: .failed,
                     inputBytes: inputBytes,
                     outputBytes: outputBytes,
+                    inputTokens: inputTokens,
+                    outputTokens: outputTokens,
                     partialEntry: entry,
                     started: started
                 )
@@ -1320,6 +1317,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                     outcome: .failed,
                     inputBytes: inputBytes,
                     outputBytes: outputBytes,
+                    inputTokens: inputTokens,
+                    outputTokens: outputTokens,
                     partialEntry: entry,
                     started: started
                 )
@@ -1331,6 +1330,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
                 outcome: .succeeded,
                 inputBytes: inputBytes,
                 outputBytes: outputBytes,
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
                 partialEntry: entry,
                 started: started
             )
@@ -1370,6 +1371,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
         outcome: AgentModelCallMetric.Outcome,
         inputBytes: Int,
         outputBytes: Int,
+        inputTokens: Int,
+        outputTokens: Int,
         partialEntry: Transcript.Entry?,
         started: ContinuousClock.Instant
     ) async throws {
@@ -1392,12 +1395,8 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
             outcome: preflightOutcome,
             inputBytes: inputBytes,
             outputBytes: outputBytes,
-            inputTokenUpperBound: inputBytes > .max - 256
-                ? .max
-                : inputBytes + 256,
-            outputTokenUpperBound: outputBytes > .max - 64
-                ? .max
-                : outputBytes + 64,
+            inputTokenUpperBound: inputTokens,
+            outputTokenUpperBound: outputTokens,
             durationMilliseconds: Self.milliseconds(since: started),
             createdAt: .now
         )
@@ -1449,8 +1448,11 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
     private func enforceInputBudget(_ transcript: Transcript) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let encodedBytes = try encoder.encode(transcript).count
-        let upperBound = encodedBytes > .max - 256 ? .max : encodedBytes + 256
+        let encoded = try encoder.encode(transcript)
+        let upperBound = AgentTokenCounter.conservativeTranscriptUpperBound(
+            encoded,
+            structuralOverhead: 256
+        )
         guard upperBound <= max(1, inputTokenBudget) else {
             throw ReadingAgentError.contextBudgetExceeded(max(1, inputTokenBudget))
         }
@@ -1480,10 +1482,6 @@ struct BaseModelTranscriptSummarizer: AgentContextSummarizer {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return encoder
-    }
-
-    private static func encode(_ entry: Transcript.Entry) throws -> Data {
-        try encoder.encode(Transcript(entries: [entry]))
     }
 
     private static func role(for entry: Transcript.Entry?) -> AgentTranscriptRole {

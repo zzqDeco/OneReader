@@ -7,7 +7,6 @@ destination="${ONEREADER_IOS_DESTINATION:-generic/platform=iOS Simulator}"
 derived_data="${ONEREADER_IOS_DERIVED_DATA_PATH:-$repo_root/.onereader/DerivedData-iOS}"
 
 if [[ "${ONEREADER_SKIP_PREFLIGHT:-0}" != "1" ]]; then
-  "$repo_root/scripts/bootstrap-dependencies.sh"
   "$repo_root/scripts/check-xcode-project.sh"
   python3 "$repo_root/scripts/check-apple-platform-metadata.py"
 fi

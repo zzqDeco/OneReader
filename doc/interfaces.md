@@ -80,9 +80,10 @@ actions and validation facts, never hidden reasoning.
 
 A Provider profile stores provider kind, endpoint, user-supplied model ID,
 timeout, optional context limit, tested capabilities, and only a Keychain
-reference. Apple on-device and loopback Ollama profiles are local; OpenAI
-Responses and Anthropic Messages profiles require HTTPS and a one-time
-per-Space-and-canonical-destination disclosure before any fragment is sent.
+reference. Apple on-device profiles are local; OpenAI Responses and Anthropic
+Messages profiles require HTTPS and a one-time per-Space-and-canonical-destination
+disclosure before any fragment is sent. Legacy `provider_kind = 'ollama'` rows
+in upgraded local databases are safely ignored without throwing database errors.
 
 A ReadingAgentSession is the sole mutable runtime owner for one Space. Each run
 binds its generation token and the host-derived exact Source/Snapshot manifest;
@@ -158,9 +159,8 @@ session transcript. Its model-call metric and optional partial record commit in
 one transaction with a database-assigned sequence; a matching terminal
 cancelled Run can finish only this immutable audit after a newer generation is
 active. Oversized partial content is replaced by a digest/byte-count marker.
-Provider stream entries are normalized to the delta contract before
-aggregation; Anthropic cumulative prefixes must extend the prior prefix or the
-call fails closed.
+Native Provider streaming clients parse SSE incrementally in `O(N)` and emit
+true incremental deltas directly into the host accumulator.
 
 Provider endpoint changes are normalized and validated before persistence.
 Disclosure rows also retain a hash of Provider kind plus canonical effective

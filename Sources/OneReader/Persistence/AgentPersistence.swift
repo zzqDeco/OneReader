@@ -80,7 +80,7 @@ extension LibraryDatabase {
                     SELECT * FROM provider_profiles
                     ORDER BY is_default DESC, updated_at DESC, id
                     """
-            ).map(Self.decodeProviderProfile)
+            ).compactMap(Self.decodeProviderProfileIfSupported)
         }
     }
 
@@ -94,9 +94,9 @@ extension LibraryDatabase {
                 db,
                 sql: "SELECT * FROM provider_profiles WHERE id = ?",
                 arguments: [result.profileID]
-            ), try ProviderPolicy.revisionIdentity(
-                try Self.decodeProviderProfile(row)
-            ) == result.providerRevisionIdentity else {
+            ),
+            let profile = try Self.decodeProviderProfileIfSupported(row),
+            try ProviderPolicy.revisionIdentity(profile) == result.providerRevisionIdentity else {
                 return false
             }
             try db.execute(
@@ -129,6 +129,16 @@ extension LibraryDatabase {
 
     func setProviderOverride(profileID: String?, forSpaceID spaceID: String) throws {
         try pool.write { db in
+            if let profileID {
+                guard let row = try Row.fetchOne(
+                    db,
+                    sql: "SELECT * FROM provider_profiles WHERE id = ?",
+                    arguments: [profileID]
+                ),
+                try Self.decodeProviderProfileIfSupported(row) != nil else {
+                    throw ReadingAgentError.providerUnavailable("profile-not-found")
+                }
+            }
             try db.execute(
                 sql: "DELETE FROM space_provider_overrides WHERE space_id = ?",
                 arguments: [spaceID]
@@ -178,12 +188,11 @@ extension LibraryDatabase {
                 db,
                 sql: "SELECT * FROM provider_profiles WHERE id = ?",
                 arguments: [profileID]
-            ) else {
+            ),
+            let profile = try Self.decodeProviderProfileIfSupported(row) else {
                 throw ReadingAgentError.providerUnavailable("profile-not-found")
             }
-            let destinationIdentity = try ProviderPolicy.destinationIdentity(
-                try Self.decodeProviderProfile(row)
-            )
+            let destinationIdentity = try ProviderPolicy.destinationIdentity(profile)
             try Self.insertDisclosure(
                 db,
                 spaceID: spaceID,
@@ -199,10 +208,9 @@ extension LibraryDatabase {
                 db,
                 sql: "SELECT * FROM provider_profiles WHERE id = ?",
                 arguments: [profileID]
-            ) else { return false }
-            let destinationIdentity = try ProviderPolicy.destinationIdentity(
-                try Self.decodeProviderProfile(row)
-            )
+            ),
+            let profile = try Self.decodeProviderProfileIfSupported(row) else { return false }
+            let destinationIdentity = try ProviderPolicy.destinationIdentity(profile)
             return try Self.hasDisclosure(
                 db,
                 spaceID: spaceID,
@@ -1004,6 +1012,8 @@ extension LibraryDatabase {
                     """,
                 arguments: [locator.sourceID, locator.snapshotID, locator.adapterID]
             )
+            let exactQuoteBytes = quote.map { Data($0.utf8) }
+            let normalizedQuoteBytes = quote.map(Self.collapseWhitespaceUTF8)
             for row in rows {
                 let locatorData: Data = row["locator_json"]
                 let candidate = try AgentPersistenceCoder.decoder.decode(
@@ -1011,15 +1021,42 @@ extension LibraryDatabase {
                     from: locatorData
                 )
                 guard candidate == locator else { continue }
-                guard let quote else { return true }
-                let body: String? = row["body"]
-                if let body,
-                   Data(body.utf8).range(of: Data(quote.utf8)) != nil {
+                guard let exactQuoteBytes else { return true }
+                guard let body: String = row["body"] else { continue }
+                if Data(body.utf8).range(of: exactQuoteBytes) != nil {
+                    return true
+                }
+                if let normalizedQuoteBytes,
+                   !normalizedQuoteBytes.isEmpty,
+                   Self.collapseWhitespaceUTF8(body).range(of: normalizedQuoteBytes) != nil {
                     return true
                 }
             }
             return false
         }
+    }
+
+    private static func collapseWhitespaceUTF8(_ text: String) -> Data {
+        // Collapse runs of Unicode whitespace scalars into a single ASCII space
+        // without canonical (NFC/NFD) folding so exact UTF-8 byte identity for
+        // non-whitespace scalars is preserved.
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(text.utf8.count)
+        var pendingSpace = false
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                if !bytes.isEmpty {
+                    pendingSpace = true
+                }
+            } else {
+                if pendingSpace {
+                    bytes.append(0x20)
+                    pendingSpace = false
+                }
+                bytes.append(contentsOf: scalar.utf8)
+            }
+        }
+        return Data(bytes)
     }
 
     func readingGraph(id: String) throws -> ReadingGraph? {
@@ -1239,6 +1276,7 @@ extension LibraryDatabase {
                 LEFT JOIN space_provider_overrides
                   ON space_provider_overrides.provider_profile_id = provider_profiles.id
                  AND space_provider_overrides.space_id = ?
+                WHERE provider_profiles.provider_kind != 'ollama'
                 ORDER BY
                     CASE WHEN space_provider_overrides.space_id IS NOT NULL THEN 0
                          WHEN provider_profiles.is_default = 1 THEN 1
@@ -1248,7 +1286,7 @@ extension LibraryDatabase {
                 """,
             arguments: [spaceID]
         )
-        return try row.map(decodeProviderProfile)
+        return try row.flatMap(decodeProviderProfileIfSupported)
     }
 
     private static func insertDisclosure(
@@ -1372,8 +1410,13 @@ extension LibraryDatabase {
         }
     }
 
-    private static func decodeProviderProfile(_ row: Row) throws -> ProviderProfile {
+    private static let retiredProviderKinds: Set<String> = ["ollama"]
+
+    private static func decodeProviderProfileIfSupported(_ row: Row) throws -> ProviderProfile? {
         let kindValue: String = row["provider_kind"]
+        if retiredProviderKinds.contains(kindValue) {
+            return nil
+        }
         guard let kind = ProviderKind(rawValue: kindValue) else {
             throw LibraryDatabaseError.corruptValue(
                 table: "provider_profiles",

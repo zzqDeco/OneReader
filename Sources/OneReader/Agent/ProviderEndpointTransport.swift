@@ -1,5 +1,4 @@
 import Foundation
-import ObjectiveC.runtime
 
 private struct ProviderEndpointScope: Hashable, Sendable {
     let scheme: String
@@ -193,17 +192,27 @@ final class ProviderEndpointTransportLease: @unchecked Sendable {
         }
     }
 
-    func construct<T>(_ body: () throws -> T) throws -> T {
+    func makeScopedSession(timeout: TimeInterval = 120) throws -> URLSession {
         lock.lock()
         let active = isActive
         lock.unlock()
         guard active else {
             throw ReadingAgentError.providerUnavailable("transport-expired")
         }
-        return try ProviderEndpointTransport.withGuardedDefault(
-            token: token,
-            body
-        )
+        let clampedTimeout = min(max(1, timeout), 600)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = clampedTimeout
+        configuration.timeoutIntervalForResource = clampedTimeout
+        configuration.protocolClasses = [ProviderEndpointURLProtocol.self]
+        configuration.httpAdditionalHeaders = [
+            ProviderEndpointURLProtocol.scopeTokenHeader: token,
+            ProviderEndpointURLProtocol.timeoutHeader: String(clampedTimeout),
+        ]
+        return URLSession(configuration: configuration)
     }
 
     func responseLimitViolation() -> (limit: Int, observedBytes: Int)? {
@@ -213,10 +222,6 @@ final class ProviderEndpointTransportLease: @unchecked Sendable {
 }
 
 enum ProviderEndpointTransport {
-    private static let constructionLock = NSLock()
-    fileprivate static let threadScopeTokenKey =
-        "OneReader.ProviderEndpointTransport.scopeToken"
-
     static func makeLease(
         endpoint: URL,
         maximumResponseBytes: Int = AgentRuntimeLimits.standard.maxTransportResponseBytes,
@@ -230,53 +235,6 @@ enum ProviderEndpointTransport {
             )
         )
     }
-
-    fileprivate static func withGuardedDefault<T>(
-        token: String,
-        _ body: () throws -> T
-    ) throws -> T {
-        constructionLock.lock()
-        defer { constructionLock.unlock() }
-        guard let original = class_getClassMethod(
-            URLSessionConfiguration.self,
-            #selector(getter: URLSessionConfiguration.default)
-        ), let replacement = class_getClassMethod(
-            URLSessionConfiguration.self,
-            #selector(URLSessionConfiguration.oneReaderScopedDefault)
-        ) else {
-            throw ReadingAgentError.providerUnavailable("transport-installation")
-        }
-
-        Thread.current.threadDictionary[threadScopeTokenKey] = token
-        method_exchangeImplementations(original, replacement)
-        defer {
-            method_exchangeImplementations(original, replacement)
-            Thread.current.threadDictionary.removeObject(forKey: threadScopeTokenKey)
-        }
-        return try body()
-    }
-}
-
-private extension URLSessionConfiguration {
-    @objc class func oneReaderScopedDefault() -> URLSessionConfiguration {
-        // While the two class methods are exchanged this selector invokes
-        // Foundation's original default configuration implementation.
-        let configuration = oneReaderScopedDefault()
-        guard let token = Thread.current.threadDictionary[
-            ProviderEndpointTransport.threadScopeTokenKey
-        ] as? String else {
-            return configuration
-        }
-        var protocolClasses = configuration.protocolClasses ?? []
-        if !protocolClasses.contains(where: { $0 == ProviderEndpointURLProtocol.self }) {
-            protocolClasses.insert(ProviderEndpointURLProtocol.self, at: 0)
-            configuration.protocolClasses = protocolClasses
-        }
-        var headers = configuration.httpAdditionalHeaders ?? [:]
-        headers[ProviderEndpointURLProtocol.scopeTokenHeader] = token
-        configuration.httpAdditionalHeaders = headers
-        return configuration
-    }
 }
 
 class ProviderEndpointURLProtocol: URLProtocol, URLSessionDataDelegate,
@@ -284,6 +242,7 @@ class ProviderEndpointURLProtocol: URLProtocol, URLSessionDataDelegate,
 {
     private static let handledKey = "OneReader.ProviderEndpointURLProtocol.handled"
     static let scopeTokenHeader = "X-OneReader-Provider-Scope-Token"
+    static let timeoutHeader = "X-OneReader-Provider-Timeout"
 
     private let stateLock = NSLock()
     private var session: URLSession?
@@ -332,10 +291,22 @@ class ProviderEndpointURLProtocol: URLProtocol, URLSessionDataDelegate,
             )
             return
         }
+        let rawTimeout = request.value(forHTTPHeaderField: Self.timeoutHeader)
+            .flatMap(TimeInterval.init) ?? request.timeoutInterval
+        let effectiveTimeout = min(max(1, rawTimeout), 600)
         mutable.setValue(nil, forHTTPHeaderField: Self.scopeTokenHeader)
+        mutable.setValue(nil, forHTTPHeaderField: Self.timeoutHeader)
+        mutable.timeoutInterval = effectiveTimeout
+        mutable.cachePolicy = .reloadIgnoringLocalCacheData
         URLProtocol.setProperty(true, forKey: Self.handledKey, in: mutable)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = []
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = effectiveTimeout
+        configuration.timeoutIntervalForResource = effectiveTimeout
         let session = URLSession(
             configuration: configuration,
             delegate: self,
@@ -343,6 +314,11 @@ class ProviderEndpointURLProtocol: URLProtocol, URLSessionDataDelegate,
         )
         let task = session.dataTask(with: mutable as URLRequest)
         stateLock.lock()
+        guard !stopped else {
+            stateLock.unlock()
+            session.invalidateAndCancel()
+            return
+        }
         self.session = session
         dataTask = task
         self.leaseState = leaseState
@@ -382,6 +358,11 @@ class ProviderEndpointURLProtocol: URLProtocol, URLSessionDataDelegate,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         stateLock.lock()
+        guard !stopped else {
+            stateLock.unlock()
+            completionHandler(.cancel)
+            return
+        }
         let leaseState = self.leaseState
         stateLock.unlock()
         if response.expectedContentLength >= 0,
@@ -429,6 +410,7 @@ class ProviderEndpointURLProtocol: URLProtocol, URLSessionDataDelegate,
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        defer { session.finishTasksAndInvalidate() }
         stateLock.lock()
         let shouldNotify = !stopped
         dataTask = nil
@@ -445,7 +427,6 @@ class ProviderEndpointURLProtocol: URLProtocol, URLSessionDataDelegate,
         } else {
             client?.urlProtocolDidFinishLoading(self)
         }
-        session.finishTasksAndInvalidate()
     }
 
     private func failForResponseBudget(

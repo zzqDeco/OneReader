@@ -26,7 +26,7 @@ struct DefaultReadingAgentDriverFactory: ReadingAgentDriverFactory {
     }
 
     func makeDriver(context: AgentDriverContext) -> any ReadingAgentModelDriver {
-        SwiftAgentModelDriver(
+        NativeAgentModelDriver(
             profile: context.profile,
             secret: context.secret,
             database: context.database,

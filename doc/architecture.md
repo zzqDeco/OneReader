@@ -42,10 +42,12 @@ route projection, or evidence answers. Runs stream ordered factual events while
 their complete transcript, projected model context, artifacts, structured
 output, and lifecycle state remain durable in the Library database.
 
-SwiftAgent owns typed generation and tool-loop mechanics. OneReader owns the
-generation/snapshot-manifest token, budgets, four-read concurrency gate, hard
-context projection, Provider endpoint transport, recovery, validation, and
-every database transaction. The
+OneReader's native `NativeToolLoop` and `NativeProviderClients` own typed
+generation, SSE streaming, and tool-loop mechanics directly over `URLSession`
+and Apple `FoundationModels` with zero third-party agent SDK dependencies.
+OneReader owns the generation/snapshot-manifest token, budgets, four-read
+concurrency gate, hard context projection, Provider endpoint transport,
+recovery, validation, and every database transaction. The
 only model-visible tools list/inspect/read/search/resolve existing managed
 content; there is no shell, source fetch, write, dispatch, MCP, Skill, or
 sub-agent surface. See [Reading Agent runtime](reading-agent-runtime.md).
@@ -187,11 +189,12 @@ parallel live JSON progress store.
   Provider destination for that Reading Space. Consent binds the canonical endpoint, so
   changing a profile destination invalidates the old acknowledgment.
 - Network source fetchers and model Providers are separate clients and
-  allowlists. A temporary model-construction hook gives each Provider SDK a
-  dedicated, leased endpoint guard; the process-wide default configuration is
-  restored immediately. The guard rejects out-of-scope requests after profile
-  switches or lease expiry and refuses all redirects before response or
-  streaming data reaches the SDK.
+  allowlists. Each remote Provider client receives a dedicated, leased
+  ephemeral `URLSession` configured exclusively with `ProviderEndpointURLProtocol`
+  (`ProviderEndpointTransportLease.makeScopedSession(timeout:)`) with no ObjC
+  runtime swizzling; `URLSessionConfiguration.default` is never modified. The
+  guard rejects out-of-scope requests after profile switches or lease expiry
+  and refuses all redirects before response or streaming data reaches the client.
 - Staging cleanup can remove only internal rebuildable data, never a selected
   original or committed Source.
 - Database initialization and legacy migration run off the main actor. A failed

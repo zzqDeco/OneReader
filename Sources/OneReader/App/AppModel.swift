@@ -508,7 +508,7 @@ final class AppModel: ObservableObject {
 
     var activeProvider: ProviderProfile? {
         guard let database, let selectedSpaceID else {
-            return providerProfiles.first(where: \.isDefault)
+            return providerProfiles.first(where: \.isDefault) ?? providerProfiles.first
         }
         return (try? database.providerProfile(forSpaceID: selectedSpaceID))
     }
