@@ -4,15 +4,30 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import struct
 import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.5.1"
-BUILD = "9"
 BUNDLE_ID = "io.github.zzqDeco.OneReader"
+
+
+def load_project_versions(project_text: str) -> tuple[str, str]:
+    version_match = re.search(
+        r'^\s*MARKETING_VERSION:\s*(?:&\S+\s+)?"?([^"\s#]+)"?',
+        project_text,
+        re.MULTILINE,
+    )
+    build_match = re.search(
+        r'^\s*CURRENT_PROJECT_VERSION:\s*(?:&\S+\s+)?"?([^"\s#]+)"?',
+        project_text,
+        re.MULTILINE,
+    )
+    if not version_match or not build_match:
+        raise ValueError("project.yml is missing MARKETING_VERSION or CURRENT_PROJECT_VERSION")
+    return version_match.group(1), build_match.group(1)
 
 
 def png_size(path: Path) -> tuple[int, int]:
@@ -29,6 +44,12 @@ def add_equal(errors: list[str], label: str, actual: object, expected: object) -
 
 def main() -> int:
     errors: list[str] = []
+    project = (ROOT / "project.yml").read_text(encoding="utf-8")
+    try:
+        version, build = load_project_versions(project)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
     mac_info = plistlib.loads((ROOT / "Resources/Info.plist").read_bytes())
     ios_info = plistlib.loads((ROOT / "Resources/Info-iOS.plist").read_bytes())
     share_info = plistlib.loads((ROOT / "Resources/Info-Share.plist").read_bytes())
@@ -40,14 +61,14 @@ def main() -> int:
             errors,
             f"{label} marketing version",
             payload.get("CFBundleShortVersionString"),
-            VERSION,
+            version,
         )
-        add_equal(errors, f"{label} build", payload.get("CFBundleVersion"), BUILD)
+        add_equal(errors, f"{label} build", payload.get("CFBundleVersion"), build)
         add_equal(errors, f"{label} executable", payload.get("CFBundleExecutable"), "OneReader")
 
     add_equal(errors, "Share Info bundle id", share_info.get("CFBundleIdentifier"), "$(PRODUCT_BUNDLE_IDENTIFIER)")
-    add_equal(errors, "Share Info marketing version", share_info.get("CFBundleShortVersionString"), VERSION)
-    add_equal(errors, "Share Info build", share_info.get("CFBundleVersion"), BUILD)
+    add_equal(errors, "Share Info marketing version", share_info.get("CFBundleShortVersionString"), version)
+    add_equal(errors, "Share Info build", share_info.get("CFBundleVersion"), build)
     add_equal(errors, "Share Info package type", share_info.get("CFBundlePackageType"), "XPC!")
     if not isinstance(share_info.get("NSExtension"), dict):
         errors.append("Share Info NSExtension dictionary is missing")
@@ -65,7 +86,6 @@ def main() -> int:
         errors.append("iPad orientations are missing")
 
     package = (ROOT / "Package.swift").read_text(encoding="utf-8")
-    project = (ROOT / "project.yml").read_text(encoding="utf-8")
     for expected in (
         f"ONEREADER_IOS_BUNDLE_IDENTIFIER: {BUNDLE_ID}",
         "ONEREADER_IOS_DISPLAY_NAME: OneReader",

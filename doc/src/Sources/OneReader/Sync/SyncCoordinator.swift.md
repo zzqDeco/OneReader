@@ -21,9 +21,10 @@ conflict-safe replication boundaries across:
   `CKRecord` serialization preserving archived `CKRecord` system fields
   (`recordChangeTag`).
 - `Sources/OneReader/Sync/CloudSyncTransport.swift`: `CloudSyncTransport`
-  protocol, safe runtime `CloudKitEntitlementChecker`, and deterministic
-  `InMemoryCloudSyncServer` / `InMemoryCloudSyncTransport` for automated
-  multi-device tests.
+  protocol, inert `DisabledCloudSyncTransport` for isolated test/preview
+  Libraries, and safe runtime `CloudKitEntitlementChecker`. Deterministic
+  `InMemoryCloudSyncServer` and `InMemoryCloudSyncTransport` test doubles live
+  in `Tests/OneReaderTests/Support/InMemoryCloudSyncTransport.swift`.
 - `Sources/OneReader/Sync/CloudKitSyncTransport.swift`: Apple `CKSyncEngine` +
   `CKSyncEngineDelegate` implementation bound to `OneReaderLibraryZone` in the
   user's private iCloud database.

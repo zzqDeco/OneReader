@@ -15,8 +15,8 @@ packages:
 
 settings:
   base:
-    CURRENT_PROJECT_VERSION: 9
-    MARKETING_VERSION: 0.5.1
+    CURRENT_PROJECT_VERSION: &current_project_version "9"
+    MARKETING_VERSION: &marketing_version "0.5.1"
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_VERSION: 6.0
     ONEREADER_IOS_BUNDLE_IDENTIFIER: io.github.zzqDeco.OneReader
@@ -45,7 +45,6 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         OneReaderCloudKitContainerID: $(ONEREADER_CLOUDKIT_CONTAINER_ID)
-        OneReaderCloudKitEnabled: $(ONEREADER_CLOUDKIT_ENABLED)
         CFBundleDisplayName: OneReader
         CFBundleURLTypes:
           - CFBundleURLName: io.github.zzqDeco.OneReader.notes
@@ -71,8 +70,8 @@ targets:
         CFBundleInfoDictionaryVersion: "6.0"
         CFBundleName: OneReader
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "0.5.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: *marketing_version
+        CFBundleVersion: *current_project_version
         LSMinimumSystemVersion: "26.1"
         NSHighResolutionCapable: true
         NSPrincipalClass: NSApplication
@@ -131,8 +130,8 @@ targets:
         CFBundleInfoDictionaryVersion: "6.0"
         CFBundleName: OneReader
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "0.5.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: *marketing_version
+        CFBundleVersion: *current_project_version
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: true
         UIFileSharingEnabled: true
@@ -174,8 +173,8 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         OneReaderCaptureAppGroup: $(ONEREADER_CAPTURE_APP_GROUP)
         CFBundleDisplayName: OneReader
-        CFBundleShortVersionString: "0.5.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: *marketing_version
+        CFBundleVersion: *current_project_version
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
@@ -201,6 +200,7 @@ targets:
     deploymentTarget: "26.1"
     sources:
       - path: Tests/OneReaderiOSTests
+      - path: Tests/OneReaderTests/Support
     dependencies:
       - target: OneReader-iOS
     settings:

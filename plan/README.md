@@ -33,7 +33,7 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 | [Local OCR](local-ocr.plan.md) | Immutable local recognition, original-region reading and revision-safe evidence | Delivered |
 | [v0.3.3 reader maintenance release](release-v0.3.3.plan.md) | Candidate physical-iPhone regression, protected promotion, preview publication and downloaded-artifact verification | Delivered |
 | [PDF native order and viewport recovery](pdf-native-order-viewport.plan.md) | First-page/spine ordering and complete zoomed mixed-width PDF viewport recovery; accepted into dev | Delivered |
-| [iPhone file import and PDF zoom](ios-import-pdf-zoom.plan.md) | Retained picker requests, native pinch, mixed-width canvas alignment and real-device regressions | Active |
+| [iPhone file import and PDF zoom](ios-import-pdf-zoom.plan.md) | Retained picker requests, native pinch, mixed-width canvas alignment and real-device regressions | Delivered |
 | [Markdown full-text search recovery](markdown-fulltext-index.plan.md) | Complete text indexing, existing-index rebuild, and anchored search acceptance for v0.3.3; accepted into dev | Delivered |
 | [v0.3.2 reading recovery release](release-v0.3.2.plan.md) | Protected promotion, Developer Preview publication, and downloaded-artifact verification | Delivered |
 | [Cross-format reading recovery](cross-format-reading-recovery.plan.md) | Physical PDF/EPUB/HTML gestures and visible-position restoration against isolated managed Library data | Delivered |

@@ -111,8 +111,8 @@ extension AppModel {
     func executeIntentAgentPipeline(
         spaceID: String,
         generation: UUID,
-        goal: String,
-        skipHighConfidenceRouting: Bool = true,
+        goal: String? = nil,
+        skipHighConfidenceRouting: Bool? = true,
         routingAfterSourceID: String? = nil
     ) async {
         guard selectedSpaceID == spaceID,
@@ -144,7 +144,7 @@ extension AppModel {
             let installed = try? database.fetchAdapterPlan(snapshotID: snapshotID)
             if Self.shouldSkipAdapterRouting(
                 installedPlan: installed,
-                skipHighConfidenceRouting: skipHighConfidenceRouting
+                skipHighConfidenceRouting: skipHighConfidenceRouting == true
             ) {
                 continue
             }
@@ -162,7 +162,7 @@ extension AppModel {
             routedAnySource = true
         }
 
-        if routedAnySource,
+        if (routedAnySource || skipHighConfidenceRouting == nil),
            selectedSpaceID == spaceID,
            workspaceGeneration == generation,
            let selectedSourceID,
@@ -183,18 +183,7 @@ extension AppModel {
 
         guard selectedSpaceID == spaceID,
               workspaceGeneration == generation else { return }
-        guard await runAgentTask(
-            .materializeGraph,
-            spaceID: spaceID,
-            pipeline: .readingStructure,
-            goal: goal,
-            skipHighConfidenceRouting: skipHighConfidenceRouting,
-            generation: generation
-        ) == .completed else { return }
-
-        guard selectedSpaceID == spaceID,
-              workspaceGeneration == generation else { return }
-        await executeAgentPipelineAfterMaterialize(
+        await executeAgentPipelineAfterScout(
             spaceID: spaceID,
             generation: generation,
             goal: goal,

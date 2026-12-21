@@ -1,6 +1,6 @@
 # iPhone File Import and PDF Zoom
 
-Status: Active
+Status: Delivered
 
 Branch: `fix/ios-import-pdf-zoom`
 

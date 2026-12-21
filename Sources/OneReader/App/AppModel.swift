@@ -899,7 +899,9 @@ final class AppModel: ObservableObject {
         activeHighlightID = nil
         cancelPendingAnnotationEditorLoad()
         let requestedLocator = locator ?? currentProgress.sourcePositions[sourceID]?.locator
-        bilingualReading.sourceWillChange(spaceID: spaceID, sourceID: sourceID, snapshotID: snapshotID)
+        if isBilingualReadingAvailable || bilingualReading.hasActiveSession {
+            bilingualReading.sourceWillChange(spaceID: spaceID, sourceID: sourceID, snapshotID: snapshotID)
+        }
         let previousLocator = presentationDocument?.locator
         let scopeChanged = selectedSourceID != sourceID
             || selectedSnapshot?.id != snapshotID
@@ -1257,7 +1259,9 @@ final class AppModel: ObservableObject {
               let source = selectedSource,
               source.id == locator.sourceID,
               source.latestSnapshotID == locator.snapshotID else { return }
-        if !fromBilingual { bilingualReading.originalReaderBecameActive() }
+        if !fromBilingual, (isBilingualReadingAvailable || bilingualReading.hasActiveSession) {
+            bilingualReading.originalReaderBecameActive()
+        }
         let saveID = UUID()
         pendingPositionUpdate = PendingReadingPosition(
             id: saveID,
@@ -1994,7 +1998,12 @@ final class AppModel: ObservableObject {
         guard let spaceID = selectedSpaceID else { return }
         let generation = workspaceGeneration
         agentTask = Task { [weak self] in
-            await self?.executeAgentPipeline(spaceID: spaceID, generation: generation)
+            await self?.executeIntentAgentPipeline(
+                spaceID: spaceID,
+                generation: generation,
+                goal: nil,
+                skipHighConfidenceRouting: nil
+            )
         }
     }
 
@@ -2694,76 +2703,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func executeAgentPipeline(
-        spaceID: String,
-        generation: UUID,
-        routingAfterSourceID: String? = nil
-    ) async {
-        guard selectedSpaceID == spaceID,
-              workspaceGeneration == generation,
-              let database else { return }
-        let manifest: [String: String]
-        do {
-            manifest = try database.currentSnapshotManifest(spaceID: spaceID)
-        } catch {
-            if selectedSpaceID == spaceID, workspaceGeneration == generation {
-                notice = AppNotice(title: "阅读辅助无法启动", message: error.localizedDescription)
-            }
-            return
-        }
-
-        let orderedSourceIDs = manifest.keys.sorted()
-        let sourceIDsToRoute: ArraySlice<String>
-        if let routingAfterSourceID,
-           let index = orderedSourceIDs.firstIndex(of: routingAfterSourceID) {
-            sourceIDsToRoute = orderedSourceIDs[orderedSourceIDs.index(after: index)...]
-        } else {
-            sourceIDsToRoute = orderedSourceIDs[...]
-        }
-        for sourceID in sourceIDsToRoute {
-            guard selectedSpaceID == spaceID,
-                  workspaceGeneration == generation,
-                  let snapshotID = manifest[sourceID] else { return }
-            let installed = try? database.fetchAdapterPlan(snapshotID: snapshotID)
-            if installed?.isUserOverride == true
-                || installed?.id.hasPrefix("agent-adapter-plan:") == true {
-                continue
-            }
-            let state = await runAgentTask(
-                .routeAdapters,
-                spaceID: spaceID,
-                pipeline: .readingStructure,
-                targetSourceID: sourceID,
-                targetSnapshotID: snapshotID,
-                generation: generation
-            )
-            guard state == .completed else { return }
-        }
-
-        if selectedSpaceID == spaceID,
-           workspaceGeneration == generation,
-           let selectedSourceID,
-           manifest[selectedSourceID] != nil {
-            openSource(selectedSourceID)
-        }
-        await executeDownstreamAgentPipeline(spaceID: spaceID, generation: generation)
-    }
-
-    func executeDownstreamAgentPipeline(
-        spaceID: String,
-        generation: UUID
-    ) async {
-        guard selectedSpaceID == spaceID,
-              workspaceGeneration == generation else { return }
-        guard await runAgentTask(
-            .scoutSpace,
-            spaceID: spaceID,
-            pipeline: .readingStructure,
-            generation: generation
-        ) == .completed else { return }
-        await executeAgentPipelineAfterScout(spaceID: spaceID, generation: generation)
-    }
-
     func executeAgentPipelineAfterScout(
         spaceID: String,
         generation: UUID,
@@ -2809,21 +2748,13 @@ final class AppModel: ObservableObject {
         guard request.pipeline == .readingStructure else { return }
         switch request.task {
         case .routeAdapters:
-            if request.goal != nil || request.skipHighConfidenceRouting != nil {
-                await executeIntentAgentPipeline(
-                    spaceID: spaceID,
-                    generation: generation,
-                    goal: request.goal ?? ReadingGoal.systematic.rawValue,
-                    skipHighConfidenceRouting: request.skipHighConfidenceRouting ?? true,
-                    routingAfterSourceID: request.targetSourceID
-                )
-            } else {
-                await executeAgentPipeline(
-                    spaceID: spaceID,
-                    generation: generation,
-                    routingAfterSourceID: request.targetSourceID
-                )
-            }
+            await executeIntentAgentPipeline(
+                spaceID: spaceID,
+                generation: generation,
+                goal: request.goal,
+                skipHighConfidenceRouting: request.skipHighConfidenceRouting ?? (request.goal != nil ? true : nil),
+                routingAfterSourceID: request.targetSourceID
+            )
         case .scoutSpace:
             await executeAgentPipelineAfterScout(
                 spaceID: spaceID, generation: generation, goal: request.goal,
@@ -2837,17 +2768,6 @@ final class AppModel: ObservableObject {
             )
         case .projectRoute, .answerWithEvidence, .translateFragments:
             return
-        }
-    }
-
-    private func scheduleDownstreamAgentPipeline(for spaceID: String) {
-        guard selectedSpaceID == spaceID, activeProvider != nil else { return }
-        let generation = workspaceGeneration
-        agentTask = Task { [weak self] in
-            await self?.executeDownstreamAgentPipeline(
-                spaceID: spaceID,
-                generation: generation
-            )
         }
     }
 
@@ -3208,7 +3128,9 @@ final class AppModel: ObservableObject {
         guard let selectedSpaceID,
               spaceID == nil || spaceID == selectedSpaceID else { return }
         loadAgentActivity(spaceID: selectedSpaceID)
-        bilingualReading.providerDidChange(activeProvider)
+        if isBilingualReadingAvailable || bilingualReading.hasActiveSession {
+            bilingualReading.providerDidChange(activeProvider)
+        }
     }
 
     func refreshReadingStructureState(spaceID: String) throws {

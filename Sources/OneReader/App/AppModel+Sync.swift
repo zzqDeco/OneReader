@@ -14,9 +14,7 @@ extension AppModel {
         } else if libraryRootURL != nil {
             // Isolated test or acceptance Libraries never touch production iCloud containers
             // unless a test injects an explicit transport factory.
-            transport = InMemoryCloudSyncTransport(
-                server: InMemoryCloudSyncServer(),
-                database: database,
+            transport = DisabledCloudSyncTransport(
                 availability: .missingEntitlement(
                     reason: "当前为隔离测试资料库，已禁用真实 iCloud 连接。"
                 )

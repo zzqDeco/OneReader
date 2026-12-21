@@ -96,6 +96,7 @@ actor SourceRevisionBarrier {
     }
 }
 
+#if DEBUG
 protocol AgentCommitInterlock: Sendable {
     func beforeFinalCommit(runID: String) async
 }
@@ -111,6 +112,7 @@ protocol AgentSessionCancellationInterlock: Sendable {
 protocol AgentSessionStartInterlock: Sendable {
     func afterRunPersisted(runID: String) async
 }
+#endif
 
 struct ReadingTurnLoop: Sendable {
     static let maxValidationRetries = 3
@@ -121,8 +123,10 @@ struct ReadingTurnLoop: Sendable {
     let secretStore: any ProviderSecretStore
     let driverFactory: any ReadingAgentDriverFactory
     let limits: AgentRuntimeLimits
+#if DEBUG
     let commitInterlock: (any AgentCommitInterlock)?
     let providerBindingInterlock: (any AgentProviderBindingInterlock)?
+#endif
 
     func run(
         run: AgentRun,
@@ -146,7 +150,9 @@ struct ReadingTurnLoop: Sendable {
                 metadata: ["task": request.task.rawValue]
             )
 
+#if DEBUG
             await providerBindingInterlock?.beforeProviderBindingCheck(runID: run.id)
+#endif
             guard let profile else { throw ReadingAgentError.noProvider }
             try ProviderPolicy.validateProfile(profile)
             guard let destinationIdentity = run.providerDestinationIdentity,
@@ -374,7 +380,9 @@ struct ReadingTurnLoop: Sendable {
             )
             usageMetadata["usageMeasurement"] = "host-conservative-upper-bound"
         }
+#if DEBUG
         await commitInterlock?.beforeFinalCommit(runID: run.id)
+#endif
         try Task.checkCancellation()
         switch disposition {
         case let .waitingForUser(reason, candidate):
@@ -488,14 +496,17 @@ actor ReadingAgentSession {
     private let clock: AgentGenerationClock
     private let loop: ReadingTurnLoop
     private let sourceRevisionBarrier: SourceRevisionBarrier
+#if DEBUG
     private let cancellationInterlock: (any AgentSessionCancellationInterlock)?
     private let startInterlock: (any AgentSessionStartInterlock)?
+#endif
     private var activeTask: Task<Void, Never>?
     private var activeRunID: String?
     private var activeGeneration: Int?
     private var activeRecorder: AgentEventRecorder?
     private var pendingStartID: UUID?
 
+#if DEBUG
     init(
         spaceID: String,
         database: LibraryDatabase,
@@ -528,6 +539,32 @@ actor ReadingAgentSession {
             providerBindingInterlock: providerBindingInterlock
         )
     }
+#else
+    init(
+        spaceID: String,
+        database: LibraryDatabase,
+        toolHost: ReadingToolHost,
+        validator: AgentOutputValidator,
+        secretStore: any ProviderSecretStore,
+        driverFactory: any ReadingAgentDriverFactory = DefaultReadingAgentDriverFactory(),
+        limits: AgentRuntimeLimits = .standard,
+        sourceRevisionBarrier: SourceRevisionBarrier = SourceRevisionBarrier()
+    ) throws {
+        self.spaceID = spaceID
+        self.database = database
+        self.sourceRevisionBarrier = sourceRevisionBarrier
+        let generation = try database.fetchAgentSession(spaceID: spaceID)?.generation ?? 0
+        clock = AgentGenerationClock(initialGeneration: generation)
+        loop = ReadingTurnLoop(
+            database: database,
+            toolHost: toolHost,
+            validator: validator,
+            secretStore: secretStore,
+            driverFactory: driverFactory,
+            limits: limits
+        )
+    }
+#endif
 
     func start(_ request: AgentRunRequest) async throws -> AgentRunHandle {
         try await start(request, resumedFrom: nil)
@@ -676,7 +713,9 @@ actor ReadingAgentSession {
         if let generation {
             _ = await clock.invalidate(ifCurrent: generation)
         }
+#if DEBUG
         await cancellationInterlock?.afterClockInvalidation()
+#endif
         if let event {
             try? await recorder?.publishPersisted(event)
             await recorder?.finish()
@@ -793,7 +832,9 @@ actor ReadingAgentSession {
         }
         var recorder: AgentEventRecorder?
         do {
+#if DEBUG
             await startInterlock?.afterRunPersisted(runID: run.id)
+#endif
             try Task.checkCancellation()
             try requirePendingStart(startID)
 
@@ -980,11 +1021,14 @@ actor ReadingAgentRuntime {
     private let secretStore: any ProviderSecretStore
     private let driverFactory: any ReadingAgentDriverFactory
     private let limits: AgentRuntimeLimits
+#if DEBUG
     private let commitInterlock: (any AgentCommitInterlock)?
     private let providerBindingInterlock: (any AgentProviderBindingInterlock)?
+#endif
     private let sourceRevisionBarrier: SourceRevisionBarrier
     private var sessions: [String: ReadingAgentSession] = [:]
 
+#if DEBUG
     init(
         database: LibraryDatabase,
         toolHost: ReadingToolHost,
@@ -1006,12 +1050,32 @@ actor ReadingAgentRuntime {
         self.providerBindingInterlock = providerBindingInterlock
         self.sourceRevisionBarrier = sourceRevisionBarrier
     }
+#else
+    init(
+        database: LibraryDatabase,
+        toolHost: ReadingToolHost,
+        validator: AgentOutputValidator,
+        secretStore: any ProviderSecretStore = KeychainProviderSecretStore(),
+        driverFactory: any ReadingAgentDriverFactory = DefaultReadingAgentDriverFactory(),
+        limits: AgentRuntimeLimits = .standard,
+        sourceRevisionBarrier: SourceRevisionBarrier = SourceRevisionBarrier()
+    ) {
+        self.database = database
+        self.toolHost = toolHost
+        self.validator = validator
+        self.secretStore = secretStore
+        self.driverFactory = driverFactory
+        self.limits = limits
+        self.sourceRevisionBarrier = sourceRevisionBarrier
+    }
+#endif
 
     func session(forSpaceID spaceID: String) async throws -> ReadingAgentSession {
         guard !(await sourceRevisionBarrier.isBlocked(spaceID: spaceID)) else {
             throw ReadingAgentError.runNotCurrent
         }
         if let session = sessions[spaceID] { return session }
+#if DEBUG
         let session = try ReadingAgentSession(
             spaceID: spaceID,
             database: database,
@@ -1024,6 +1088,18 @@ actor ReadingAgentRuntime {
             providerBindingInterlock: providerBindingInterlock,
             sourceRevisionBarrier: sourceRevisionBarrier
         )
+#else
+        let session = try ReadingAgentSession(
+            spaceID: spaceID,
+            database: database,
+            toolHost: toolHost,
+            validator: validator,
+            secretStore: secretStore,
+            driverFactory: driverFactory,
+            limits: limits,
+            sourceRevisionBarrier: sourceRevisionBarrier
+        )
+#endif
         sessions[spaceID] = session
         return session
     }

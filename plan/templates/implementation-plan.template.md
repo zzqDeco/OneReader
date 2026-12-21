@@ -51,5 +51,5 @@ Dependencies: `<plan links or none>`
 - [ ] Unified validation passes
 - [ ] Native acceptance recorded
 - [ ] Current-state and source docs synchronized
-- [ ] Branch merged into `dev`
+- [ ] Branch merged into `main`
 - [ ] Status changed to Delivered

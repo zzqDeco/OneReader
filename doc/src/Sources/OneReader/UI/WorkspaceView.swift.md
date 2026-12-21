@@ -1,4 +1,4 @@
-# `Sources/OneReader/UI/WorkspaceViewV2.swift`
+# `Sources/OneReader/UI/WorkspaceView.swift`
 
 Owns the Library-first Apple-platform composition, generic import surfaces,
 toolbar actions, removal/large-import confirmations, and drag/drop.

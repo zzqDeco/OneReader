@@ -517,18 +517,6 @@ extension LibraryDatabase {
         }
     }
 
-    func clearPendingSyncChanges(_ keys: [SyncRecordKey]) throws {
-        guard !keys.isEmpty else { return }
-        try pool.write { db in
-            for key in keys {
-                try db.execute(
-                    sql: "DELETE FROM sync_pending_changes WHERE record_type = ? AND record_id = ?",
-                    arguments: [key.type.rawValue, key.recordID]
-                )
-            }
-        }
-    }
-
     func markPendingSyncChangeFailed(_ key: SyncRecordKey, error: String) throws {
         try pool.write { db in
             try db.execute(
@@ -753,13 +741,6 @@ extension LibraryDatabase {
         }
     }
 
-    func saveDeferredSyncEnvelope(_ envelope: SyncEnvelope) throws {
-        let data = try Self.syncJSONEncoder.encode(envelope)
-        try pool.write { db in
-            try Self.saveDeferredSyncEnvelopeData(data, key: envelope.key, in: db)
-        }
-    }
-
     static func saveDeferredSyncEnvelopeData(
         _ data: Data,
         key: SyncRecordKey,
@@ -800,18 +781,6 @@ extension LibraryDatabase {
                         value: identifier
                     )
                 }
-            }
-        }
-    }
-
-    func deleteDeferredSyncEnvelopes(_ keys: [SyncRecordKey]) throws {
-        guard !keys.isEmpty else { return }
-        try pool.write { db in
-            for key in keys {
-                try db.execute(
-                    sql: "DELETE FROM sync_deferred_records WHERE record_type = ? AND record_id = ?",
-                    arguments: [key.type.rawValue, key.recordID]
-                )
             }
         }
     }
