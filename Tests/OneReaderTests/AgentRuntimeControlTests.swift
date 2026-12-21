@@ -1,5 +1,4 @@
 import Foundation
-import SwiftAgent
 import XCTest
 @testable import OneReader
 

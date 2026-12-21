@@ -2,8 +2,10 @@
 
 Owns Provider profile validation, endpoint canonicalization, destination
 identity, and error/metadata redaction. It rejects URL credentials, query,
-fragment, insecure remote transport, non-loopback Ollama, empty model IDs, and
-invalid context or timeout bounds before persistence or SDK construction.
+fragment, insecure remote transport, empty model IDs, and invalid context or
+timeout bounds before persistence or client construction. Remote OpenAI
+Responses and Anthropic Messages endpoints require HTTPS; Apple on-device runs
+locally with no network endpoint.
 
 The destination identity hashes Provider kind plus canonical effective
 endpoint. Remote disclosure uses this value in addition to Space and profile

@@ -129,11 +129,10 @@ Provider protocol, or Agent tool would violate the shared-product contract.
   materials still use read-only bookmarks and are never edited. The export
   writes only a new child directory of the destination chosen for that run;
   broad absolute-path and home-relative write exceptions remain forbidden.
-- iOS/iPadOS add no private entitlement. File access comes from the document
-  picker; ordinary client networking follows the platform sandbox.
-- The iOS plist explains local-network access used only for a user-configured
-  local Provider such as Ollama and permits local endpoint transport without
-  broadly allowing insecure internet traffic.
+- iOS/iPadOS add no private entitlement and no local-network or ATS local
+  networking exception. File access comes from the document picker; ordinary
+  client networking follows the platform sandbox and HTTPS-only remote Provider
+  policy.
 - Provider secrets remain in the device Keychain. Source bytes leave a device
   only after the existing endpoint-bound Provider disclosure.
 

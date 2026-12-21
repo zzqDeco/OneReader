@@ -55,8 +55,8 @@ final class ReaderFeatureIntegrationTests: XCTestCase {
             fixture.body, locator: annotation.locator, markdown: true
         )
         let segment = try XCTUnwrap(segments.first { $0.originalText.contains("original paragraph") })
-        let profile = ProviderProfile(displayName: "Fixture only", kind: .ollama,
-            endpoint: URL(string: "http://127.0.0.1:11434"), modelID: "never-called", isDefault: false)
+        let profile = ProviderProfile(displayName: "Fixture only", kind: .appleOnDevice,
+            endpoint: nil, modelID: "never-called", isDefault: false)
         let settings = try TranslationSettings(sourceLanguage: .automatic, targetLanguage: .simplifiedChinese, profile: profile)
         let translation = CachedTranslation(key: try segment.cacheKey(settings: settings),
             schemaVersion: TranslationSettings.schemaVersion, promptVersion: TranslationSettings.promptVersion,

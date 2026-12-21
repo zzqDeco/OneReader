@@ -30,7 +30,6 @@ Requirements:
 - Network access only when importing a remote source or using a remote Provider
 
 ```bash
-scripts/bootstrap-dependencies.sh
 swift run OneReaderApp
 ```
 
@@ -93,11 +92,6 @@ reading progress/history, and annotations/tags while keeping API keys, local fil
 bookmarks, and FTS search indexes strictly device-local. Default ad-hoc macOS and
 Personal Team iOS builds degrade safely to offline mode until signed with a paid
 Apple Developer Team and CloudKit entitlements; see [CloudKit sync](doc/cloud-sync.md).
-
-Run the bootstrap once before opening the project. It configures an ignored
-local mirror for one
-unused SwiftAgent transitive product whose upstream manifest requires a newer
-Swift tools version; it does not download or link that peer implementation.
 
 ## Validate
 

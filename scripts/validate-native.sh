@@ -4,7 +4,6 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 lock_digest_before="$(shasum -a 256 "$repo_root/Package.resolved" | awk '{print $1}')"
 
-"$repo_root/scripts/bootstrap-dependencies.sh"
 swift package --package-path "$repo_root" resolve
 lock_digest_after_resolve="$(shasum -a 256 "$repo_root/Package.resolved" | awk '{print $1}')"
 [[ "$lock_digest_before" == "$lock_digest_after_resolve" ]]
@@ -24,7 +23,7 @@ else
   git -C "$repo_root" diff --cached --check
 fi
 swift test --package-path "$repo_root"
-ONEREADER_SKIP_PREFLIGHT=1 "$repo_root/scripts/package-app.sh"
+"$repo_root/scripts/package-app.sh"
 lock_digest_after_package="$(shasum -a 256 "$repo_root/Package.resolved" | awk '{print $1}')"
 [[ "$lock_digest_before" == "$lock_digest_after_package" ]]
 codesign --verify --deep --strict --verbose=2 "$repo_root/dist/OneReader.app"

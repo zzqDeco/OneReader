@@ -43,7 +43,7 @@ architecture document.
 | iOS live PDF zoom and fit-width ownership | [PDF zoom controller](Sources/OneReader/UI/PDFZoomController+iOS.swift.md) |
 | Reading Agent session and turn lifecycle | [Reading Agent runtime](Sources/OneReader/Agent/ReadingAgentRuntime.swift.md) |
 | Agent domain records and hard budgets | [Agent models](Sources/OneReader/Agent/AgentModels.swift.md) |
-| SwiftAgent projection and bounded model bridge | [SwiftAgent model driver](Sources/OneReader/Agent/SwiftAgentModelDriver.swift.md) |
+| Native Agent projection, wire clients, and bounded driver | [Native Agent model driver](Sources/OneReader/Agent/NativeAgentModelDriver.swift.md) |
 | Apple Foundation Models trust separation | [Apple on-device model](Sources/OneReader/Agent/AppleOnDeviceLanguageModel.swift.md) |
 | Agent budgets and context projection | [Runtime control](Sources/OneReader/Agent/RuntimeControl.swift.md) |
 | Provider validation and disclosure identity | [Provider policy](Sources/OneReader/Agent/ProviderPolicy.swift.md) |

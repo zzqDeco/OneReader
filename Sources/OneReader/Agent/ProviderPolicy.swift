@@ -16,12 +16,6 @@ enum ProviderPolicy {
                 profile.endpoint ?? URL(string: "https://api.anthropic.com")!,
                 allowsLoopbackHTTP: false
             )
-        case .ollama:
-            return try validate(
-                profile.endpoint ?? URL(string: "http://127.0.0.1:11434")!,
-                allowsLoopbackHTTP: true,
-                requiresLoopback: true
-            )
         }
     }
 
@@ -173,7 +167,7 @@ enum ProviderPolicy {
         try validateProfile(profile)
         switch profile.kind {
         case .openAIResponses, .anthropicMessages: return true
-        case .appleOnDevice, .ollama: return false
+        case .appleOnDevice: return false
         }
     }
 

@@ -14,10 +14,6 @@ binary_dir="$contents_dir/MacOS"
 resource_dir="$contents_dir/Resources"
 entitlements="$repo_root/Resources/OneReader.entitlements"
 
-if [[ "${ONEREADER_SKIP_PREFLIGHT:-0}" != "1" ]]; then
-  "$repo_root/scripts/bootstrap-dependencies.sh"
-fi
-
 swift build \
   --package-path "$repo_root" \
   --configuration "$configuration" \
@@ -67,34 +63,11 @@ mkdir -p "$license_dir"
 
 license_sources=(
   "GRDB.swift:.build/checkouts/GRDB.swift/LICENSE"
-  "JSONSchema:.build/checkouts/JSONSchema/LICENSE.md"
-  "OpenFoundationModels:.build/checkouts/OpenFoundationModels/LICENSE"
   "SwiftSoup:.build/checkouts/SwiftSoup/LICENSE"
   "ZIPFoundation:.build/checkouts/ZIPFoundation/LICENSE"
-  "eventsource:.build/checkouts/eventsource/LICENSE.md"
-  "swift-actor-runtime:.build/checkouts/swift-actor-runtime/LICENSE"
-  "swift-atomics:.build/checkouts/swift-atomics/LICENSE.txt"
   "swift-cmark:.build/checkouts/swift-cmark/COPYING"
-  "swift-collections:.build/checkouts/swift-collections/LICENSE.txt"
-  "swift-configuration:.build/checkouts/swift-configuration/LICENSE.txt"
-  "swift-configuration-NOTICE:.build/checkouts/swift-configuration/NOTICE.txt"
-  "swift-distributed-tracing:.build/checkouts/swift-distributed-tracing/LICENSE.txt"
-  "swift-log:.build/checkouts/swift-log/LICENSE.txt"
-  "swift-log-NOTICE:.build/checkouts/swift-log/NOTICE.txt"
   "swift-markdown:.build/checkouts/swift-markdown/LICENSE.txt"
   "swift-markdown-NOTICE:.build/checkouts/swift-markdown/NOTICE.txt"
-  "swift-metrics:.build/checkouts/swift-metrics/LICENSE.txt"
-  "swift-metrics-NOTICE:.build/checkouts/swift-metrics/NOTICE.txt"
-  "swift-nio:.build/checkouts/swift-nio/LICENSE.txt"
-  "swift-nio-NOTICE:.build/checkouts/swift-nio/NOTICE.txt"
-  "swift-sdk:.build/checkouts/swift-sdk/LICENSE"
-  "swift-service-context:.build/checkouts/swift-service-context/LICENSE.txt"
-  "swift-service-context-NOTICE:.build/checkouts/swift-service-context/NOTICE.txt"
-  "swift-service-lifecycle:.build/checkouts/swift-service-lifecycle/LICENSE.txt"
-  "swift-service-lifecycle-NOTICE:.build/checkouts/swift-service-lifecycle/NOTICE.txt"
-  "swift-syntax:.build/checkouts/swift-syntax/LICENSE.txt"
-  "swift-system:.build/checkouts/swift-system/LICENSE.txt"
-  "swift-yaml:.build/checkouts/swift-yaml/LICENSE"
 )
 
 for entry in "${license_sources[@]}"; do

@@ -4,12 +4,11 @@ enum ProviderKind: String, Codable, CaseIterable, Sendable {
     case appleOnDevice
     case openAIResponses
     case anthropicMessages
-    case ollama
 
     var requiresSecret: Bool {
         switch self {
         case .openAIResponses, .anthropicMessages: true
-        case .appleOnDevice, .ollama: false
+        case .appleOnDevice: false
         }
     }
 

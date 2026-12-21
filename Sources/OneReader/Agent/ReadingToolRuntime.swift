@@ -1,31 +1,105 @@
 import Foundation
-import SwiftAgent
 
-@Generable
-struct GeneratedReadingToolArguments: Sendable {
-    @Guide(description: "Source identifier from listSources; empty when not needed")
+struct GeneratedReadingToolArguments: Codable, Hashable, Sendable {
     let sourceID: String
-
-    @Guide(description: "Exact snapshot identifier from listSources; empty when not needed")
     let snapshotID: String
-
-    @Guide(description: "Registered adapter identifier; empty when not needed")
     let adapterID: String
-
-    @Guide(description: "A complete OneReader Locator encoded as JSON; empty when not needed")
     let locatorJSON: String
-
-    @Guide(description: "Search query; empty when not needed")
     let query: String
-
-    @Guide(description: "Requested item count, never above documented limits")
     let limit: Int
-
-    @Guide(description: "Artifact handle returned by a previous tool; empty when not needed")
     let artifactID: String
-
-    @Guide(description: "Byte offset when reading an artifact handle")
     let offset: Int
+
+    init(
+        sourceID: String = "",
+        snapshotID: String = "",
+        adapterID: String = "",
+        locatorJSON: String = "",
+        query: String = "",
+        limit: Int = 0,
+        artifactID: String = "",
+        offset: Int = 0
+    ) {
+        self.sourceID = sourceID
+        self.snapshotID = snapshotID
+        self.adapterID = adapterID
+        self.locatorJSON = locatorJSON
+        self.query = query
+        self.limit = limit
+        self.artifactID = artifactID
+        self.offset = offset
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourceID
+        case snapshotID
+        case adapterID
+        case locatorJSON
+        case query
+        case limit
+        case artifactID
+        case offset
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sourceID = try container.decodeIfPresent(String.self, forKey: .sourceID) ?? ""
+        snapshotID = try container.decodeIfPresent(String.self, forKey: .snapshotID) ?? ""
+        adapterID = try container.decodeIfPresent(String.self, forKey: .adapterID) ?? ""
+        if let stringValue = try? container.decodeIfPresent(String.self, forKey: .locatorJSON) {
+            locatorJSON = stringValue
+        } else if let objectValue = try container.decodeIfPresent(
+            AgentJSONValue.self,
+            forKey: .locatorJSON
+        ), objectValue != .null {
+            locatorJSON = try objectValue.encodedJSONString()
+        } else {
+            locatorJSON = ""
+        }
+        query = try container.decodeIfPresent(String.self, forKey: .query) ?? ""
+        limit = try container.decodeIfPresent(Int.self, forKey: .limit) ?? 0
+        artifactID = try container.decodeIfPresent(String.self, forKey: .artifactID) ?? ""
+        offset = try container.decodeIfPresent(Int.self, forKey: .offset) ?? 0
+    }
+
+    static let parametersSchema: AgentJSONValue = .object([
+        "type": .string("object"),
+        "properties": .object([
+            "sourceID": .object([
+                "type": .string("string"),
+                "description": .string("Source identifier from listSources; empty when not needed"),
+            ]),
+            "snapshotID": .object([
+                "type": .string("string"),
+                "description": .string("Exact snapshot identifier from listSources; empty when not needed"),
+            ]),
+            "adapterID": .object([
+                "type": .string("string"),
+                "description": .string("Registered adapter identifier; empty when not needed"),
+            ]),
+            "locatorJSON": .object([
+                "type": .string("string"),
+                "description": .string("A complete OneReader Locator encoded as JSON; empty when not needed"),
+            ]),
+            "query": .object([
+                "type": .string("string"),
+                "description": .string("Search query; empty when not needed"),
+            ]),
+            "limit": .object([
+                "type": .string("integer"),
+                "description": .string("Requested item count, never above documented limits"),
+            ]),
+            "artifactID": .object([
+                "type": .string("string"),
+                "description": .string("Artifact handle returned by a previous tool; empty when not needed"),
+            ]),
+            "offset": .object([
+                "type": .string("integer"),
+                "description": .string("Byte offset when reading an artifact handle"),
+            ]),
+        ]),
+        "additionalProperties": .bool(false),
+    ])
 }
 
 extension GeneratedReadingToolArguments {
@@ -43,10 +117,8 @@ extension GeneratedReadingToolArguments {
     }
 }
 
-struct ReadingToolPromptOutput: PromptRepresentable, Sendable {
+struct ReadingToolPromptOutput: Sendable {
     let value: String
-
-    var promptRepresentation: Prompt { Prompt(value) }
 }
 
 actor ReadingToolRuntime {
@@ -219,15 +291,26 @@ actor ReadingToolRuntime {
     }
 }
 
-protocol RuntimeReadingTool: Tool where Arguments == GeneratedReadingToolArguments,
-                                         Output == ReadingToolPromptOutput {
+protocol RuntimeReadingTool: AgentTool {
     var runtime: ReadingToolRuntime { get }
     var toolName: ReadingToolName { get }
 }
 
 extension RuntimeReadingTool {
-    func call(arguments: GeneratedReadingToolArguments) async throws -> ReadingToolPromptOutput {
-        try await runtime.execute(tool: toolName, arguments: arguments)
+    var parametersSchema: AgentJSONValue {
+        GeneratedReadingToolArguments.parametersSchema
+    }
+
+    func call(argumentsJSON: String) async throws -> String {
+        let trimmed = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = Data((trimmed.isEmpty ? "{}" : trimmed).utf8)
+        let arguments: GeneratedReadingToolArguments
+        do {
+            arguments = try JSONDecoder().decode(GeneratedReadingToolArguments.self, from: data)
+        } catch {
+            throw ReadingAgentError.invalidToolArguments("tool-arguments-schema")
+        }
+        return try await runtime.execute(tool: toolName, arguments: arguments).value
     }
 }
 
@@ -281,7 +364,7 @@ struct InspectPresentationTool: RuntimeReadingTool {
 }
 
 enum ReadingAgentToolRegistry {
-    static func tools(runtime: ReadingToolRuntime) -> [any Tool] {
+    static func tools(runtime: ReadingToolRuntime) -> [any AgentTool] {
         [
             ListSourcesTool(runtime: runtime),
             InspectCapabilitiesTool(runtime: runtime),

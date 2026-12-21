@@ -18,20 +18,17 @@ script is the local and Release build gate. It:
 1. checks out complete history;
 2. selects Xcode 26.6 explicitly on the ARM64 `macos-26` image and reports the
    Swift/Xcode toolchain;
-3. creates the deterministic ignored mirror for the pinned unused SwiftAgent
-   peer product with system/global Git configuration, signing, hooks,
-   attributes, and line-ending transforms disabled;
-4. runs `swift package resolve`, then verifies the committed dependency versions,
-   exact generated mirror revision, and a byte-unchanged `Package.resolved`;
-5. verifies Apple platform metadata, all 28 AppIcon slots, and that the checked
+3. runs `swift package resolve`, then verifies the exact 5 committed dependency
+   pins and a byte-unchanged `Package.resolved`;
+4. verifies Apple platform metadata, all 28 AppIcon slots, and that the checked
    Xcode project exactly regenerates from `project.yml`;
-6. runs whitespace and documentation-index checks;
-7. runs `swift test` and builds the SwiftPM release configuration;
-8. assembles and verifies an ad-hoc signed, sandboxed macOS `.app` bundle;
-9. builds the unsigned universal iPhone/iPad Simulator target with Xcode 26.6;
-10. repeats the lock digest checks after every build/package phase;
-11. validates release-ref rejection fixtures and schema metadata;
-12. uploads separate macOS Developer Preview and iOS Simulator artifacts.
+5. runs whitespace and documentation-index checks;
+6. runs `swift test` and builds the SwiftPM release configuration;
+7. assembles and verifies an ad-hoc signed, sandboxed macOS `.app` bundle;
+8. builds the unsigned universal iPhone/iPad Simulator target with Xcode 26.6;
+9. repeats the lock digest checks after every build/package phase;
+10. validates release-ref rejection fixtures and schema metadata;
+11. uploads separate macOS Developer Preview and iOS Simulator artifacts.
 
 Both CI and Release install the official XcodeGen 2.45.3 release archive and
 verify its pinned SHA-256 before use. The exact version, also encoded in

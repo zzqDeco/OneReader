@@ -1,9 +1,8 @@
 import Foundation
 import FoundationModels
 import OSLog
-import SwiftAgent
 
-final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unchecked Sendable {
+final class AppleOnDeviceLanguageModel: LanguageModel, @unchecked Sendable {
     private static let logger = Logger(
         subsystem: "io.github.zzqDeco.OneReader",
         category: "AppleOnDeviceModel"
@@ -20,9 +19,9 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
     }
 
     func generate(
-        transcript: OpenFoundationModels.Transcript,
-        options: OpenFoundationModels.GenerationOptions?
-    ) async throws -> OpenFoundationModels.Transcript.Entry {
+        transcript: Transcript,
+        options: GenerationOptions?
+    ) async throws -> Transcript.Entry {
         guard isAvailable else {
             throw ReadingAgentError.providerUnavailable("apple-model-unavailable")
         }
@@ -38,9 +37,9 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
     }
 
     func stream(
-        transcript: OpenFoundationModels.Transcript,
-        options: OpenFoundationModels.GenerationOptions?
-    ) -> AsyncThrowingStream<OpenFoundationModels.Transcript.Entry, Error> {
+        transcript: Transcript,
+        options: GenerationOptions?
+    ) -> AsyncThrowingStream<Transcript.Entry, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -85,7 +84,7 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
         Never invent tool names, never request writes, shell, network, sub-agents, MCP, or skills.
         """
 
-    static func render(_ transcript: OpenFoundationModels.Transcript) -> String {
+    static func render(_ transcript: Transcript) -> String {
         var hostInstructions: [String] = []
         var hostRequests: [String] = []
         var assistantState: [String] = []
@@ -96,10 +95,12 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
             case .instructions(let instructions):
                 hostInstructions.append(entry.description)
                 tools.append(contentsOf: instructions.toolDefinitions.map { tool in
-                    ApplePromptTool(
+                    let encodedParameters = (try? tool.parameters.encodedJSONString())
+                        ?? String(describing: tool.parameters)
+                    return ApplePromptTool(
                         name: tool.name,
                         description: tool.description,
-                        parameters: String(describing: tool.parameters)
+                        parameters: encodedParameters
                     )
                 })
             case .prompt:
@@ -131,7 +132,7 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
     }
 
     private static func nativeOptions(
-        _ options: OpenFoundationModels.GenerationOptions?
+        _ options: GenerationOptions?
     ) -> FoundationModels.GenerationOptions {
         FoundationModels.GenerationOptions(
             temperature: options?.temperature,
@@ -139,7 +140,7 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
         )
     }
 
-    private static func allowedTools(_ transcript: OpenFoundationModels.Transcript) -> Set<String> {
+    private static func allowedTools(_ transcript: Transcript) -> Set<String> {
         Set(transcript.compactMap { entry -> [String]? in
             guard case .instructions(let instructions) = entry else { return nil }
             return instructions.toolDefinitions.map(\.name)
@@ -149,11 +150,8 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
     static func convert(
         _ content: String,
         allowedTools: Set<String>
-    ) throws -> OpenFoundationModels.Transcript.Entry {
-        let normalized = content
-            .replacingOccurrences(of: "```json", with: "")
-            .replacingOccurrences(of: "```", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    ) throws -> Transcript.Entry {
+        let normalized = NativeToolLoop.stripMarkdownFences(content)
         if let data = normalized.data(using: .utf8),
            let header = try? JSONDecoder().decode(AppleModelEnvelopeHeader.self, from: data),
            header.type == "tool_calls" || header.type == "response" {
@@ -175,33 +173,32 @@ final class AppleOnDeviceLanguageModel: OpenFoundationModels.LanguageModel, @unc
                     guard case .object = argumentsValue else {
                         throw ReadingAgentError.invalidToolArguments("apple-tool-arguments-not-object")
                     }
-                    let argumentsData = try JSONEncoder().encode(argumentsValue)
-                    let argumentsJSON = String(decoding: argumentsData, as: UTF8.self)
+                    let argumentsJSON = try argumentsValue.encodedJSONString()
                     do {
-                        return OpenFoundationModels.Transcript.ToolCall(
+                        return Transcript.ToolCall(
                             id: call.id ?? UUID().uuidString.lowercased(),
                             toolName: call.name,
-                            arguments: try OpenFoundationModels.GeneratedContent(json: argumentsJSON)
+                            arguments: try GeneratedContent(json: argumentsJSON)
                         )
                     } catch {
                         throw ReadingAgentError.invalidToolArguments("apple-tool-arguments-invalid-json")
                     }
                 }
-                return .toolCalls(OpenFoundationModels.Transcript.ToolCalls(converted))
+                return .toolCalls(Transcript.ToolCalls(converted))
             }
             if envelope.type == "response" {
                 guard let response = envelope.content else {
                     throw ReadingAgentError.invalidStructuredOutput("apple-missing-response-content")
                 }
-                return .response(OpenFoundationModels.Transcript.Response(
+                return .response(Transcript.Response(
                     assetIDs: [],
-                    segments: [.text(OpenFoundationModels.Transcript.TextSegment(content: response))]
+                    segments: [.text(Transcript.TextSegment(content: response))]
                 ))
             }
         }
-        return .response(OpenFoundationModels.Transcript.Response(
+        return .response(Transcript.Response(
             assetIDs: [],
-            segments: [.text(OpenFoundationModels.Transcript.TextSegment(content: normalized))]
+            segments: [.text(Transcript.TextSegment(content: normalized))]
         ))
     }
 }
@@ -234,36 +231,4 @@ private struct AppleModelToolCall: Codable {
     let id: String?
     let name: String
     let arguments: AgentJSONValue?
-}
-
-private enum AgentJSONValue: Codable {
-    case object([String: AgentJSONValue])
-    case array([AgentJSONValue])
-    case string(String)
-    case number(Double)
-    case bool(Bool)
-    case null
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() { self = .null }
-        else if let value = try? container.decode([String: AgentJSONValue].self) { self = .object(value) }
-        else if let value = try? container.decode([AgentJSONValue].self) { self = .array(value) }
-        else if let value = try? container.decode(String.self) { self = .string(value) }
-        else if let value = try? container.decode(Bool.self) { self = .bool(value) }
-        else if let value = try? container.decode(Double.self) { self = .number(value) }
-        else { throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value") }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .object(let value): try container.encode(value)
-        case .array(let value): try container.encode(value)
-        case .string(let value): try container.encode(value)
-        case .number(let value): try container.encode(value)
-        case .bool(let value): try container.encode(value)
-        case .null: try container.encodeNil()
-        }
-    }
 }
