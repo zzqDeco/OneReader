@@ -23,11 +23,12 @@
   and selectable recognized text. No provider calls are made here.
 - `UI/OCRPDFOverlay.swift`: bounded-to-visible-page OCR regions owned by PDFKit; only explicit
   selection mode hit-tests. Coordinates are converted by PDFKit, never persisted from screen.
-- `UI/OCRImagePresentation.swift`: native image magnification and original-image position
+- `UI/Surfaces/ImagePresentationSurface.swift`: native image magnification and original-image position
   persistence; decode is cached by managed URL, not repeated on position changes.
   Capture discards derived offsets and adds a canonical original-image reading
-  point from the measured viewport. AppKit/UIKit coordinate conversion remains
-  in their bridges; existing native scroll/zoom restoration fields are unchanged.
+  point (`imageAnchorX`/`imageAnchorY`) from the measured viewport, which
+  `ImageViewportAnchor.restoredScrollOrigin` uses for cross-platform top-edge
+  parity while retaining `imageX`/`imageY` fallback for legacy locators.
 
 See [OCR behavior](../../../../local-ocr.md) and
 [implementation/acceptance](../../../../../plan/local-ocr.plan.md).

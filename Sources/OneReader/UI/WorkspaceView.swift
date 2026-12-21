@@ -25,7 +25,6 @@ struct WorkspaceView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isDropTargeted = false
     @State private var isMobileNavigationPresented = false
-    @State private var isSettingsPresented = false
 #if os(macOS)
     @State private var isSyncPopoverPresented = false
 #endif
@@ -201,14 +200,14 @@ struct WorkspaceView: View {
             ))
             .presentationDetents([.medium, .large])
         }
-        .sheet(isPresented: $isSettingsPresented) {
+        .sheet(isPresented: $model.isSettingsSheetPresented) {
             NavigationStack {
                 ReaderSettingsView()
                     .environmentObject(model)
                     .navigationTitle("设置")
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { isSettingsPresented = false }
+                            Button("完成") { model.isSettingsSheetPresented = false }
                         }
                     }
             }
@@ -217,7 +216,10 @@ struct WorkspaceView: View {
             isPresented: Binding(
                 get: { usesCompactReader && model.isInspectorPresented },
                 set: { model.isInspectorPresented = $0 }
-            )
+            ),
+            onDismiss: {
+                model.completeCompactInspectorDismissal()
+            }
         ) {
             NavigationStack {
                 ReaderInspectorView()
@@ -283,6 +285,10 @@ struct WorkspaceView: View {
             } else {
                 GeometryReader { geometry in
                     let compact = geometry.size.width < 760
+                    let inspectorWidth = Self.inspectorColumnWidth(
+                        for: geometry.size.width,
+                        tab: model.inspectorTab
+                    )
                     ZStack(alignment: .trailing) {
                         HStack(spacing: 0) {
                             ReaderSurfaceView()
@@ -292,7 +298,7 @@ struct WorkspaceView: View {
                             if model.isInspectorPresented, !compact {
                                 Divider()
                                 ReaderInspectorView()
-                                    .frame(width: 338)
+                                    .frame(width: inspectorWidth)
                             }
                         }
 
@@ -302,7 +308,7 @@ struct WorkspaceView: View {
                                 .onTapGesture { model.isInspectorPresented = false }
                                 .accessibilityHidden(true)
                             ReaderInspectorView()
-                                .frame(width: min(338, geometry.size.width * 0.62))
+                                .frame(width: min(inspectorWidth, geometry.size.width * 0.62))
                                 .shadow(color: .black.opacity(0.12), radius: 12, x: -3)
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
@@ -310,6 +316,10 @@ struct WorkspaceView: View {
                     .animation(
                         reduceMotion ? nil : .easeInOut(duration: 0.18),
                         value: model.isInspectorPresented
+                    )
+                    .animation(
+                        reduceMotion ? nil : .easeInOut(duration: 0.18),
+                        value: model.inspectorTab
                     )
                     .task(id: compact) {
                         if compact, model.isInspectorPresented {
@@ -321,6 +331,14 @@ struct WorkspaceView: View {
         } else {
             LibraryHomeView()
         }
+    }
+
+    static func inspectorColumnWidth(
+        for detailWidth: CGFloat,
+        tab: ReaderInspectorTab
+    ) -> CGFloat {
+        guard tab == .translation, detailWidth >= 960 else { return 338 }
+        return min(540, max(338, floor(detailWidth * 0.45)))
     }
 
     @ToolbarContentBuilder
@@ -385,7 +403,7 @@ struct WorkspaceView: View {
 #if os(iOS)
             if !model.isReadingWorkspaceOpen {
                 Button {
-                    isSettingsPresented = true
+                    model.isSettingsSheetPresented = true
                 } label: {
                     Label("设置", systemImage: "gearshape")
                 }
@@ -405,7 +423,7 @@ struct WorkspaceView: View {
                     }
                     Divider()
                     Button("设置", systemImage: "gearshape") {
-                        isSettingsPresented = true
+                        model.isSettingsSheetPresented = true
                     }
                 } label: {
                     Label("更多", systemImage: "ellipsis.circle")
@@ -429,7 +447,7 @@ struct WorkspaceView: View {
             } else {
                 model.selectedSettingsTab = .sync
 #if os(iOS)
-                isSettingsPresented = true
+                model.isSettingsSheetPresented = true
 #else
                 isSyncPopoverPresented = true
 #endif

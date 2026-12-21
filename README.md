@@ -73,10 +73,13 @@ whole-reader UI refreshes. Other formats retain their existing refresh behavior;
 exact progress still persists and restores across material types.
 Intermittent PDF smoothness is checked separately from import/zoom correctness.
 
-Bilingual reading is deferred for this increment: its inspector/menu entrypoints
-are disabled. The implementation and versioned cache/migration are retained for
-later acceptance; current releases do not claim live translation or offline
-translation UI. See [retained bilingual contracts](doc/bilingual-reading.md).
+Paragraph-level bilingual reading is available across Markdown, plain text,
+sanitized HTML/EPUB, text PDFs, and OCR-recognized scanned PDFs/images through
+the Reading Assistance **双语** tab, contextual selection bar (**译此段**),
+appearance panel (`Aa`), and macOS **阅读** menu (`⇧⌘B` / `⇧⌘T`). It uses the
+existing Reading Agent privacy disclosure and versioned offline SQLite cache
+(Schema v13) without ever writing translated offsets back to source Locators.
+See [bilingual reading](doc/bilingual-reading.md).
 
 The local OCR feature adds explicit on-device recognition for scanned PDF pages and
 single JPEG/PNG/HEIC images. Recognition results retain page regions and immutable versions;

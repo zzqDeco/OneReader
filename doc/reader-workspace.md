@@ -1,9 +1,11 @@
 # Reader Workspace
 
-The bilingual inspector/menu is currently disabled because the user deferred
-this feature on 2026-10-14. Its implementation, cache and migration remain
-intact for later acceptance; no live translation is claimed. See
-[bilingual reading](bilingual-reading.md) for retained contracts and boundaries.
+Paragraph-level bilingual reading is enabled through Reading Assistance's
+**双语** tab, the contextual selection bar (**译此段**), the appearance panel
+(`Aa`), and macOS Reading menu shortcuts (`⇧⌘B` / `⇧⌘T`). Translations stay
+strictly derived in the versioned v13 SQLite cache and return to immutable
+original Locators for navigation and annotation. See
+[bilingual reading](bilingual-reading.md).
 
 ## Product shape
 
@@ -421,8 +423,8 @@ explicit accessibility labels. Shared Mac-mounted layout tests do not prove
 physical-iPhone Dynamic Type scaling or touch/gesture acceptance.
 
 macOS commands expose import, Space import, search, previous/next content,
-bookmark, highlight, zoom/font sizing (`⌘=`, `⌘-`, `⌘0`), and the 900 x 650 /
-1440 x 900 window presets. iPhone and
+bookmark, highlight, bilingual reading (`⇧⌘B` / `⇧⌘T`), zoom/font sizing
+(`⌘=`, `⌘-`, `⌘0`), and the 900 x 650 / 1440 x 900 window presets. iPhone and
 iPad expose import, reading navigation, search, Reading Assistance, and Settings in the
 toolbar and preserve hardware-keyboard shortcuts where the platform supports
 them. A toolbar or keyboard search request also reveals a hidden navigation

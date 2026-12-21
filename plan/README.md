@@ -17,7 +17,7 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 
 | Document | Purpose | Status |
 | --- | --- | --- |
-| [Post-v0.5.1 UX and debt roadmap](reader-ux-and-debt-roadmap.plan.md) | Six-wave post-v0.5.1 reader UX, highlight, typography, debt-paydown, Ollama removal, and bilingual-launch roadmap | Active |
+| [Post-v0.5.1 UX and debt roadmap](reader-ux-and-debt-roadmap.plan.md) | Six-wave post-v0.5.1 reader UX, highlight, typography, debt-paydown, Ollama removal, and bilingual-launch roadmap | Delivered |
 | [v0.5.1 release](release-v0.5.1.plan.md) | Version 0.5.1 (9) maintenance release preparation, macOS/simulator validation, and immutable `release/v0.5.1` archive publication | Delivered |
 | [P0 audit remediation](p0-audit-remediation.plan.md) | Fix high-severity correctness, overly defensive network/adapter/agent, packaging, and privacy-redaction findings from the post-v0.5.0 audit | Delivered |
 | [v0.5.0 release](release-v0.5.0.plan.md) | Version 0.5.0 (8) release preparation, macOS & physical iPhone acceptance, and first immutable `release/v0.5.0` archive publication | Delivered |
@@ -27,7 +27,7 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 | [Native reader UI polish](native-ui-polish.plan.md) | Consistent macOS/iPhone Library, notes and reading-assistance visual refinement | Delivered |
 | [Progressive Evidence Desk](progressive-evidence-desk.plan.md) | Desk lifecycle, search, inline evidence, intent recovery, and PR #35 review repairs | Delivered |
 | [Reader features integration](reader-features-integration.plan.md) | Capture, notes and OCR delivery; retained bilingual implementation is deferred | Delivered |
-| [Bilingual reading](bilingual-reading.plan.md) | Retained paragraph translation/cache implementation; product entrypoints deferred | Active |
+| [Bilingual reading](bilingual-reading.plan.md) | Paragraph translation, offline cache, reading-workspace entrypoints, and Issue #25 delivery | Delivered |
 | [全局笔记中心与 Markdown 导出](notes-center-export.plan.md) | Native cross-Library annotations, private search, tags, safe source links and static export | Delivered |
 | [Quick capture and reading inbox](capture-inbox.plan.md) | Durable capture receipts, native inbox organization and iPhone Share Extension | Delivered |
 | [Local OCR](local-ocr.plan.md) | Immutable local recognition, original-region reading and revision-safe evidence | Delivered |
