@@ -1,6 +1,6 @@
 # v0.5.1 P0 Audit Remediation Release
 
-Status: Active
+Status: Delivered
 
 Branch: `chore/prepare-release-v0.5.1` → `main` → immutable archive `release/v0.5.1`
 
@@ -51,5 +51,5 @@ packaged `Info.plist` CloudKit keys, and tracked-doc privacy redaction).
 - [x] `main` includes PR #41 (P0 audit remediation, Schema v16)
 - [x] Version `0.5.1 (9)`, `OneReader.xcodeproj`, release notes, acceptance, and indexes synchronized
 - [x] Local `scripts/validate-native.sh` and `git diff --check` passed
-- [ ] Release prep PR squash-merged to `main` with green hosted CI and review
-- [ ] Immutable `release/v0.5.1` pushed from verified `main` tip; Release pipeline published annotated `v0.5.1` tag & GitHub Release; downloaded DMG/ZIP assets verified
+- [x] Release prep PR (#42) squash-merged to `main` (`65bf225`) with green hosted CI
+- [x] Immutable `release/v0.5.1` pushed from verified `main` tip (`65bf225`); Release pipeline ([Run #50158942180](https://github.com/zzqDeco/OneReader/actions/runs/50158942180)) published annotated `v0.5.1` tag & GitHub Release; downloaded DMG/ZIP assets verified

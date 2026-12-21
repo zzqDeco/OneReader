@@ -21,6 +21,46 @@ including the shared dependency-lock digest before and after both native builds.
 Provider tests use fake models and injected URL protocols; CI receives no real
 model secret.
 
+## v0.6.0 integrated macOS & physical iPhone acceptance
+
+On 2026-12-21, trunk `main` (`d65c221`, carrying Waves 1–6 PRs `#43`–`#48`,
+Schema v17 `v17-drop-redundant-observation-source-index`, native `URLSession`
+Agent driver with 5-pin dependency lock and Ollama removal, unified
+`UI/Surfaces/`, and paragraph-level Bilingual Reading closing Issue `#25`)
+completed native macOS and physical iPhone validation at candidate version
+`0.6.0 (10)`:
+
+- **macOS & shared validation**: Hosted PR #48 Xcode 26.6
+  [CI 50719525258](https://github.com/zzqDeco/OneReader/actions/runs/50719525258)
+  plus candidate local `scripts/validate-native.sh` pass all **553 shared
+  tests** (0 failures), 5-pin dependency lock verification, documentation index
+  check, `0.6.0 (10)` Apple platform metadata (28 icon slots + `Info-Share.plist`),
+  XcodeGen sync check, release compilation, Sandboxed macOS `.app` packaging
+  with expanded CloudKit keys (zero unexpanded `$(` in `Contents/Info.plist`),
+  strict ad-hoc signature and entitlement verification, `release/v0.6.0`
+  release-gate fixtures, and universal iPhone/iPad Simulator `build-for-testing`
+  (`OneReader-iOS` and `OneReader-Share`).
+- **Physical iPhone (`iPhone 18 Pro Max`, `iOS 27.2.1`)**: Executed
+  `OneReader-iOSLayoutTests` at version `0.6.0 (10)` using isolated preview
+  identity `io.github.zzqDeco.OneReader.ImportZoomAcceptance` (Personal Team
+  signing with empty-dict entitlements, `ONEREADER_CLOUDKIT_ENABLED=NO`;
+  production app and Library untouched): **38 / 38 passed** (0 failures,
+  5.16 s), including `Wave6BilingualDeviceTests` (3/3 live `UIWindow` compact
+  and regular Light/Sepia/Dark rendering for unified text/image surfaces,
+  multi-color inline highlights, in-document Find, Bilingual Reading remote
+  disclosure / offline v13 SQLite cache / compact sheet dismissal handoff, and
+  `.nativeCode` gating), `CloudSyncDeviceTests` (2/2),
+  `ProgressiveEvidenceDeskDeviceTests` (2/2), `LocalOCRDeviceTests` (1/1),
+  `NativePDFSelectionDeviceTests` (1/1), `OCRPresentationTests` (8/8),
+  `PDFZoomControllerTests` (12/12), and `ReaderTextViewportTests` (9/9).
+- **XCUITest & deferred hardware note**: `OneReader-iOSUITests` compiled
+  cleanly (`build-for-testing`); simultaneous installation of the separate
+  XCUITest runner app on the physical iPhone hit Apple's Personal Team
+  3-installed-app device cap (last full physical XCUITest baseline remains
+  `0.4.0 (7)`, `18 / 18` passed). Live paid-team CloudKit server sync and
+  physical iPad acceptance ([Issue #3](https://github.com/zzqDeco/OneReader/issues/3))
+  remain deferred.
+
 ## v0.5.1 maintenance macOS & simulator acceptance
 
 On 2026-12-18, trunk `main` (`fb1d8b1`, carrying PR #41 P0 audit remediation
