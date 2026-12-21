@@ -27,7 +27,7 @@ struct BilingualRow: Identifiable {
 final class BilingualReadingModel: ObservableObject {
     @Published private(set) var rows: [BilingualRow] = []
     @Published private(set) var isBusy = false
-    @Published private(set) var status = "选中原文或加载当前阅读单元，再决定是否翻译。"
+    @Published private(set) var status = "当前来源尚未加载对照片段；不会自动发送原文。"
     @Published private(set) var settings: TranslationSettings?
     @Published private(set) var pendingDisclosureRunID: String?
     @Published private(set) var sourceLanguageSuggestion: String?
@@ -58,6 +58,10 @@ final class BilingualReadingModel: ObservableObject {
     private var activeRunID: String?
     private var defaults: UserDefaults?
     private(set) var lastReadLocator: Locator?
+
+    var hasActiveSession: Bool {
+        !rows.isEmpty || isBusy || lastReadLocator != nil || pendingDisclosureRunID != nil
+    }
 
     func recordUserReading(_ locator: Locator) { lastReadLocator = locator }
     func originalReaderBecameActive() { lastReadLocator = nil }

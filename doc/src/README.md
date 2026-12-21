@@ -20,9 +20,9 @@ architecture document.
 | Native bounded iPhone/iPad sharing | [Share Extension](Apps/OneReaderShareExtension/ShareViewController.swift.md) |
 | Shared executable entry | [OneReader app main](Apps/OneReaderApp/OneReaderAppMain.swift.md) |
 | Generated Apple application targets | [XcodeGen project](project.yml.md) |
-| Native workspace composition, lifecycle dialogs and responsive Inspector | [Workspace view](Sources/OneReader/UI/WorkspaceViewV2.swift.md) |
+| Native workspace composition, lifecycle dialogs and responsive Inspector | [Workspace view](Sources/OneReader/UI/WorkspaceView.swift.md) |
 | Shared native chrome and adaptive action boundaries | [Reader chrome](Sources/OneReader/UI/ReaderChrome.swift.md) |
-| Stable reading surface and adaptive native controls | [Reader surface](Sources/OneReader/UI/ReaderSurfaceV2.swift.md) |
+| Stable reading surface and adaptive native controls | [Reader surface](Sources/OneReader/UI/ReaderSurfaceView.swift.md) |
 | Debounced Notes display and localized annotation state | [Notes presentation](Sources/OneReader/UI/NotesPresentation.swift.md) |
 | Notes read outcomes and fenced opening errors | [Notes query lifecycle](Sources/OneReader/App/NotesCenterModel.swift.md) |
 | Native selectable Markdown | [Markdown renderer](Sources/OneReader/UI/NativeMarkdownRenderer.swift.md) |

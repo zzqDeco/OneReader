@@ -24,15 +24,12 @@ else
   git -C "$repo_root" diff --cached --check
 fi
 swift test --package-path "$repo_root"
-swift build --package-path "$repo_root" --configuration release
-lock_digest_after_build="$(shasum -a 256 "$repo_root/Package.resolved" | awk '{print $1}')"
-[[ "$lock_digest_before" == "$lock_digest_after_build" ]]
-"$repo_root/scripts/package-app.sh"
+ONEREADER_SKIP_PREFLIGHT=1 "$repo_root/scripts/package-app.sh"
 lock_digest_after_package="$(shasum -a 256 "$repo_root/Package.resolved" | awk '{print $1}')"
 [[ "$lock_digest_before" == "$lock_digest_after_package" ]]
 codesign --verify --deep --strict --verbose=2 "$repo_root/dist/OneReader.app"
 "$repo_root/scripts/check-app-entitlements.sh" "$repo_root/dist/OneReader.app"
-"$repo_root/scripts/build-ios-simulator.sh"
+ONEREADER_SKIP_PREFLIGHT=1 "$repo_root/scripts/build-ios-simulator.sh"
 lock_digest_after_ios="$(shasum -a 256 "$repo_root/Package.resolved" | awk '{print $1}')"
 [[ "$lock_digest_before" == "$lock_digest_after_ios" ]]
 

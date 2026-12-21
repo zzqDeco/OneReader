@@ -527,14 +527,17 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
         }
 
         func scheduleUITestMetricsRefresh(from textView: UITextView) {
+#if DEBUG
             guard shouldPublishUITestMetrics else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak textView] in
                 guard let self, let textView else { return }
                 self.publishUITestScrollOffset(from: textView)
             }
+#endif
         }
 
         private func publishUITestScrollOffset(from textView: UITextView) {
+#if DEBUG
             guard shouldPublishUITestMetrics else { return }
             let x = Int(max(0, textView.contentOffset.x).rounded())
             let y = Int(max(0, textView.contentOffset.y).rounded())
@@ -559,8 +562,10 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
                 "visible:\(visible.sourceAnchor)",
                 "lineY:\(visible.lineY)",
             ].joined(separator: ";")
+#endif
         }
 
+#if DEBUG
         private func visibleTextMetrics(from textView: UITextView) -> (sourceAnchor: Int, lineY: Double) {
             let renderedValue = textView.attributedText.string as NSString
             guard renderedValue.length > 0 else { return (-1, .nan) }
@@ -595,14 +600,11 @@ struct NativeSelectableTextPresentation: UIViewRepresentable {
         }
 
         private var shouldPublishUITestMetrics: Bool {
-#if DEBUG
             ProcessInfo.processInfo.environment["ONEREADER_UI_TEST_FIXTURE"] != nil
                 || ProcessInfo.processInfo.environment["ONEREADER_UI_TEST_RECOVERY_ID"] != nil
                 || ProcessInfo.processInfo.environment["ONEREADER_UI_TEST_METRICS"] == "1"
-#else
-            false
-#endif
         }
+#endif
 
         private func schedulePositionPublish(from textView: UITextView) {
             lastPositionChange = .now

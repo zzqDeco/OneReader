@@ -48,19 +48,18 @@ def validate_links(path: Path) -> list[str]:
 def validate_index_coverage(files: list[Path]) -> list[str]:
     errors: list[str] = []
     indexed_text = "\n".join(path.read_text(encoding="utf-8") for path in INDEXES)
-    required = [
-        path
-        for path in files
-        if (
-            path.parent == ROOT / "doc"
-            or path.parent == ROOT / "plan"
-            or path.parent == ROOT / "doc" / "src"
-        )
-        and path.name != "README.md"
-    ]
-    for path in required:
-        if path.name not in indexed_text:
-            errors.append(f"{path.relative_to(ROOT)}: not referenced by a top-level index")
+    doc_src_root = ROOT / "doc" / "src"
+    doc_src_index = (doc_src_root / "README.md").read_text(encoding="utf-8")
+    for path in files:
+        if path.name == "README.md":
+            continue
+        if path.parent == ROOT / "doc" or path.parent == ROOT / "plan":
+            if path.name not in indexed_text:
+                errors.append(f"{path.relative_to(ROOT)}: not referenced by a top-level index")
+        elif path.is_relative_to(doc_src_root):
+            rel = path.relative_to(doc_src_root).as_posix()
+            if rel not in doc_src_index:
+                errors.append(f"{path.relative_to(ROOT)}: not referenced by doc/src/README.md")
     return errors
 
 

@@ -23,11 +23,13 @@ final class ProgressiveEvidenceDeskMacAcceptanceTests: XCTestCase {
         try model.reloadLibraryState()
         model.openSpace(imported.space.id)
         let host = NSHostingView(rootView: WorkspaceView().environmentObject(model))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 1100, height: 760),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.collectionBehavior = [.transient, .ignoresCycle]
         window.contentView = host
-        window.makeKeyAndOrderFront(nil)
+        window.orderBack(nil)
         defer {
             if let sheet = window.attachedSheet { window.endSheet(sheet) }
             window.contentView = nil
@@ -258,20 +260,32 @@ final class ProgressiveEvidenceDeskMacAcceptanceTests: XCTestCase {
         model.isInspectorPresented = true
         try await Task.sleep(for: .milliseconds(80))
 
+        let screenshotDir: URL
+        if ProcessInfo.processInfo.environment["ONEREADER_KEEP_ACCEPTANCE_SCREENSHOTS"] == "1" {
+            screenshotDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "OneReader-MacAcceptance-Screenshots",
+                isDirectory: true
+            )
+        } else {
+            screenshotDir = root.appendingPathComponent("Screenshots", isDirectory: true)
+        }
+
         // Wide (1440x900) Light & Dark
         resizeAndSnapshot(
             window: window,
             host: host,
             size: NSSize(width: 1440, height: 900),
             appearance: .aqua,
-            name: "macos-reader-workspace-wide-light.png"
+            name: "macos-reader-workspace-wide-light.png",
+            outputDirectory: screenshotDir
         )
         resizeAndSnapshot(
             window: window,
             host: host,
             size: NSSize(width: 1440, height: 900),
             appearance: .darkAqua,
-            name: "macos-reader-workspace-wide-dark.png"
+            name: "macos-reader-workspace-wide-dark.png",
+            outputDirectory: screenshotDir
         )
 
         // Narrow (900x650) Light & Dark
@@ -280,14 +294,16 @@ final class ProgressiveEvidenceDeskMacAcceptanceTests: XCTestCase {
             host: host,
             size: NSSize(width: 900, height: 650),
             appearance: .aqua,
-            name: "macos-reader-workspace-narrow-light.png"
+            name: "macos-reader-workspace-narrow-light.png",
+            outputDirectory: screenshotDir
         )
         resizeAndSnapshot(
             window: window,
             host: host,
             size: NSSize(width: 900, height: 650),
             appearance: .darkAqua,
-            name: "macos-reader-workspace-narrow-dark.png"
+            name: "macos-reader-workspace-narrow-dark.png",
+            outputDirectory: screenshotDir
         )
 
         // Pillar 2: Return to Library and snapshot Unified Library Search (Spaces + ContentHits + Notes)
@@ -316,14 +332,16 @@ final class ProgressiveEvidenceDeskMacAcceptanceTests: XCTestCase {
             host: host,
             size: NSSize(width: 1440, height: 900),
             appearance: .aqua,
-            name: "macos-library-unified-search-wide-light.png"
+            name: "macos-library-unified-search-wide-light.png",
+            outputDirectory: screenshotDir
         )
         resizeAndSnapshot(
             window: window,
             host: host,
             size: NSSize(width: 900, height: 650),
             appearance: .darkAqua,
-            name: "macos-library-unified-search-narrow-dark.png"
+            name: "macos-library-unified-search-narrow-dark.png",
+            outputDirectory: screenshotDir
         )
     }
 
@@ -340,7 +358,8 @@ final class ProgressiveEvidenceDeskMacAcceptanceTests: XCTestCase {
         host: NSView,
         size: NSSize,
         appearance: NSAppearance.Name,
-        name: String
+        name: String,
+        outputDirectory: URL
     ) {
         window.setContentSize(size)
         window.appearance = NSAppearance(named: appearance)
@@ -356,12 +375,8 @@ final class ProgressiveEvidenceDeskMacAcceptanceTests: XCTestCase {
         }
         host.cacheDisplay(in: bounds, to: bitmap)
         guard let pngData = bitmap.representation(using: .png, properties: [:]) else { return }
-        let outDir = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "OneReader-MacAcceptance-Screenshots",
-            isDirectory: true
-        )
-        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        try? pngData.write(to: outDir.appendingPathComponent(name))
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        try? pngData.write(to: outputDirectory.appendingPathComponent(name))
     }
 
     private func waitUntil(

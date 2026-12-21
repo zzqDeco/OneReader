@@ -27,7 +27,6 @@ enum ReaderTheme {
 #endif
     static let accentMuted = accent.opacity(0.12)
     static let teal = accent
-    static let deepTeal = accent
     static let orange = highlight
 #if os(macOS)
     static let window = Color(
@@ -114,22 +113,4 @@ private extension Color {
         )
     }
 #endif
-}
-
-struct ReaderCardModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .padding(14)
-            .background(ReaderTheme.raised, in: RoundedRectangle(cornerRadius: ReaderTheme.panelRadius))
-            .overlay {
-                RoundedRectangle(cornerRadius: ReaderTheme.panelRadius)
-                    .stroke(.separator.opacity(0.42), lineWidth: 0.5)
-            }
-    }
-}
-
-extension View {
-    func readerCard() -> some View {
-        modifier(ReaderCardModifier())
-    }
 }

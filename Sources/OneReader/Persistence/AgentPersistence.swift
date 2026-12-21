@@ -1436,32 +1436,6 @@ extension LibraryDatabase {
         )
     }
 
-    private static func requireCurrentSnapshot(
-        _ db: Database,
-        sourceID: String,
-        snapshotID: String,
-        spaceID: String
-    ) throws {
-        let isCurrent = try Bool.fetchOne(
-            db,
-            sql: """
-                SELECT EXISTS(
-                    SELECT 1
-                    FROM sources
-                    JOIN space_sources ON space_sources.source_id = sources.id
-                    WHERE sources.id = ?
-                      AND sources.latest_snapshot_id = ?
-                      AND sources.managed_state != 'removed'
-                      AND space_sources.space_id = ?
-                )
-                """,
-            arguments: [sourceID, snapshotID, spaceID]
-        ) ?? false
-        guard isCurrent else {
-            throw ReadingAgentError.validationRejected("snapshot-not-current")
-        }
-    }
-
     private static func currentSnapshotManifest(
         _ db: Database,
         spaceID: String

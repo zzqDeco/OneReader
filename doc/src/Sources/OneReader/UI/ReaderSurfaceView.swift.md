@@ -1,4 +1,4 @@
-# ReaderSurfaceV2.swift
+# ReaderSurfaceView.swift
 
 Owns the common reading-surface shell and native header/footer actions. The
 source renderer remains `AdapterPresentationView`; chrome must not introduce

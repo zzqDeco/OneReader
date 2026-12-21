@@ -14,7 +14,9 @@ binary_dir="$contents_dir/MacOS"
 resource_dir="$contents_dir/Resources"
 entitlements="$repo_root/Resources/OneReader.entitlements"
 
-"$repo_root/scripts/bootstrap-dependencies.sh"
+if [[ "${ONEREADER_SKIP_PREFLIGHT:-0}" != "1" ]]; then
+  "$repo_root/scripts/bootstrap-dependencies.sh"
+fi
 
 swift build \
   --package-path "$repo_root" \
@@ -30,7 +32,6 @@ mkdir -p "$binary_dir" "$resource_dir"
 cp "$binary_path" "$binary_dir/OneReader"
 cp "$repo_root/Resources/Info.plist" "$contents_dir/Info.plist"
 ONEREADER_CLOUDKIT_CONTAINER_ID="${ONEREADER_CLOUDKIT_CONTAINER_ID:-iCloud.io.github.zzqDeco.OneReader}" \
-ONEREADER_CLOUDKIT_ENABLED="${ONEREADER_CLOUDKIT_ENABLED:-NO}" \
 python3 - "$contents_dir/Info.plist" <<'PY'
 import os
 import plistlib
@@ -41,7 +42,6 @@ plist_path = Path(sys.argv[1])
 data = plistlib.loads(plist_path.read_bytes())
 replacements = {
     "$(ONEREADER_CLOUDKIT_CONTAINER_ID)": os.environ["ONEREADER_CLOUDKIT_CONTAINER_ID"],
-    "$(ONEREADER_CLOUDKIT_ENABLED)": os.environ["ONEREADER_CLOUDKIT_ENABLED"],
 }
 
 def expand(value):

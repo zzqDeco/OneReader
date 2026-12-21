@@ -2182,13 +2182,16 @@ private extension JSONDecoder {
     }
 }
 
+#if DEBUG
 protocol SourceRevisionCommitInterlock: Sendable {
     func beforeSnapshotCommit(sourceID: String) async
 }
+#endif
 
 struct SourceRevisionCoordinator: Sendable {
     let database: LibraryDatabase
     let agentRuntime: ReadingAgentRuntime
+#if DEBUG
     let commitInterlock: (any SourceRevisionCommitInterlock)?
 
     init(
@@ -2200,6 +2203,15 @@ struct SourceRevisionCoordinator: Sendable {
         self.agentRuntime = agentRuntime
         self.commitInterlock = commitInterlock
     }
+#else
+    init(
+        database: LibraryDatabase,
+        agentRuntime: ReadingAgentRuntime
+    ) {
+        self.database = database
+        self.agentRuntime = agentRuntime
+    }
+#endif
 
     func refresh(to snapshot: SourceSnapshot) async throws {
         // Install per-Space barriers before cancellation. Existing Session
@@ -2209,7 +2221,9 @@ struct SourceRevisionCoordinator: Sendable {
             sourceID: snapshot.sourceID
         )
         do {
+#if DEBUG
             await commitInterlock?.beforeSnapshotCommit(sourceID: snapshot.sourceID)
+#endif
             let generations = try database.commitSnapshotRefreshAndInvalidateRuns(snapshot)
             await agentRuntime.completeSourceRevisionRefresh(
                 lease: lease,

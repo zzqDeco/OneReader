@@ -151,10 +151,6 @@ struct SourceSnapshot: Identifiable, Codable, Hashable, Sendable {
             byteCount: 0
         )
     }
-
-    var isResolved: Bool {
-        revisionKind != .unresolved && !revision.isEmpty
-    }
 }
 
 struct TextQuote: Codable, Hashable, Sendable {
@@ -339,19 +335,6 @@ enum PresentationKind: String, Codable, CaseIterable, Sendable {
     case pdf
     case quickLook
     case comparison
-
-    var displayName: String {
-        switch self {
-        case .markdown: "Markdown"
-        case .text: "文本"
-        case .code: "代码"
-        case .html: "HTML"
-        case .epub: "EPUB"
-        case .pdf: "PDF"
-        case .quickLook: "Quick Look"
-        case .comparison: "对照"
-        }
-    }
 }
 
 struct ReadingUnit: Identifiable, Codable, Hashable, Sendable {
@@ -405,20 +388,33 @@ enum ReadingGoal: String, Codable, CaseIterable, Identifiable, Sendable {
 
 enum UnitProgressState: String, Codable, Sendable {
     case unseen
-    case previewed
     case reading
     case completed
     case skipped
-    case needsReview
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "previewed", "needsReview":
+            self = .reading
+        default:
+            guard let value = Self(rawValue: raw) else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "Unknown UnitProgressState raw value: \(raw)"
+                )
+            }
+            self = value
+        }
+    }
 
     var localizedTitle: String {
         switch self {
         case .unseen: "未开始"
-        case .previewed: "已浏览"
         case .reading: "阅读中"
         case .completed: "已完成"
         case .skipped: "已跳过"
-        case .needsReview: "待回顾"
         }
     }
 }
@@ -577,14 +573,6 @@ struct ReadingProgress: Codable, Hashable, Sendable {
 
     func role(for sourceID: String) -> SpaceSourceRole {
         sourceRoles[sourceID] ?? .primary
-    }
-
-    var completedUnitIDs: Set<String> {
-        Set(
-            units.values
-                .filter { $0.state == .completed }
-                .map(\.unitID)
-        )
     }
 }
 

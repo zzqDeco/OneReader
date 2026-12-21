@@ -45,7 +45,7 @@ Dependencies: `<plan links or none>`
 - [x] Unified validation passes
 - [x] Native acceptance recorded
 - [x] Current-state and source docs synchronized
-- [x] Branch merged into `dev`
+- [x] Branch merged into `main`
 - [x] Status changed to Delivered
 
 Retire after stable behavior is absorbed by linked `doc/` and the review

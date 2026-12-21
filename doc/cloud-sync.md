@@ -103,7 +103,6 @@ xcodebuild -project OneReader.xcodeproj -scheme OneReader-macOS \
   DEVELOPMENT_TEAM=<PAID_TEAM_ID> \
   CODE_SIGN_STYLE=Automatic \
   CODE_SIGN_ENTITLEMENTS=Resources/OneReader-CloudKit.entitlements \
-  ONEREADER_CLOUDKIT_ENABLED=YES \
   ONEREADER_CLOUDKIT_CONTAINER_ID=iCloud.io.github.zzqDeco.OneReader \
   build
 
