@@ -130,8 +130,8 @@ extension AppModel {
     func indexNewlyMaterializedSyncSnapshots(_ snapshotIDs: [String]) async {
         guard let database, let adapterCoordinator = coordinator else { return }
         for snapshotID in snapshotIDs {
-            guard let snapshot = (try? database.fetchSnapshots())?.first(where: { $0.id == snapshotID }),
-                  let source = (try? database.fetchSources())?.first(where: { $0.id == snapshot.sourceID }),
+            guard let snapshot = try? database.fetchSnapshot(id: snapshotID),
+                  let source = try? database.fetchSource(id: snapshot.sourceID),
                   source.latestSnapshotID == snapshot.id,
                   (try? database.spaceIDs(containing: source.id))?.first != nil else {
                 continue
@@ -146,7 +146,7 @@ extension AppModel {
                 )
             }
             guard let plan,
-                  let currentSource = (try? database.fetchSources())?.first(where: { $0.id == source.id }),
+                  let currentSource = try? database.fetchSource(id: source.id),
                   currentSource.latestSnapshotID == plan.snapshotID,
                   let activeSpaceID = (try? database.spaceIDs(containing: source.id))?.first else {
                 continue

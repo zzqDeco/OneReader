@@ -16,8 +16,8 @@ The v1 registry contains:
 | Image | single JPEG/PNG/HEIC/HEIF/WebP/BMP/TIFF | native image zoom/pan | probe, revision, list, render, resolve |
 | Local OCR | immutable processed PDF/image pages | original PDFKit/image plus recognition regions | all adapter capabilities |
 | EPUB | validated EPUB ZIP/package (EPUB 3 `nav` / EPUB 2 `ncx` TOC) | sanitized WebKit | all adapter capabilities |
-| Markdown | UTF-8 Markdown | native selectable text | all adapter capabilities |
-| Text | UTF-8 text | native selectable text | all adapter capabilities |
+| Markdown | UTF-8, UTF-16 (BOM), and legacy CJK/Western text Markdown | native selectable text | all adapter capabilities |
+| Text | UTF-8, UTF-16 (BOM), and legacy CJK/Western text (`GB18030`/`Big5`/`Shift-JIS`/`Windows-1252`) | native selectable text | all adapter capabilities |
 | Code | known source extension | native monospaced text | all adapter capabilities |
 | HTML | parseable local HTML | sanitized WebKit | all adapter capabilities |
 | Web snapshot | managed manifest plus `index.html` | sanitized WebKit | all adapter capabilities |
@@ -29,10 +29,12 @@ by the directory adapter while readable child files retain their own Markdown,
 HTML, PDF, EPUB, image, code, text, or Quick Look locator and presentation.
 Repository asset images remain hidden from the document outline while opening
 natively in `OCRImagePresentation` when navigated directly or via Markdown links.
-Index expansion reads every PDF page and every EPUB spine item rather than only
+Index expansion reads every PDF page (in a single `PDFDocument` indexing pass) and every EPUB spine item rather than only
 the container file. Directory-child EPUB extraction is namespaced below the
 Snapshot by a digest of its relative path, so multiple books cannot share or
-overwrite one derived root.
+overwrite one derived root. Extracted EPUB directories persist `.onereader-sanitized/manifest-v1.json`
+after initial sanitization so subsequent opens and searches reload spine metadata
+without re-parsing container/OPF XML or re-sanitizing chapter HTML.
 
 ## Import and snapshots
 

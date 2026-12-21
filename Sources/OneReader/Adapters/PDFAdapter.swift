@@ -1,8 +1,8 @@
 import Foundation
 import PDFKit
 
-struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapter,
-    SearchingAdapter, RenderingAdapter, ResolvingAdapter
+struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, IndexingAdapter,
+    ReadingAdapter, SearchingAdapter, RenderingAdapter, ResolvingAdapter
 {
     static let id = "onereader.pdf"
 
@@ -62,14 +62,7 @@ struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
         limit: Int
     ) async throws -> [ContentNode] {
         let document = try loadDocument(context)
-        var outlinedTitles: [Int: (title: String, depth: Int)] = [:]
-        if let root = document.outlineRoot {
-            var entries: [(title: String, pageIndex: Int, depth: Int)] = []
-            collectOutline(root, document: document, depth: 0, entries: &entries)
-            for entry in entries where outlinedTitles[entry.pageIndex] == nil {
-                outlinedTitles[entry.pageIndex] = (entry.title, entry.depth)
-            }
-        }
+        let outlinedTitles = outlineTitles(in: document)
         return (0..<document.pageCount)
             .prefix(max(1, limit))
             .enumerated()
@@ -92,6 +85,30 @@ struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
                     isReadable: true
                 )
             }
+    }
+
+    func indexContent(
+        in context: AdapterContext,
+        emit: @Sendable (Observation) async throws -> Void
+    ) async throws {
+        let document = try loadDocument(context)
+        let outlinedTitles = outlineTitles(in: document)
+        for pageIndex in 0..<document.pageCount {
+            try Task.checkCancellation()
+            let title = outlinedTitles[pageIndex]?.title ?? "第 \(pageIndex + 1) 页"
+            let locator = pageLocator(context, pageIndex: pageIndex, title: title)
+            let text = document.page(at: pageIndex)?.string ?? ""
+            let observation = AdapterUtilities.makeObservation(
+                context: context,
+                adapterID: descriptor.id,
+                locator: locator,
+                mediaType: "text/plain; source=application/pdf",
+                content: text,
+                maxCharacters: 1_000_000,
+                contentReference: context.snapshot.managedRelativePath
+            )
+            try await emit(observation)
+        }
     }
 
     func readFragment(
@@ -335,17 +352,36 @@ struct PDFAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdapt
         return document
     }
 
+    private func outlineTitles(in document: PDFDocument) -> [Int: (title: String, depth: Int)] {
+        var outlinedTitles: [Int: (title: String, depth: Int)] = [:]
+        if let root = document.outlineRoot {
+            var entries: [(title: String, pageIndex: Int, depth: Int)] = []
+            collectOutline(root, document: document, depth: 0, entries: &entries)
+            for entry in entries where outlinedTitles[entry.pageIndex] == nil {
+                outlinedTitles[entry.pageIndex] = (entry.title, entry.depth)
+            }
+        }
+        return outlinedTitles
+    }
+
     private func pageLocator(
         _ context: AdapterContext,
         pageIndex: Int,
         title: String?
     ) -> Locator {
-        Locator(
+        var payload = ["pageIndex": String(pageIndex)]
+        var structuralPath = "page/\(pageIndex)"
+        if context.contentRootURL.standardizedFileURL != context.managedURL.standardizedFileURL {
+            let relativePath = TextAdapterCore.locatorPath(context)
+            payload["path"] = relativePath
+            structuralPath = "\(relativePath)::page/\(pageIndex)"
+        }
+        return Locator(
             sourceID: context.source.id,
             snapshotID: context.snapshot.id,
             adapterID: descriptor.id,
-            payload: ["pageIndex": String(pageIndex)],
-            structuralPath: "page/\(pageIndex)",
+            payload: payload,
+            structuralPath: structuralPath,
             textQuote: title.map { TextQuote(prefix: nil, exact: $0, suffix: nil) },
             fingerprint: nil
         )

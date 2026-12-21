@@ -243,5 +243,8 @@ Provider secrets, local file access bookmarks, capture staging, Agent runs, and
 rebuildable FTS indexes strictly device-local; see [CloudKit sync](cloud-sync.md).
 Schema v16 (`v16-ocr-foreign-key-cascade`) rebuilds the `ocr_*` tables with
 `ON DELETE CASCADE` so hard source/snapshot deletions remain referentially clean.
+Schema v17 (`v17-index-hygiene-and-notes-fts`) drops three redundant indexes
+covered by `UNIQUE` constraints, adds eleven missing foreign-key and hot-query
+indexes, and upgrades `annotation_note_search` to FTS5 `trigram` tokenization.
 Collaboration, third-party plugins, model-controlled file writes, mobile store
 distribution, and notarization remain outside this milestone.

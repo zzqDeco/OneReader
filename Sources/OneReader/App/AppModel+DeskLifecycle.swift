@@ -188,12 +188,15 @@ extension AppModel {
     func setSourceRole(_ role: SpaceSourceRole, for sourceID: String, in spaceID: String? = nil) {
         guard let targetSpaceID = spaceID ?? selectedSpaceID,
               let database else { return }
-        var progress = progressBySpace[targetSpaceID]
-            ?? (try? database.fetchReadingProgress(spaceID: targetSpaceID))
-            ?? .empty
-        progress.sourceRoles[sourceID] = (role == .primary ? nil : role)
-        progress.lastActiveAt = .now
         do {
+            var progress: ReadingProgress
+            if let cached = progressBySpace[targetSpaceID] {
+                progress = cached
+            } else {
+                progress = try database.fetchReadingProgress(spaceID: targetSpaceID)
+            }
+            progress.sourceRoles[sourceID] = (role == .primary ? nil : role)
+            progress.lastActiveAt = .now
             try database.saveReadingProgress(progress, spaceID: targetSpaceID)
             setReadingProgress(progress, for: targetSpaceID)
         } catch {

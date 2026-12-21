@@ -33,6 +33,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     private var stagedUploadFiles: [CKRecord.ID: URL] = [:]
     private var inFlightSubmissions: [CKRecord.ID: InFlightSubmission] = [:]
     private var activeGeneration: UInt64 = 0
+    private var fetchCycleError: String?
 
     init(
         configuration: SyncConfiguration = .fromMainBundle(),
@@ -93,8 +94,15 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
         let ckContainer = CKContainer(identifier: configuration.containerID)
         let savedState: CKSyncEngine.State.Serialization? = {
-            guard let data = try? database.loadSyncEngineStateData() else { return nil }
-            return try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
+            do {
+                guard let data = try database.loadSyncEngineStateData() else { return nil }
+                return try JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
+            } catch {
+                Self.logger.error(
+                    "Failed to restore persisted CKSyncEngine state; starting from fresh sync state: \(error.localizedDescription, privacy: .public)"
+                )
+                return nil
+            }
         }()
 
         let engineConfig = CKSyncEngine.Configuration(
@@ -120,6 +128,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     func stop() async {
         let filesToClean: [URL] = stateQueue.sync {
             activeGeneration &+= 1
+            fetchCycleError = nil
             let files = Array(stagedUploadFiles.values)
             stagedUploadFiles.removeAll()
             inFlightSubmissions.removeAll()
@@ -197,22 +206,63 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             case .signIn:
                 let zone = CKRecordZone(zoneName: configuration.zoneName)
                 syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
-                _ = try? database.enqueueAllLocalRecordsForSync()
+                do {
+                    _ = try database.enqueueAllLocalRecordsForSync()
+                } catch {
+                    let message = "iCloud 登录后排队同步本地记录失败：\(error.localizedDescription)"
+                    Self.logger.error("\(message, privacy: .public)")
+                    persistSyncErrorBestEffort(message)
+                    await statusHandler?(.error(message: message, retryable: true), nil, message)
+                    return
+                }
                 await enqueueDatabaseOutboxIntoEngine(syncEngine)
-                await statusHandler?(.idle, try? database.loadLastSyncDate(), nil)
+                let lastSyncDate: Date?
+                do {
+                    lastSyncDate = try database.loadLastSyncDate()
+                } catch {
+                    Self.logger.error("Failed to load last sync date on sign-in: \(error.localizedDescription, privacy: .public)")
+                    lastSyncDate = nil
+                }
+                await statusHandler?(.idle, lastSyncDate, nil)
             case .signOut:
+                clearStagedUploadState()
                 // Never delete local Library data on iCloud sign-out.
-                try? database.resetCloudSyncMetadataPreservingLibrary()
+                do {
+                    try database.resetCloudSyncMetadataPreservingLibrary()
+                } catch {
+                    let message = "退出 iCloud 时清理同步元数据失败：\(error.localizedDescription)"
+                    Self.logger.error("\(message, privacy: .public)")
+                    persistSyncErrorBestEffort(message)
+                    await statusHandler?(.error(message: message, retryable: true), nil, message)
+                    return
+                }
                 await statusHandler?(
                     .unavailable("已退出 iCloud 账号，本地阅读数据完整保留。"),
                     nil,
                     nil
                 )
             case .switchAccounts:
-                try? database.resetCloudSyncMetadataPreservingLibrary()
+                clearStagedUploadState()
+                do {
+                    try database.resetCloudSyncMetadataPreservingLibrary()
+                } catch {
+                    let message = "切换 iCloud 账户时清理旧同步元数据失败：\(error.localizedDescription)"
+                    Self.logger.error("\(message, privacy: .public)")
+                    persistSyncErrorBestEffort(message)
+                    await statusHandler?(.error(message: message, retryable: true), nil, message)
+                    return
+                }
                 let zone = CKRecordZone(zoneName: configuration.zoneName)
                 syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
-                _ = try? database.enqueueAllLocalRecordsForSync()
+                do {
+                    _ = try database.enqueueAllLocalRecordsForSync()
+                } catch {
+                    let message = "切换 iCloud 账户后排队同步本地记录失败：\(error.localizedDescription)"
+                    Self.logger.error("\(message, privacy: .public)")
+                    persistSyncErrorBestEffort(message)
+                    await statusHandler?(.error(message: message, retryable: true), nil, message)
+                    return
+                }
                 await enqueueDatabaseOutboxIntoEngine(syncEngine)
                 await statusHandler?(.idle, nil, nil)
             @unknown default:
@@ -223,7 +273,16 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             let targetZoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
             let wasDeleted = fetchedDatabaseChanges.deletions.contains { $0.zoneID == targetZoneID }
             if wasDeleted {
-                _ = try? await batchHandler?(SyncRemoteBatch(zoneWasReset: true))
+                do {
+                    _ = try await batchHandler?(SyncRemoteBatch(zoneWasReset: true))
+                } catch {
+                    let message = "处理云端同步分区重置失败：\(error.localizedDescription)"
+                    Self.logger.error("\(message, privacy: .public)")
+                    stateQueue.sync { fetchCycleError = message }
+                    persistSyncErrorBestEffort(message)
+                    await statusHandler?(.error(message: message, retryable: true), nil, message)
+                    return
+                }
                 let zone = CKRecordZone(zoneName: configuration.zoneName)
                 syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
                 await enqueueDatabaseOutboxIntoEngine(syncEngine)
@@ -483,11 +542,17 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             }
 
         case .willFetchChanges:
+            stateQueue.sync { fetchCycleError = nil }
             try? database.saveLastSyncError(nil)
             await statusHandler?(.syncing(detail: "正在从 iCloud 拉取变更…"), nil, nil)
 
         case .didFetchChanges:
-            let lastErr = try? database.loadLastSyncError()
+            let cycleErr = stateQueue.sync { () -> String? in
+                let err = fetchCycleError
+                fetchCycleError = nil
+                return err
+            }
+            let lastErr = cycleErr ?? (try? database.loadLastSyncError())
             if let lastErr {
                 let previousSyncDate = try? database.loadLastSyncDate()
                 await statusHandler?(.error(message: lastErr, retryable: true), previousSyncDate, lastErr)
@@ -759,6 +824,29 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         }
         if let removed {
             try? FileManager.default.removeItem(at: removed)
+        }
+    }
+
+    private func clearStagedUploadState() {
+        let filesToClean: [URL] = stateQueue.sync {
+            let files = Array(stagedUploadFiles.values)
+            stagedUploadFiles.removeAll()
+            inFlightSubmissions.removeAll()
+            fetchCycleError = nil
+            return files
+        }
+        for url in filesToClean {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func persistSyncErrorBestEffort(_ message: String) {
+        do {
+            try database.saveLastSyncError(message)
+        } catch {
+            Self.logger.error(
+                "Failed to persist CloudKit sync error: \(error.localizedDescription, privacy: .public)"
+            )
         }
     }
 }

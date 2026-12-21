@@ -300,6 +300,9 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
         let finalRoot = try preparedRoot(snapshotRoot: snapshotRoot, context: context)
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: finalRoot.path) {
+            if let cached = loadPreparedFromManifest(root: finalRoot) {
+                return cached
+            }
             return try buildPrepared(root: finalRoot, context: context)
         }
 
@@ -313,7 +316,8 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
             try Task.checkCancellation()
             try extractValidatedArchive(context.managedURL, to: stagingRoot)
             try Task.checkCancellation()
-            _ = try buildPrepared(root: stagingRoot, context: context)
+            let staged = try buildPrepared(root: stagingRoot, context: context)
+            var movedIntoFinal = false
             do {
                 if fileManager.fileExists(atPath: finalRoot.path) {
                     try fileManager.removeItem(at: stagingRoot)
@@ -323,6 +327,7 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
                         withIntermediateDirectories: true
                     )
                     try fileManager.moveItem(at: stagingRoot, to: finalRoot)
+                    movedIntoFinal = true
                 }
             } catch {
                 guard fileManager.fileExists(atPath: finalRoot.path) else {
@@ -331,6 +336,12 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
                 try? fileManager.removeItem(at: stagingRoot)
             }
             try Task.checkCancellation()
+            if movedIntoFinal {
+                return rebindPrepared(staged, to: finalRoot)
+            }
+            if let cached = loadPreparedFromManifest(root: finalRoot) {
+                return cached
+            }
             return try buildPrepared(root: finalRoot, context: context)
         } catch {
             try? fileManager.removeItem(at: stagingRoot)
@@ -389,6 +400,9 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
             throw AdapterError.archiveMalformedPackage("spine 为空")
         }
         let sanitizedDirectory = root.appendingPathComponent(".onereader-sanitized", isDirectory: true)
+        if FileManager.default.fileExists(atPath: sanitizedDirectory.path) {
+            try FileManager.default.removeItem(at: sanitizedDirectory)
+        }
         try FileManager.default.createDirectory(
             at: sanitizedDirectory,
             withIntermediateDirectories: true
@@ -452,12 +466,139 @@ struct EPUBAdapter: ProbingAdapter, RevisionAdapter, ListingAdapter, ReadingAdap
         }
         let validHrefs = Set(items.map(\.href))
         let tocEntries = rawTOCEntries.filter { validHrefs.contains($0.href) }
-        return PreparedEPUB(
+        let prepared = PreparedEPUB(
             title: package.title ?? context.source.displayName,
             rootURL: root,
             items: items,
             tocEntries: tocEntries,
             totalCharacters: max(1, runningCharOffset)
+        )
+        let manifest = PersistedEPUBManifest(
+            schemaVersion: PersistedEPUBManifest.currentSchemaVersion,
+            title: prepared.title,
+            totalCharacters: prepared.totalCharacters,
+            items: prepared.items.map { item in
+                PersistedEPUBManifest.ItemRecord(
+                    index: item.index,
+                    id: item.id,
+                    href: item.href,
+                    mediaType: item.mediaType,
+                    title: item.title,
+                    plainText: item.plainText,
+                    characterCount: item.characterCount,
+                    bookCharOffset: item.bookCharOffset,
+                    sanitizedFilename: item.sanitizedURL.lastPathComponent
+                )
+            },
+            tocEntries: prepared.tocEntries
+        )
+        let manifestURL = sanitizedDirectory.appendingPathComponent(PersistedEPUBManifest.filename)
+        let manifestData = try JSONEncoder().encode(manifest)
+        try manifestData.write(to: manifestURL, options: .atomic)
+        return prepared
+    }
+
+    private func loadPreparedFromManifest(root: URL) -> PreparedEPUB? {
+        let sanitizedDirectory = root.appendingPathComponent(".onereader-sanitized", isDirectory: true)
+        let manifestURL = sanitizedDirectory.appendingPathComponent(PersistedEPUBManifest.filename)
+        let fileManager = FileManager.default
+        let standardizedRoot = root.standardizedFileURL
+        let resolvedRoot = standardizedRoot.resolvingSymlinksInPath().standardizedFileURL
+        let standardizedSanitized = sanitizedDirectory.standardizedFileURL
+        let resolvedSanitized = standardizedSanitized.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedSanitized.pathComponents == resolvedRoot.pathComponents + [".onereader-sanitized"],
+              let sanitizedDirValues = try? standardizedSanitized.resourceValues(
+                  forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+              ),
+              sanitizedDirValues.isDirectory == true,
+              sanitizedDirValues.isSymbolicLink != true else {
+            return nil
+        }
+
+        func isContainedRegularFile(_ url: URL, under base: URL, resolvedBase: URL) -> Bool {
+            let standardized = url.standardizedFileURL
+            guard standardized.pathComponents.starts(with: base.pathComponents) else { return false }
+            let resolved = standardized.resolvingSymlinksInPath().standardizedFileURL
+            guard resolved.pathComponents.starts(with: resolvedBase.pathComponents),
+                  resolved.pathComponents.dropFirst(resolvedBase.pathComponents.count)
+                    == standardized.pathComponents.dropFirst(base.pathComponents.count),
+                  fileManager.fileExists(atPath: standardized.path),
+                  let values = try? standardized.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                return false
+            }
+            return true
+        }
+
+        guard isContainedRegularFile(manifestURL, under: standardizedSanitized, resolvedBase: resolvedSanitized),
+              let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(PersistedEPUBManifest.self, from: data),
+              manifest.schemaVersion == PersistedEPUBManifest.currentSchemaVersion,
+              !manifest.items.isEmpty else {
+            return nil
+        }
+
+        var items: [PreparedEPUB.Item] = []
+        items.reserveCapacity(manifest.items.count)
+        for record in manifest.items {
+            guard !record.sanitizedFilename.contains("/"),
+                  !record.sanitizedFilename.contains("\\"),
+                  !record.sanitizedFilename.isEmpty else {
+                return nil
+            }
+            let originalURL = standardizedRoot.appendingPathComponent(record.href)
+            let sanitizedURL = standardizedSanitized.appendingPathComponent(record.sanitizedFilename)
+            guard isContainedRegularFile(originalURL, under: standardizedRoot, resolvedBase: resolvedRoot),
+                  isContainedRegularFile(sanitizedURL, under: standardizedSanitized, resolvedBase: resolvedSanitized) else {
+                return nil
+            }
+            items.append(
+                PreparedEPUB.Item(
+                    index: record.index,
+                    id: record.id,
+                    href: record.href,
+                    mediaType: record.mediaType,
+                    title: record.title,
+                    plainText: record.plainText,
+                    characterCount: record.characterCount,
+                    bookCharOffset: record.bookCharOffset,
+                    originalURL: originalURL,
+                    sanitizedURL: sanitizedURL
+                )
+            )
+        }
+        return PreparedEPUB(
+            title: manifest.title,
+            rootURL: root,
+            items: items,
+            tocEntries: manifest.tocEntries,
+            totalCharacters: max(1, manifest.totalCharacters)
+        )
+    }
+
+    private func rebindPrepared(_ book: PreparedEPUB, to finalRoot: URL) -> PreparedEPUB {
+        let sanitizedDirectory = finalRoot.appendingPathComponent(".onereader-sanitized", isDirectory: true)
+        let reboundItems = book.items.map { item in
+            PreparedEPUB.Item(
+                index: item.index,
+                id: item.id,
+                href: item.href,
+                mediaType: item.mediaType,
+                title: item.title,
+                plainText: item.plainText,
+                characterCount: item.characterCount,
+                bookCharOffset: item.bookCharOffset,
+                originalURL: finalRoot.appendingPathComponent(item.href),
+                sanitizedURL: sanitizedDirectory.appendingPathComponent(item.sanitizedURL.lastPathComponent)
+            )
+        }
+        return PreparedEPUB(
+            title: book.title,
+            rootURL: finalRoot,
+            items: reboundItems,
+            tocEntries: book.tocEntries,
+            totalCharacters: book.totalCharacters
         )
     }
 
@@ -753,7 +894,7 @@ private struct PreparedEPUB {
         let sanitizedURL: URL
     }
 
-    struct TOCEntry {
+    struct TOCEntry: Codable, Sendable {
         let title: String
         let href: String
         let fragment: String?
@@ -765,6 +906,29 @@ private struct PreparedEPUB {
     let items: [Item]
     let tocEntries: [TOCEntry]
     let totalCharacters: Int
+}
+
+private struct PersistedEPUBManifest: Codable, Sendable {
+    static let currentSchemaVersion = 1
+    static let filename = "manifest-v1.json"
+
+    struct ItemRecord: Codable, Sendable {
+        let index: Int
+        let id: String
+        let href: String
+        let mediaType: String
+        let title: String
+        let plainText: String
+        let characterCount: Int
+        let bookCharOffset: Int
+        let sanitizedFilename: String
+    }
+
+    let schemaVersion: Int
+    let title: String
+    let totalCharacters: Int
+    let items: [ItemRecord]
+    let tocEntries: [PreparedEPUB.TOCEntry]
 }
 
 private struct EPUBManifestItem {

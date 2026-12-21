@@ -112,11 +112,50 @@ enum CloudKitEntitlementChecker {
         case .unreadable:
             return missing
         case .present(let content):
-            let authorized = content.contains("com.apple.developer.icloud-services")
-                && content.contains("CloudKit")
-                && (content.contains(containerID) || content.contains("iCloud.*"))
+            let authorized = Self.provisioningProfileAuthorizesCloudKit(
+                content,
+                containerID: containerID
+            )
             return authorized ? .available(containerID: containerID) : missing
         }
+    }
+
+    private static func provisioningProfileAuthorizesCloudKit(
+        _ content: String,
+        containerID: String
+    ) -> Bool {
+        guard let startRange = content.range(of: "<plist"),
+              let endRange = content.range(of: "</plist>", range: startRange.lowerBound..<content.endIndex) else {
+            return false
+        }
+        let plistXML = String(content[startRange.lowerBound..<endRange.upperBound])
+        guard let data = plistXML.data(using: .utf8),
+              let raw = try? PropertyListSerialization.propertyList(
+                  from: data,
+                  options: [],
+                  format: nil
+              ) as? [String: Any] else {
+            return false
+        }
+        let entitlements = (raw["Entitlements"] as? [String: Any]) ?? raw
+        let services = stringList(entitlements["com.apple.developer.icloud-services"])
+        let hasCloudKit = services.contains { service in
+            let lowered = service.lowercased()
+            return lowered == "cloudkit" || lowered == "cloudkit-anonymous" || lowered == "*"
+        }
+        guard hasCloudKit else { return false }
+        let containers = stringList(entitlements["com.apple.developer.icloud-container-identifiers"])
+        return containers.contains(containerID) || containers.contains("iCloud.*") || containers.contains("*")
+    }
+
+    private static func stringList(_ rawValue: Any?) -> [String] {
+        if let array = rawValue as? [String] {
+            return array
+        }
+        if let single = rawValue as? String {
+            return [single]
+        }
+        return []
     }
 
     /// Parses boolean feature flags stored in `Info.plist` either as native `<true/>`/`<false/>`
@@ -141,6 +180,9 @@ enum CloudKitEntitlementChecker {
 
 #if os(iOS)
     private static func loadEmbeddedProvisioningProfile() -> EmbeddedProvisioningProfile {
+#if targetEnvironment(simulator)
+        return .unreadable
+#else
         guard let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") else {
             return .absent
         }
@@ -149,6 +191,7 @@ enum CloudKitEntitlementChecker {
             return .unreadable
         }
         return .present(content)
+#endif
     }
 #endif
 }

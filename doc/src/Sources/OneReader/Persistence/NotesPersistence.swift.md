@@ -4,9 +4,12 @@
   export snapshots and the strict v1 local route. It does not fork Annotation or
   Locator identity and contains no Provider or network behavior.
 - `Persistence/NotesPersistence.swift` owns the separately registered v12
-  migration, private note-search projection/triggers, bounded asynchronous keyset
-  queries, tag transactions, optimistic edit/delete checks and consistent export
-  snapshots. It reuses ReaderPersistence's authoritative Annotation decoder.
+  migration, private note-search projection/triggers (upgraded in Schema v17 to
+  FTS5 `trigram` with inverted-index `MATCH` for ≥3-scalar single-line queries
+  and literal substring fallback for 1–2-scalar or multi-line queries), bounded
+  asynchronous keyset queries, tag transactions, optimistic edit/delete checks
+  and consistent export snapshots. It reuses ReaderPersistence's authoritative
+  Annotation decoder.
 - `Persistence/NotesMarkdownExporter.swift` owns deterministic escaping/naming,
   optional sanitized webpage links and atomic new-copy publication beneath an
   explicitly authorized directory. No path from content controls filesystem IO.

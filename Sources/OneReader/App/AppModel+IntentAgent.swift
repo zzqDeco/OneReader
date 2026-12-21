@@ -1,4 +1,10 @@
 import Foundation
+import OSLog
+
+private let intentAgentLogger = Logger(
+    subsystem: "io.github.zzqDeco.OneReader",
+    category: "IntentAgent"
+)
 
 extension AppModel {
     var effectiveReadingGoalPrompt: String {
@@ -219,24 +225,51 @@ extension AppModel {
         }
         guard let coordinator else { return }
         let generation = workspaceGeneration
-        let installedPlan = try? database.fetchAdapterPlan(snapshotID: latestSnapshotID)
+        let installedPlan: AdapterPlan?
+        do {
+            installedPlan = try database.fetchAdapterPlan(snapshotID: latestSnapshotID)
+        } catch {
+            intentAgentLogger.warning(
+                "Failed to fetch installed adapter plan for snapshot \(latestSnapshotID, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            installedPlan = nil
+        }
         Task { [weak self] in
-            let resolution = try? await coordinator.resolve(citation.locator, against: latestSnapshotID)
-            // Classifying a note is read-only with respect to adapter choice and
-            // its published index. Never install a new deterministic plan here.
-            let plan = if let installedPlan {
-                installedPlan
-            } else {
-                try? await coordinator.deterministicPlan(sourceID: source.id, snapshotID: latestSnapshotID)
-            }
             var anchorState = AnnotationAnchorState.orphaned
-            if let relocated = resolution?.resolved,
-               let plan,
-               let observation = try? await coordinator.read(plan: plan, locator: relocated, persistObservation: false),
-               observation.content.contains(citation.quote) {
-                // A path-only locator can resolve even after its cited passage
-                // was removed. Classify the evidence, not merely the file.
-                anchorState = .relocated
+            do {
+                let resolution = try await coordinator.resolve(
+                    citation.locator,
+                    against: latestSnapshotID
+                )
+                if let relocated = resolution.resolved {
+                    // Classifying a note is read-only with respect to adapter choice and
+                    // its published index. Never install a new deterministic plan here.
+                    let plan: AdapterPlan
+                    if let installedPlan {
+                        plan = installedPlan
+                    } else {
+                        plan = try await coordinator.deterministicPlan(
+                            sourceID: source.id,
+                            snapshotID: latestSnapshotID
+                        )
+                    }
+                    let observation = try await coordinator.read(
+                        plan: plan,
+                        locator: relocated,
+                        persistObservation: false
+                    )
+                    if observation.content.contains(citation.quote) {
+                        // A path-only locator can resolve even after its cited passage
+                        // was removed. Classify the evidence, not merely the file.
+                        anchorState = .relocated
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                intentAgentLogger.warning(
+                    "Unable to relocate Q&A citation onto snapshot \(latestSnapshotID, privacy: .public); preserving original orphaned anchor: \(error.localizedDescription, privacy: .public)"
+                )
             }
             guard let self, !Task.isCancelled,
                   selectedSpaceID == spaceID, workspaceGeneration == generation,

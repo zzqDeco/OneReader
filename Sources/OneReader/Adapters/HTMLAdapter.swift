@@ -22,17 +22,14 @@ enum HTMLSanitizer {
         managedResourceRoot: URL? = nil
     ) throws -> SanitizedHTML {
         do {
-            let preparedHTML: String
+            let document = try SwiftSoup.parse(html, baseURL?.absoluteString ?? "")
             if let managedDocumentURL, let managedResourceRoot {
-                preparedHTML = try rewriteManagedResources(
-                    in: html,
+                try rewriteManagedResources(
+                    in: document,
                     documentURL: managedDocumentURL,
                     rootURL: managedResourceRoot
                 )
-            } else {
-                preparedHTML = html
             }
-            let document = try SwiftSoup.parse(preparedHTML, baseURL?.absoluteString ?? "")
             let title = try document.title().trimmingCharacters(in: .whitespacesAndNewlines)
             try document.select(
                 "script,style,iframe,frame,object,embed,form,input,button,textarea,select,video,audio,link,meta,base,foreignobject,animate,animatemotion,animatetransform,set,maction,annotation-xml"
@@ -108,11 +105,10 @@ enum HTMLSanitizer {
     }
 
     private static func rewriteManagedResources(
-        in html: String,
+        in document: Document,
         documentURL: URL,
         rootURL: URL
-    ) throws -> String {
-        let document = try SwiftSoup.parse(html)
+    ) throws {
         let root = rootURL.standardizedFileURL
         let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let baseDirectory = documentURL.deletingLastPathComponent().standardizedFileURL
@@ -205,7 +201,6 @@ enum HTMLSanitizer {
             }
             try element.attr("href", rewritten)
         }
-        return try document.outerHtml()
     }
 
     private static let mathMLTags: [String] = [

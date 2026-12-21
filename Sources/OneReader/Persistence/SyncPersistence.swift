@@ -1313,4 +1313,52 @@ extension LibraryDatabase {
             updatedAt: row["updated_at"]
         )
     }
+
+    // MARK: - Maintenance & Garbage Collection
+
+    @discardableResult
+    func pruneAgedSyncTombstones(olderThan cutoff: Date) throws -> Int {
+        try pool.write { db in
+            try db.execute(
+                sql: """
+                    DELETE FROM sync_tombstones
+                    WHERE deleted_at < ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM sync_pending_changes p
+                          WHERE p.record_type = sync_tombstones.record_type
+                            AND p.record_id = sync_tombstones.record_id
+                      )
+                    """,
+                arguments: [cutoff]
+            )
+            return db.changesCount
+        }
+    }
+
+    /// Returns every content-addressed 64-hex container digest still referenced by
+    /// snapshots or CloudKit blob sync metadata so startup GC never deletes live data.
+    func protectedManagedContentDigests() throws -> Set<String> {
+        try pool.read { db in
+            var digests = Set<String>()
+            for digest in try String.fetchAll(db, sql: "SELECT digest FROM snapshots") {
+                digests.insert(digest.lowercased())
+            }
+            for relativePath in try String.fetchAll(
+                db,
+                sql: "SELECT managed_relative_path FROM snapshots WHERE managed_relative_path IS NOT NULL"
+            ) {
+                let components = relativePath.split(separator: "/").map(String.init)
+                if components.count >= 3,
+                   components[0] == "Sources",
+                   components[1].count == 2,
+                   components[2].count == 64 {
+                    digests.insert(components[2].lowercased())
+                }
+            }
+            for digest in try String.fetchAll(db, sql: "SELECT digest FROM sync_blob_states") {
+                digests.insert(digest.lowercased())
+            }
+            return digests
+        }
+    }
 }

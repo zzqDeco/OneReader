@@ -3,10 +3,13 @@
 - `Domain/OCRModels.swift`: immutable revision/page/span contracts, finite original-space
   geometry, source-bound Locators and bounded recognition settings. Every page carries
   its own host-stamped engine/settings/job/time provenance; legacy pages decode unknown.
-- `Adapters/LocalOCREngine.swift`: serial local Vision recognition, EXIF-normalized image
-  decoding, original PDF crop/rotation raster transforms and cancellable job orchestration.
+- `Adapters/LocalOCREngine.swift`: serial local Vision recognition using Apple Vision's
+  optimal Neural Engine/GPU/CPU devices, pre-raster native PDF text detection,
+  EXIF-normalized image decoding, original PDF crop/rotation transforms, cancellable
+  per-page timeout tasks, and file-stamp-guarded revision verification.
 - `Adapters/OCRAdapter.swift`: revision-explicit evidence reads, source-aligned search,
-  native/OCR page deduplication and original presentation routing.
+  native/OCR page deduplication (reusing one `PDFDocument` across native pages during
+  indexing) and original presentation routing.
 - `Adapters/ImageAdapter.swift`: immediate native image presentation without inventing text.
 - `Persistence/OCRPersistence.swift`: migration v14, page staging, immutable publication,
   generation/snapshot validation, active-index invalidation and old evidence retention.

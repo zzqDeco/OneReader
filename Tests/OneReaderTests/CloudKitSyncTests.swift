@@ -49,7 +49,7 @@ final class CloudKitSyncTests: XCTestCase {
         let (db, _) = try makeTestLibrary(name: "schema-v15")
         let metadata = try db.schemaMetadata()
         XCTAssertEqual(metadata["database_schema"], String(LibraryDatabase.schemaVersion))
-        XCTAssertEqual(LibraryDatabase.schemaVersion, 16)
+        XCTAssertEqual(LibraryDatabase.schemaVersion, 17)
         XCTAssertFalse(try db.isCloudSyncEnabled())
         let deviceID = try db.syncDeviceID()
         XCTAssertNotNil(UUID(uuidString: deviceID))
@@ -1986,7 +1986,15 @@ final class CloudKitSyncTests: XCTestCase {
         XCTAssertFalse(
             CloudKitEntitlementChecker.evaluateIOSAvailability(
                 infoEnabled: true,
-                embeddedProfile: .present("<plist><key>application-identifier</key></plist>"),
+                embeddedProfile: .present("""
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <plist version="1.0"><dict>
+                    <key>TeamName</key><string>CloudKit Spoof Lab</string>
+                    <key>Entitlements</key><dict>
+                        <key>application-identifier</key><string>TEAM123.io.github.zzqDeco.OneReader</string>
+                    </dict>
+                    </dict></plist>
+                    """),
                 containerID: containerID
             ).isUsable
         )
@@ -1998,10 +2006,24 @@ final class CloudKitSyncTests: XCTestCase {
             ).isUsable
         )
         // Paid Team Development/TestFlight profile authorizing CloudKit + container -> available!
+        let cmsAuthorizedProfile = """
+            CMS-BINARY-HEADER\u{0001}
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><dict>
+            <key>Entitlements</key><dict>
+                <key>com.apple.developer.icloud-services</key>
+                <array><string>CloudKit</string></array>
+                <key>com.apple.developer.icloud-container-identifiers</key>
+                <array><string>\(containerID)</string></array>
+            </dict>
+            </dict></plist>
+            CMS-BINARY-TRAILER
+            """
         XCTAssertEqual(
             CloudKitEntitlementChecker.evaluateIOSAvailability(
                 infoEnabled: true,
-                embeddedProfile: .present("<key>com.apple.developer.icloud-services</key><array><string>CloudKit</string></array><string>\(containerID)</string>"),
+                embeddedProfile: .present(cmsAuthorizedProfile),
                 containerID: containerID
             ),
             .available(containerID: containerID)

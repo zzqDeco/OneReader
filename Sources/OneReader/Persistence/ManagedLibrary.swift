@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import GRDB
 import OSLog
@@ -155,6 +156,11 @@ enum RemovalRecoveryJournal {
     }
 }
 
+struct StorageMaintenanceReport: Sendable, Equatable {
+    let prunedTombstoneCount: Int
+    let prunedContainerCount: Int
+}
+
 actor ManagedLibrary {
     typealias TrashHandler = @Sendable (URL) throws -> URL
     typealias RemovalRecoveryRestoreHandler = @Sendable (
@@ -213,6 +219,34 @@ actor ManagedLibrary {
             at: database.layout.derivedURL.appendingPathComponent("epub", isDirectory: true),
             activeSnapshotIDs: database.activeSnapshotIDs(),
             fileManager: fileManager
+        )
+        do {
+            _ = try Self.runStorageMaintenance(
+                database: database,
+                fileManager: fileManager,
+                now: .now,
+                minimumContainerAge: 3600,
+                tombstoneRetention: 90 * 24 * 3600
+            )
+        } catch {
+            Self.logger.warning(
+                "Startup storage maintenance skipped after non-fatal error: \(error.localizedDescription, privacy: .public)"
+            )
+        }
+    }
+
+    @discardableResult
+    func performStorageMaintenance(
+        now: Date = .now,
+        minimumContainerAge: TimeInterval = 3600,
+        tombstoneRetention: TimeInterval = 90 * 24 * 3600
+    ) throws -> StorageMaintenanceReport {
+        try Self.runStorageMaintenance(
+            database: database,
+            fileManager: fileManager,
+            now: now,
+            minimumContainerAge: minimumContainerAge,
+            tombstoneRetention: tombstoneRetention
         )
     }
 
@@ -321,9 +355,9 @@ actor ManagedLibrary {
         try database.validateCaptureClaim(context)
         guard let job = try database.captureJob(context.jobID),
               let sourceID = job.sourceID else { return nil }
-        guard let source = try database.fetchSources().first(where: { $0.id == sourceID }),
-              let snapshot = try database.fetchSnapshots(sourceID: sourceID).first(where: { $0.id == job.snapshotID }),
-              let space = try database.fetchSpaces().first(where: { $0.id == job.spaceID }),
+        guard let source = try database.fetchSource(id: sourceID),
+              let snapshot = try job.snapshotID.flatMap({ try database.fetchSnapshot(id: $0, sourceID: sourceID) }),
+              let space = try job.spaceID.flatMap({ try database.fetchSpace(id: $0) }),
               let path = snapshot.managedRelativePath else { throw CaptureError.importedSourceRemoved }
         let url = try database.layout.url(forRelativePath: path)
         guard fileManager.fileExists(atPath: url.path) else { throw CaptureError.missingPayload }
@@ -337,30 +371,22 @@ actor ManagedLibrary {
         sourceID: String,
         allowLargeImport: Bool = false
     ) async throws -> ManagedRefreshCandidate {
-        guard let source = try database.fetchSources().first(where: { $0.id == sourceID }),
+        guard let source = try database.fetchSource(id: sourceID),
               source.managedState == .ready,
               let originURL = source.originURL,
               source.originKind == .localFile || source.originKind == .localDirectory else {
             throw LibraryStorageError.missingSource(sourceID)
         }
         let authorizedURL: URL
+        var bookmarkIsStale = false
         if let bookmark = try database.sourceAccessBookmark(sourceID: sourceID) {
-            var isStale = false
             do {
                 authorizedURL = try URL(
                     resolvingBookmarkData: bookmark,
                     options: Self.bookmarkResolutionOptions,
                     relativeTo: nil,
-                    bookmarkDataIsStale: &isStale
+                    bookmarkDataIsStale: &bookmarkIsStale
                 )
-                if isStale {
-                    let renewed = try authorizedURL.bookmarkData(
-                        options: Self.bookmarkCreationOptions,
-                        includingResourceValuesForKeys: nil,
-                        relativeTo: nil
-                    )
-                    try database.saveSourceAccessBookmark(renewed, sourceID: sourceID)
-                }
             } catch {
                 throw LibraryStorageError.sourceAccessRequiresAuthorization(
                     source.displayName
@@ -372,6 +398,20 @@ actor ManagedLibrary {
         let didAccess = authorizedURL.startAccessingSecurityScopedResource()
         defer {
             if didAccess { authorizedURL.stopAccessingSecurityScopedResource() }
+        }
+        if bookmarkIsStale {
+            do {
+                let renewed = try authorizedURL.bookmarkData(
+                    options: Self.bookmarkCreationOptions,
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                )
+                try database.saveSourceAccessBookmark(renewed, sourceID: sourceID)
+            } catch {
+                Self.logger.warning(
+                    "Failed to persist renewed bookmark for source \(sourceID, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
         }
         guard fileManager.isReadableFile(atPath: authorizedURL.path) else {
             throw LibraryStorageError.sourceAccessRequiresAuthorization(
@@ -395,7 +435,7 @@ actor ManagedLibrary {
     }
 
     func authorizeLocalSource(sourceID: String, selectedURL: URL) throws {
-        guard let source = try database.fetchSources().first(where: { $0.id == sourceID }),
+        guard let source = try database.fetchSource(id: sourceID),
               let originURL = source.originURL,
               source.originKind == .localFile || source.originKind == .localDirectory,
               selectedURL.standardizedFileURL == originURL.standardizedFileURL else {
@@ -420,7 +460,7 @@ actor ManagedLibrary {
         revision: String? = nil,
         allowLargeImport: Bool = false
     ) async throws -> ManagedRefreshCandidate {
-        guard let source = try database.fetchSources().first(where: { $0.id == sourceID }),
+        guard let source = try database.fetchSource(id: sourceID),
               source.managedState == .ready,
               source.originKind == .remoteURL || source.originKind == .githubRepository else {
             throw LibraryStorageError.missingSource(sourceID)
@@ -456,8 +496,7 @@ actor ManagedLibrary {
     ) throws -> ManagedRefreshCandidate {
         guard !revision.isEmpty, revisionKind != .unresolved,
               let previousSnapshotID = source.latestSnapshotID,
-              let previous = try database.fetchSnapshots(sourceID: source.id)
-                .first(where: { $0.id == previousSnapshotID }) else {
+              let previous = try database.fetchSnapshot(id: previousSnapshotID, sourceID: source.id) else {
             throw LibraryStorageError.unsupportedSource("来源缺少可刷新的当前 Snapshot")
         }
         if previous.revision == revision,
@@ -551,7 +590,7 @@ actor ManagedLibrary {
         let space: ReadingSpace
         let createsSpace: Bool
         if let spaceID {
-            guard let existing = try database.fetchSpaces().first(where: { $0.id == spaceID }) else {
+            guard let existing = try database.fetchSpace(id: spaceID) else {
                 throw LibraryStorageError.missingSpace(spaceID)
             }
             space = existing
@@ -817,32 +856,60 @@ actor ManagedLibrary {
         )
 
         do {
-            try fileManager.copyItem(at: sourceURL, to: stagedPayload)
-            for resource in inspection.referencedResources {
-                let destination = stagingContainer.appendingPathComponent(
-                    resource.relativePath
-                )
-                guard destination.standardizedFileURL.pathComponents.starts(
-                    with: stagingContainer.standardizedFileURL.pathComponents
+            if inspection.isDirectory {
+                try fileManager.copyItem(at: sourceURL, to: stagedPayload)
+                guard try LocalSourceInspector.verifyManagedPayload(
+                    stagedPayload,
+                    matches: inspection,
+                    fileManager: fileManager
                 ) else {
-                    throw LibraryStorageError.referencedResourceOutsideSource(
-                        resource.relativePath
+                    throw LibraryStorageError.sourceUnavailable(
+                        "来源在托管复制期间发生变化：\(sourceURL.lastPathComponent)"
                     )
                 }
-                try fileManager.createDirectory(
-                    at: destination.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
+            } else {
+                let primary = try LocalSourceInspector.copyAndDigestFile(
+                    from: sourceURL,
+                    to: stagedPayload
                 )
-                try fileManager.copyItem(at: resource.sourceURL, to: destination)
-            }
-            guard try LocalSourceInspector.verifyManagedPayload(
-                stagedPayload,
-                matches: inspection,
-                fileManager: fileManager
-            ) else {
-                throw LibraryStorageError.sourceUnavailable(
-                    "来源在托管复制期间发生变化：\(sourceURL.lastPathComponent)"
-                )
+                guard primary.digest == inspection.primaryRevision else {
+                    throw LibraryStorageError.sourceUnavailable(
+                        "来源在托管复制期间发生变化：\(sourceURL.lastPathComponent)"
+                    )
+                }
+                var totalStagedBytes = primary.byteCount
+                for resource in inspection.referencedResources {
+                    let destination = stagingContainer.appendingPathComponent(
+                        resource.relativePath
+                    )
+                    guard destination.standardizedFileURL.pathComponents.starts(
+                        with: stagingContainer.standardizedFileURL.pathComponents
+                    ),
+                          destination.standardizedFileURL != stagedPayload.standardizedFileURL else {
+                        throw LibraryStorageError.referencedResourceOutsideSource(
+                            resource.relativePath
+                        )
+                    }
+                    try fileManager.createDirectory(
+                        at: destination.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    let copiedResource = try LocalSourceInspector.copyAndDigestFile(
+                        from: resource.sourceURL,
+                        to: destination
+                    )
+                    guard copiedResource.digest == resource.digest else {
+                        throw LibraryStorageError.sourceUnavailable(
+                            "来源在托管复制期间发生变化：\(sourceURL.lastPathComponent)"
+                        )
+                    }
+                    totalStagedBytes += copiedResource.byteCount
+                }
+                guard totalStagedBytes == inspection.byteCount else {
+                    throw LibraryStorageError.sourceUnavailable(
+                        "来源在托管复制期间发生变化：\(sourceURL.lastPathComponent)"
+                    )
+                }
             }
 
             try fileManager.createDirectory(
@@ -871,7 +938,9 @@ actor ManagedLibrary {
                         "payload",
                         isDirectory: inspection.isDirectory
                     )
-                    try verifyManagedContent(replacedManagedURL, matches: inspection)
+                    if inspection.isDirectory {
+                        try verifyManagedContent(replacedManagedURL, matches: inspection)
+                    }
                     return StoredContent(
                         url: replacedManagedURL,
                         containerURL: replacedContainer,
@@ -986,6 +1055,111 @@ actor ManagedLibrary {
                 continue
             }
             try fileManager.removeItem(at: entry)
+        }
+    }
+
+    private static func runStorageMaintenance(
+        database: LibraryDatabase,
+        fileManager: FileManager,
+        now: Date,
+        minimumContainerAge: TimeInterval,
+        tombstoneRetention: TimeInterval
+    ) throws -> StorageMaintenanceReport {
+        let tombstoneCutoff = now.addingTimeInterval(-max(0, tombstoneRetention))
+        let prunedTombstones = try database.pruneAgedSyncTombstones(olderThan: tombstoneCutoff)
+
+        // Never touch content containers if removal recovery still has pending records.
+        if fileManager.fileExists(atPath: database.layout.removalRecoveryURL.path) {
+            let pendingRecovery = try fileManager.contentsOfDirectory(
+                at: database.layout.removalRecoveryURL,
+                includingPropertiesForKeys: nil,
+                options: []
+            )
+            if !pendingRecovery.isEmpty {
+                return StorageMaintenanceReport(
+                    prunedTombstoneCount: prunedTombstones,
+                    prunedContainerCount: 0
+                )
+            }
+        }
+
+        let protectedDigests = try database.protectedManagedContentDigests()
+        let sourcesURL = database.layout.sourcesURL
+        guard fileManager.fileExists(atPath: sourcesURL.path) else {
+            return StorageMaintenanceReport(
+                prunedTombstoneCount: prunedTombstones,
+                prunedContainerCount: 0
+            )
+        }
+
+        var prunedContainers = 0
+        let prefixEntries = try fileManager.contentsOfDirectory(
+            at: sourcesURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        )
+        for prefixEntry in prefixEntries {
+            let prefixName = prefixEntry.lastPathComponent
+            guard isLowercaseHex(prefixName, expectedLength: 2),
+                  let prefixValues = try? prefixEntry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  prefixValues.isDirectory == true,
+                  prefixValues.isSymbolicLink != true else {
+                continue
+            }
+            let digestEntries = try fileManager.contentsOfDirectory(
+                at: prefixEntry,
+                includingPropertiesForKeys: [
+                    .isDirectoryKey,
+                    .isSymbolicLinkKey,
+                    .contentModificationDateKey,
+                    .creationDateKey,
+                ],
+                options: []
+            )
+            for digestEntry in digestEntries {
+                let digestName = digestEntry.lastPathComponent
+                guard isLowercaseHex(digestName, expectedLength: 64),
+                      digestName.hasPrefix(prefixName),
+                      !protectedDigests.contains(digestName),
+                      let values = try? digestEntry.resourceValues(forKeys: [
+                          .isDirectoryKey,
+                          .isSymbolicLinkKey,
+                          .contentModificationDateKey,
+                          .creationDateKey,
+                      ]),
+                      values.isDirectory == true,
+                      values.isSymbolicLink != true else {
+                    continue
+                }
+                let referenceDate = values.contentModificationDate ?? values.creationDate ?? now
+                guard now.timeIntervalSince(referenceDate) >= max(0, minimumContainerAge) else {
+                    continue
+                }
+                do {
+                    try fileManager.removeItem(at: digestEntry)
+                    prunedContainers += 1
+                } catch {
+                    Self.logger.warning(
+                        "Failed to prune orphan container \(digestName, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                }
+            }
+            if let remaining = try? fileManager.contentsOfDirectory(atPath: prefixEntry.path),
+               remaining.isEmpty {
+                try? fileManager.removeItem(at: prefixEntry)
+            }
+        }
+
+        return StorageMaintenanceReport(
+            prunedTombstoneCount: prunedTombstones,
+            prunedContainerCount: prunedContainers
+        )
+    }
+
+    private static func isLowercaseHex(_ value: String, expectedLength: Int) -> Bool {
+        guard value.count == expectedLength else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            ("0"..."9").contains(scalar) || ("a"..."f").contains(scalar)
         }
     }
 
@@ -1269,6 +1443,39 @@ enum LocalSourceInspector {
         return (hex(hasher.finalize()), totalBytes)
     }
 
+    static func copyAndDigestFile(
+        from sourceURL: URL,
+        to destinationURL: URL
+    ) throws -> (digest: String, byteCount: Int64) {
+        let reader = try FileHandle(forReadingFrom: sourceURL)
+        defer { try? reader.close() }
+        let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw LibraryStorageError.sourceUnavailable(
+                "无法独占创建托管临时文件：\(destinationURL.lastPathComponent)"
+            )
+        }
+        let writer = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var succeeded = false
+        defer {
+            try? writer.close()
+            if !succeeded {
+                try? FileManager.default.removeItem(at: destinationURL)
+            }
+        }
+        var hasher = SHA256()
+        var byteCount: Int64 = 0
+        while true {
+            let data = try reader.read(upToCount: 1_048_576) ?? Data()
+            if data.isEmpty { break }
+            hasher.update(data: data)
+            try writer.write(contentsOf: data)
+            byteCount += Int64(data.count)
+        }
+        succeeded = true
+        return (hex(hasher.finalize()), byteCount)
+    }
+
     static func digestFile(_ url: URL) throws -> (digest: String, byteCount: Int64) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -1292,7 +1499,7 @@ enum LocalSourceInspector {
         let ext = sourceURL.pathExtension.lowercased()
         guard ["html", "htm", "xhtml", "md", "markdown", "mdown", "mkd"]
             .contains(ext),
-              let text = try? String(contentsOf: sourceURL, encoding: .utf8) else {
+              let text = try? TextAdapterCore.loadText(sourceURL, maximumBytes: 32 * 1_024 * 1_024) else {
             return []
         }
         let references: [String]
@@ -1344,7 +1551,9 @@ enum LocalSourceInspector {
             let relativePath = candidate.pathComponents
                 .dropFirst(authorizedRoot.pathComponents.count)
                 .joined(separator: "/")
-            guard !relativePath.isEmpty, seen.insert(relativePath).inserted else { continue }
+            guard !relativePath.isEmpty,
+                  relativePath != "payload",
+                  seen.insert(relativePath).inserted else { continue }
             guard fileManager.fileExists(atPath: candidate.path) else { continue }
             let values = try candidate.resourceValues(
                 forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
