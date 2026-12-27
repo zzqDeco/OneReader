@@ -12,7 +12,7 @@ highlights, live typography controls, a native `URLSession` Reading Agent
 driver (slimming SwiftPM dependencies from 28 pins to 5 and removing Ollama
 support), unified cross-platform presentation surfaces with SwiftUI 26
 dismantle-exclusivity safety, and Database Schema **17**
-(`v17-drop-redundant-observation-source-index`). See the
+(`v17-index-hygiene-and-notes-fts`). See the
 [delivery plan](../plan/release-v0.6.1.plan.md) and the
 [post-v0.5.1 roadmap](../plan/reader-ux-and-debt-roadmap.plan.md).
 
@@ -65,7 +65,7 @@ dismantle-exclusivity safety, and Database Schema **17**
   orphan managed-blob container pruning (`performStorageMaintenance`),
   hardened concurrency/indexing/sync reliability, removed legacy dead code and
   overly defensive fallbacks, and introduced forward-only Database Schema **17**
-  (`v17-drop-redundant-observation-source-index`).
+  (`v17-index-hygiene-and-notes-fts`).
 
 ### Unified `UI/Surfaces/`, SwiftUI 26 Dismantle Safety & Core Decomposition (PR #48, v0.6.1)
 
@@ -112,7 +112,7 @@ dismantle-exclusivity safety, and Database Schema **17**
   separate XCUITest runner bundle was skipped due to Apple's Personal Team
   3-installed-app device limit (last full physical XCUITest baseline: `0.4.0 (7)`,
   18 / 18 passed).
-- Database schema **17** (`v17-drop-redundant-observation-source-index`,
+- Database schema **17** (`v17-index-hygiene-and-notes-fts`,
   preserving all existing v15/v16 Libraries), Adapter/Locator schema **1**,
   Agent runtime schema **6**, and the 5-pin dependency lock match
   `Resources/ReleaseMetadata.plist`.

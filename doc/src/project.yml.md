@@ -15,13 +15,18 @@ regenerated with `scripts/generate-xcode-project.sh` after this file changes.
 The project intentionally excludes Catalyst and does not copy shared Swift
 sources into app targets. Both applications depend on the local `OneReader`
 package product so compile-time platform checks exercise the same module.
+`OneReader-macOS`, `OneReader-iOS`, and `OneReader-Share` all bundle
+`Resources/PrivacyInfo.xcprivacy`, and both host plists declare
+`ITSAppUsesNonExemptEncryption = false` and
+`LSApplicationCategoryType = public.app-category.productivity`.
 
-iOS bundle identity and display name have dedicated build variables whose
-defaults remain `io.github.zzqDeco.OneReader` and `OneReader`. Physical import/zoom
-acceptance overrides only those variables, producing an independently signed
-`OneReader Fix Preview` without installing over the production application or
-opening its Library. The iOS plist resolves `PRODUCT_BUNDLE_IDENTIFIER` and
-enables Files access to Documents, not private Application Support storage.
+Overridable signing, CloudKit, App Group, and iOS identity defaults live in
+`Config/Base.xcconfig`, which optionally includes gitignored
+`Config/Local.xcconfig` (`#include? "Local.xcconfig"`). Physical acceptance
+overrides bundle/App Group variables without installing over the production
+application or opening its Library. The iOS plist resolves
+`PRODUCT_BUNDLE_IDENTIFIER` and enables Files access to Documents, not private
+Application Support storage.
 
 The iOS plist explicitly enables `CADisableMinimumFrameDurationOnPhone` for
 ProMotion frame rates. Native UIKit/SwiftUI/PDFKit retain adaptive frame pacing;

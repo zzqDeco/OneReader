@@ -52,14 +52,28 @@ For a release branch push it rejects:
 - a version that does not match `Resources/Info.plist` (`CFBundleShortVersionString`).
 
 It repeats the authoritative native gate (`scripts/validate-native.sh`), then
-creates ad-hoc signed, sandboxed Developer Preview DMG and ZIP artifacts,
-SHA-256 sidecars, and a JSON manifest containing tag, exact commit, Swift/Xcode
-versions, dependency-lock digest, database/adapter/agent schemas, and
-signing/notarization state. Manual dispatch only uploads a dry-run bundle.
-Publication runs in a separate `ubuntu-latest` job with `contents: write`,
-re-verifies artifact checksums and archive immutability, creates the permanent
-annotated `vX.Y.Z` tag at the exact release SHA, refuses to overwrite an
-existing Release, and publishes an explicitly unnotarized prerelease.
+runs in secret-aware dual mode:
+
+- **Developer ID + Notarization mode**: when repository secrets
+  `APPLE_DEVELOPER_ID_CERT_BASE64`, `APPLE_DEVELOPER_ID_CERT_PASSWORD`,
+  `APP_STORE_CONNECT_API_KEY_BASE64`, `APP_STORE_CONNECT_API_KEY_ID`, and
+  `APP_STORE_CONNECT_API_ISSUER_ID` (plus optional
+  `APPLE_MACOS_PROVISIONING_PROFILE_BASE64`) are configured, the workflow
+  imports the certificate into an ephemeral Keychain (deleted in `if: always()`),
+  re-packages `dist/OneReader.app` with `ONEREADER_SIGNING_MODE=developer-id`,
+  submits both the `.app` and DMG (containing `/Applications`) to `xcrun notarytool`,
+  staples and validates both tickets (`xcrun stapler` + `spctl`), and publishes
+  `OneReader vX.Y.Z` with `signing: "developer-id"` and `notarized: true`.
+- **Developer Preview fallback**: when signing secrets are absent (such as on
+  forks or dry runs), it packages ad-hoc signed, Hardened Runtime, sandboxed
+  Developer Preview DMG (with `/Applications` symlink) and ZIP artifacts,
+  SHA-256 sidecars, and `release-manifest.json` (`signing: "ad-hoc"`,
+  `notarized: false`), publishing an explicitly unnotarized prerelease.
+
+Manual dispatch only uploads a dry-run bundle. Publication runs in a separate
+`ubuntu-latest` job with `contents: write`, re-verifies artifact checksums and
+archive immutability, creates the permanent annotated `vX.Y.Z` tag at the exact
+release SHA, and refuses to overwrite an existing Release.
 
 ## Repository settings
 

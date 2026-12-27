@@ -96,22 +96,38 @@ matching provisioning profiles.
   `CloudKitEntitlementChecker` verifies the running binary before instantiating
   `CKContainer`, degrading safely to offline mode with an explicit explanation
   in Settings -> 「同步」 and the Library toolbar status indicator.
-- To build with live CloudKit enabled using a paid Apple Developer Team:
+- To enable live CloudKit locally in Xcode with a paid Apple Developer Team
+  (without committing any Team ID), run:
 
 ```bash
-# macOS (paid Team)
+scripts/setup-local-signing.sh --team <PAID_TEAM_ID>
+```
+
+  This writes gitignored `Config/Local.xcconfig` (included optionally by
+  `Config/Base.xcconfig`) with `CODE_SIGN_STYLE = Automatic`,
+  `ONEREADER_CLOUDKIT_ENABLED = YES`, and the development CloudKit entitlements.
+  For Production archives (`Developer ID Application` DMG or TestFlight / App
+  Store Connect), use `Resources/OneReader-CloudKit-Production.entitlements`
+  (macOS) and `Resources/OneReader-iOS-CloudKit-Production.entitlements`
+  (iOS/iPadOS) together with a CloudKit-enabled provisioning profile and deploy
+  the CloudKit container schema to Production in CloudKit Console.
+
+- Explicit command-line overrides remain supported:
+
+```bash
+# macOS (paid Team, Development)
 xcodebuild -project OneReader.xcodeproj -scheme OneReader-macOS \
   DEVELOPMENT_TEAM=<PAID_TEAM_ID> \
   CODE_SIGN_STYLE=Automatic \
-  CODE_SIGN_ENTITLEMENTS=Resources/OneReader-CloudKit.entitlements \
+  ONEREADER_MACOS_ENTITLEMENTS=Resources/OneReader-CloudKit.entitlements \
   ONEREADER_CLOUDKIT_CONTAINER_ID=iCloud.io.github.zzqDeco.OneReader \
   build
 
-# iOS / iPadOS (paid Team)
+# iOS / iPadOS (paid Team, Development)
 xcodebuild -project OneReader.xcodeproj -scheme OneReader-iOS \
   DEVELOPMENT_TEAM=<PAID_TEAM_ID> \
   CODE_SIGN_STYLE=Automatic \
-  CODE_SIGN_ENTITLEMENTS=Resources/OneReader-iOS-CloudKit.entitlements \
+  ONEREADER_IOS_ENTITLEMENTS=Resources/OneReader-iOS-CloudKit.entitlements \
   ONEREADER_CLOUDKIT_ENABLED=YES \
   ONEREADER_CLOUDKIT_CONTAINER_ID=iCloud.io.github.zzqDeco.OneReader \
   build
