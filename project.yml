@@ -13,18 +13,16 @@ packages:
   OneReaderPackage:
     path: .
 
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
 settings:
   base:
     CURRENT_PROJECT_VERSION: &current_project_version "11"
     MARKETING_VERSION: &marketing_version "0.6.1"
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_VERSION: 6.0
-    ONEREADER_IOS_BUNDLE_IDENTIFIER: io.github.zzqDeco.OneReader
-    ONEREADER_IOS_DISPLAY_NAME: OneReader
-    ONEREADER_IOS_PUBLIC_PDF_TEST: "NO"
-    ONEREADER_CAPTURE_APP_GROUP: group.io.github.zzqDeco.OneReader.capture
-    ONEREADER_CLOUDKIT_CONTAINER_ID: iCloud.io.github.zzqDeco.OneReader
-    ONEREADER_CLOUDKIT_ENABLED: "NO"
 
 targets:
   OneReader-macOS:
@@ -37,6 +35,8 @@ targets:
         buildPhase: resources
       - path: Resources/AppIcon.icns
         buildPhase: resources
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: OneReaderPackage
         product: OneReader
@@ -46,6 +46,10 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         OneReaderCloudKitContainerID: $(ONEREADER_CLOUDKIT_CONTAINER_ID)
         CFBundleDisplayName: OneReader
+        CFBundleIconName: AppIcon
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.productivity
+        NSHumanReadableCopyright: "Copyright © 2026 OneReader Contributors. Licensed under Apache-2.0."
         CFBundleURLTypes:
           - CFBundleURLName: io.github.zzqDeco.OneReader.notes
             CFBundleURLSchemes:
@@ -78,7 +82,7 @@ targets:
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CODE_SIGN_ENTITLEMENTS: Resources/OneReader.entitlements
+        CODE_SIGN_ENTITLEMENTS: $(ONEREADER_MACOS_ENTITLEMENTS)
         ENABLE_APP_SANDBOX: true
         ENABLE_HARDENED_RUNTIME: true
         PRODUCT_BUNDLE_IDENTIFIER: io.github.zzqDeco.OneReader
@@ -93,6 +97,8 @@ targets:
       - path: Apps/OneReaderApp
       - path: Resources/Assets.xcassets
         buildPhase: resources
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: OneReaderPackage
         product: OneReader
@@ -105,6 +111,8 @@ targets:
         OneReaderCaptureAppGroup: $(ONEREADER_CAPTURE_APP_GROUP)
         OneReaderCloudKitContainerID: $(ONEREADER_CLOUDKIT_CONTAINER_ID)
         OneReaderCloudKitEnabled: $(ONEREADER_CLOUDKIT_ENABLED)
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.productivity
         UIBackgroundModes:
           - remote-notification
         CFBundleDisplayName: $(ONEREADER_IOS_DISPLAY_NAME)
@@ -149,7 +157,7 @@ targets:
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CODE_SIGN_ENTITLEMENTS: Resources/OneReader-iOS.entitlements
+        CODE_SIGN_ENTITLEMENTS: $(ONEREADER_IOS_ENTITLEMENTS)
         PRODUCT_BUNDLE_IDENTIFIER: $(ONEREADER_IOS_BUNDLE_IDENTIFIER)
         PRODUCT_MODULE_NAME: OneReaderMobileApp
         PRODUCT_NAME: OneReader
@@ -164,6 +172,8 @@ targets:
       - path: Apps/OneReaderShareExtension
       - path: Sources/OneReader/Domain/CaptureModels.swift
       - path: Sources/OneReader/Persistence/CaptureStagingStore.swift
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     info:
       path: Resources/Info-Share.plist
       properties:

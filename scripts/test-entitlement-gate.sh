@@ -14,6 +14,8 @@ cp "$good" "$broad"
 cp "$good" "$read_only"
 
 "$repo_root/scripts/check-app-entitlements.sh" --plist "$good" >/dev/null
+"$repo_root/scripts/check-app-entitlements.sh" --plist "$repo_root/Resources/OneReader-CloudKit.entitlements" >/dev/null
+"$repo_root/scripts/check-app-entitlements.sh" --plist "$repo_root/Resources/OneReader-CloudKit-Production.entitlements" >/dev/null
 /usr/libexec/PlistBuddy \
   -c 'Delete :com.apple.security.app-sandbox' "$missing"
 if "$repo_root/scripts/check-app-entitlements.sh" --plist "$missing" \

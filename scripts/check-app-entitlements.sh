@@ -13,6 +13,24 @@ if [[ "$mode" == "app" ]]; then
   trap 'find "$temporary" -delete 2>/dev/null || true' EXIT
   codesign -d --entitlements :- "$input" >"$temporary" 2>/dev/null
   plist="$temporary"
+
+  privacy_manifest="$input/Contents/Resources/PrivacyInfo.xcprivacy"
+  if [[ ! -f "$privacy_manifest" ]]; then
+    echo "Packaged app is missing Contents/Resources/PrivacyInfo.xcprivacy" >&2
+    exit 1
+  fi
+  plutil -lint "$privacy_manifest" >/dev/null
+
+  if [[ ! -f "$input/Contents/Resources/Assets.car" ]]; then
+    echo "Packaged app is missing compiled Contents/Resources/Assets.car" >&2
+    exit 1
+  fi
+
+  codesign_details="$(codesign -dv "$input" 2>&1)"
+  if ! printf '%s\n' "$codesign_details" | grep -Eq 'flags=.*runtime'; then
+    echo "Packaged app does not have Hardened Runtime enabled." >&2
+    exit 1
+  fi
 else
   plist="$input"
 fi
@@ -31,6 +49,16 @@ assert_true() {
 assert_true "com.apple.security.app-sandbox"
 assert_true "com.apple.security.network.client"
 assert_true "com.apple.security.files.user-selected.read-write"
+
+if [[ "$mode" == "app" ]]; then
+  if /usr/libexec/PlistBuddy -c "Print :com.apple.developer.icloud-services" "$plist" >/dev/null 2>&1; then
+    if [[ ! -f "$input/Contents/embedded.provisionprofile" ]]; then
+      echo "CloudKit-entitled macOS app is missing Contents/embedded.provisionprofile" >&2
+      exit 1
+    fi
+  fi
+fi
+
 # Notes export needs write access to a user-selected directory, never a blanket
 # filesystem exception or automatic access to a user's media/download folders.
 for key in \

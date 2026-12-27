@@ -22,6 +22,7 @@ jobs:
       branch: ${{ steps.release_ref.outputs.branch }}
       tag: ${{ steps.release_ref.outputs.tag }}
       sha: ${{ steps.release_ref.outputs.sha }}
+      is_notarized: ${{ steps.package_release.outputs.is_notarized }}
 
     steps:
       - name: Checkout
@@ -75,16 +76,92 @@ jobs:
       - name: Run authoritative native validation
         run: scripts/validate-native.sh
 
+      - name: Configure ephemeral Apple Developer signing keychain
+        id: apple_signing
+        env:
+          CERT_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          ASC_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          MACOS_PROFILE_B64: ${{ secrets.APPLE_MACOS_PROVISIONING_PROFILE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$CERT_B64" && -n "$CERT_PASS" && -n "$ASC_KEY_B64" && -n "$ASC_KEY_ID" && -n "$ASC_ISSUER_ID" ]]; then
+            signing_dir="$RUNNER_TEMP/apple-signing"
+            mkdir -p "$signing_dir"
+            chmod 700 "$signing_dir"
+            keychain_path="$signing_dir/release-signing.keychain-db"
+            keychain_pass="$(openssl rand -hex 24)"
+            p12_path="$signing_dir/developer-id.p12"
+            asc_key_path="$signing_dir/AuthKey.p8"
+
+            printf '%s' "$CERT_B64" | base64 --decode > "$p12_path"
+            printf '%s' "$ASC_KEY_B64" | base64 --decode > "$asc_key_path"
+            chmod 600 "$p12_path" "$asc_key_path"
+
+            security create-keychain -p "$keychain_pass" "$keychain_path"
+            security set-keychain-settings -lut 21600 "$keychain_path"
+            security unlock-keychain -p "$keychain_pass" "$keychain_path"
+            security import "$p12_path" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$keychain_path"
+            security list-keychain -d user -s "$keychain_path" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain_path" >/dev/null
+
+            profile_path=""
+            if [[ -n "$MACOS_PROFILE_B64" ]]; then
+              profile_path="$signing_dir/OneReader.provisionprofile"
+              printf '%s' "$MACOS_PROFILE_B64" | base64 --decode > "$profile_path"
+            fi
+
+            {
+              printf 'enabled=true\n'
+              printf 'keychain_path=%s\n' "$keychain_path"
+              printf 'asc_key_path=%s\n' "$asc_key_path"
+              printf 'profile_path=%s\n' "$profile_path"
+            } >> "$GITHUB_OUTPUT"
+          else
+            printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build DMG, ZIP, checksums, and manifest
+        id: package_release
         env:
           VALIDATED_TAG: ${{ steps.release_ref.outputs.tag }}
+          APPLE_SIGNING_ENABLED: ${{ steps.apple_signing.outputs.enabled }}
+          ONEREADER_MACOS_PROVISIONING_PROFILE: ${{ steps.apple_signing.outputs.profile_path }}
+          APP_STORE_CONNECT_API_KEY_PATH: ${{ steps.apple_signing.outputs.asc_key_path }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        shell: bash
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             export RELEASE_TAG="${VALIDATED_TAG}"
           else
             export RELEASE_TAG="dry-run-${GITHUB_SHA}"
           fi
-          scripts/package-release.sh
+          if [[ "$APPLE_SIGNING_ENABLED" == "true" ]]; then
+            ONEREADER_SIGNING_MODE=developer-id scripts/package-app.sh
+            codesign --verify --deep --strict --verbose=2 dist/OneReader.app
+            scripts/check-app-entitlements.sh dist/OneReader.app
+            ONEREADER_NOTARIZE=1 scripts/package-release.sh
+            printf 'is_notarized=true\n' >> "$GITHUB_OUTPUT"
+          else
+            scripts/package-release.sh
+            printf 'is_notarized=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clean up ephemeral Apple signing credentials
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.apple_signing.outputs.keychain_path }}
+        shell: bash
+        run: |
+          if [[ -n "$KEYCHAIN_PATH" && -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -rf "$RUNNER_TEMP/apple-signing"
 
       - name: Upload release bundle
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -92,15 +169,15 @@ jobs:
           name: OneReader-release-${{ github.run_id }}
           if-no-files-found: error
           path: |
-            dist/OneReader-v*-macos-developer-preview.dmg
-            dist/OneReader-v*-macos-developer-preview.dmg.sha256
-            dist/OneReader-v*-macos-developer-preview.zip
-            dist/OneReader-v*-macos-developer-preview.zip.sha256
+            dist/OneReader-v*-macos*.dmg
+            dist/OneReader-v*-macos*.dmg.sha256
+            dist/OneReader-v*-macos*.zip
+            dist/OneReader-v*-macos*.zip.sha256
             dist/release-manifest.json
             dist/release-manifest.json.sha256
 
   publish:
-    name: Publish prerelease
+    name: Publish release
     if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-latest
@@ -117,17 +194,18 @@ jobs:
       - name: Verify artifact checksums
         run: |
           cd dist
-          sha256sum -c OneReader-v*-macos-developer-preview.dmg.sha256
-          sha256sum -c OneReader-v*-macos-developer-preview.zip.sha256
+          sha256sum -c OneReader-v*-macos*.dmg.sha256
+          sha256sum -c OneReader-v*-macos*.zip.sha256
           sha256sum -c release-manifest.json.sha256
 
-      - name: Create permanent annotated tag and publish prerelease
+      - name: Create permanent annotated tag and publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_BRANCH: ${{ needs.build.outputs.branch }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           RELEASE_SHA: ${{ needs.build.outputs.sha }}
+          IS_NOTARIZED: ${{ needs.build.outputs.is_notarized }}
         run: |
           set -euo pipefail
           branch_ref_json="$(gh api "repos/$GH_REPO/git/ref/heads/$RELEASE_BRANCH")"
@@ -139,6 +217,17 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "release $RELEASE_TAG already exists" >&2
             exit 1
+          fi
+          if [[ "$IS_NOTARIZED" == "true" ]]; then
+            tag_message="OneReader $RELEASE_TAG"
+            release_title="OneReader ${RELEASE_TAG}"
+            release_notes="Developer ID signed, Hardened Runtime enabled, sandboxed, and Apple notarized macOS release."
+            release_flags=(--prerelease=false --latest=true)
+          else
+            tag_message="OneReader $RELEASE_TAG Developer Preview"
+            release_title="OneReader ${RELEASE_TAG} Developer Preview"
+            release_notes="Ad-hoc signed, sandboxed developer preview. Developer ID signing and notarization are not included in this release."
+            release_flags=(--prerelease --latest=false)
           fi
           existing_tag_json="$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" 2>/dev/null || true)"
           if printf '%s' "$existing_tag_json" | jq -e --arg ref "refs/tags/$RELEASE_TAG" 'type == "object" and .ref == $ref' >/dev/null 2>&1; then
@@ -156,7 +245,7 @@ jobs:
           else
             tag_object_sha="$(gh api --method POST "repos/$GH_REPO/git/tags" \
               -f "tag=$RELEASE_TAG" \
-              -f "message=OneReader $RELEASE_TAG Developer Preview" \
+              -f "message=$tag_message" \
               -f "object=$RELEASE_SHA" \
               -f "type=commit" \
               -f "tagger[name]=github-actions[bot]" \
@@ -167,14 +256,13 @@ jobs:
               -f "sha=$tag_object_sha" >/dev/null
           fi
           gh release create "$RELEASE_TAG" \
-            dist/OneReader-v*-macos-developer-preview.dmg \
-            dist/OneReader-v*-macos-developer-preview.dmg.sha256 \
-            dist/OneReader-v*-macos-developer-preview.zip \
-            dist/OneReader-v*-macos-developer-preview.zip.sha256 \
+            dist/OneReader-v*-macos*.dmg \
+            dist/OneReader-v*-macos*.dmg.sha256 \
+            dist/OneReader-v*-macos*.zip \
+            dist/OneReader-v*-macos*.zip.sha256 \
             dist/release-manifest.json \
             dist/release-manifest.json.sha256 \
             --verify-tag \
-            --title "OneReader ${RELEASE_TAG} Developer Preview" \
-            --prerelease \
-            --latest=false \
-            --notes "Ad-hoc signed, sandboxed developer preview. Developer ID signing and notarization are not included in this release."
+            --title "$release_title" \
+            "${release_flags[@]}" \
+            --notes "$release_notes"

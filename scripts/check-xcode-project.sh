@@ -18,6 +18,8 @@ fi
 cp "$repo_root/project.yml" "$temporary_root/project.yml"
 cp "$repo_root/Package.swift" "$temporary_root/Package.swift"
 cp "$repo_root/Package.resolved" "$temporary_root/Package.resolved"
+mkdir -p "$temporary_root/Config"
+cp "$repo_root/Config/Base.xcconfig" "$temporary_root/Config/Base.xcconfig"
 cp -R "$repo_root/Apps" "$temporary_root/Apps"
 cp -R "$repo_root/Resources" "$temporary_root/Resources"
 cp -R "$repo_root/Tests" "$temporary_root/Tests"

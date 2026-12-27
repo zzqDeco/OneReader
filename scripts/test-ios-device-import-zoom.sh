@@ -6,9 +6,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${ONEREADER_DEVELOPMENT_TEAM:?Set the Apple development team ID}"
 
 device_listing="$(xcrun devicectl list devices --columns Identifier Reality Platform State)"
-device_line="$(printf '%s\n' "$device_listing" | rg -F "$ONEREADER_IOS_DEVICE_ID" || true)"
-if [[ "$device_line" != *"physical"* || "$device_line" != *"iOS"* ]] ||
-  ! printf '%s\n' "$device_line" | rg -q '\b(available|connected)\b'; then
+device_line="$(printf '%s\n' "$device_listing" | awk -v id="$ONEREADER_IOS_DEVICE_ID" 'index($0, id) > 0 && $0 !~ /unavailable/ && $0 ~ /(available|connected)/')"
+if [[ -z "$device_line" || "$device_line" != *"physical"* || "$device_line" != *"iOS"* ]]; then
   echo "A connected physical iPhone is required." >&2
   exit 1
 fi
