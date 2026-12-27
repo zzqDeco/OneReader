@@ -105,6 +105,7 @@ extension LibraryDatabase {
                     db,
                     sql: """
                         SELECT id FROM provider_profiles
+                        WHERE provider_kind != 'ollama'
                         ORDER BY updated_at DESC, id ASC
                         LIMIT 1
                         """

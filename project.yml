@@ -37,6 +37,10 @@ targets:
         buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: LICENSE
+        buildPhase: resources
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
     dependencies:
       - package: OneReaderPackage
         product: OneReader
@@ -98,6 +102,10 @@ targets:
       - path: Resources/Assets.xcassets
         buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: LICENSE
+        buildPhase: resources
+      - path: THIRD_PARTY_NOTICES.md
         buildPhase: resources
     dependencies:
       - package: OneReaderPackage

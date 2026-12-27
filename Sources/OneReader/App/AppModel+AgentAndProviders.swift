@@ -618,6 +618,12 @@ extension AppModel {
     func refreshSelectedAgentActivityAfterProviderMutation(
         affecting spaceID: String? = nil
     ) {
+        if let activeRunID = activeAgentRunID,
+           (spaceID == nil || activeAgentRunSpaceID == spaceID),
+           let state = try? database?.agentRunState(runID: activeRunID),
+           state != .queued && state != .running {
+            agentTask?.cancel()
+        }
         if let selectedSpaceID, spaceID == nil || spaceID == selectedSpaceID {
             loadAgentActivity(spaceID: selectedSpaceID)
         }

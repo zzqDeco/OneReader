@@ -31,18 +31,36 @@ fi
 
 submit_notary() {
   local target="$1"
+  local -a auth_args=()
   if [[ -n "${ONEREADER_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
-    xcrun notarytool submit "$target" \
-      --keychain-profile "$ONEREADER_NOTARY_KEYCHAIN_PROFILE" \
-      --wait
+    auth_args=(--keychain-profile "$ONEREADER_NOTARY_KEYCHAIN_PROFILE")
   elif [[ -n "${APP_STORE_CONNECT_API_KEY_PATH:-}" && -n "${APP_STORE_CONNECT_API_KEY_ID:-}" && -n "${APP_STORE_CONNECT_API_ISSUER_ID:-}" ]]; then
-    xcrun notarytool submit "$target" \
-      --key "$APP_STORE_CONNECT_API_KEY_PATH" \
-      --key-id "$APP_STORE_CONNECT_API_KEY_ID" \
-      --issuer "$APP_STORE_CONNECT_API_ISSUER_ID" \
-      --wait
+    auth_args=(
+      --key "$APP_STORE_CONNECT_API_KEY_PATH"
+      --key-id "$APP_STORE_CONNECT_API_KEY_ID"
+      --issuer "$APP_STORE_CONNECT_API_ISSUER_ID"
+    )
   else
     echo "ONEREADER_NOTARIZE=1 requires ONEREADER_NOTARY_KEYCHAIN_PROFILE or APP_STORE_CONNECT_API_KEY_{PATH,ID,ISSUER_ID}." >&2
+    exit 1
+  fi
+
+  local response_json
+  response_json="$(xcrun notarytool submit "$target" "${auth_args[@]}" --wait --output-format json)"
+  local parsed status submission_id
+  parsed="$(python3 -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+print(data.get("status", ""))
+print(data.get("id", ""))
+' <<< "$response_json")"
+  status="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  submission_id="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  if [[ "$status" != "Accepted" ]]; then
+    echo "Apple notarization failed for $target (status=${status:-unknown}, id=${submission_id:-unknown})." >&2
+    if [[ -n "$submission_id" ]]; then
+      xcrun notarytool log "$submission_id" "${auth_args[@]}" >&2 || true
+    fi
     exit 1
   fi
 }
@@ -62,11 +80,12 @@ manifest_name="release-manifest.json"
 zip_path="$dist_dir/$zip_name"
 dmg_path="$dist_dir/$dmg_name"
 manifest_path="$dist_dir/$manifest_name"
-dmg_staging="$(mktemp -d "$dist_dir/.dmg.XXXXXX")"
-manifest_plist="$(mktemp "$dist_dir/.manifest.XXXXXX.plist")"
-pre_notary_zip="$(mktemp "$dist_dir/.prenotary.XXXXXX.zip")"
-rm -f "$pre_notary_zip"
-trap 'rm -rf "$dmg_staging" "$manifest_plist" "$pre_notary_zip" 2>/dev/null || true' EXIT
+staging_dir="$(mktemp -d "$dist_dir/.release-staging.XXXXXX")"
+dmg_staging="$staging_dir/dmg"
+manifest_plist="$staging_dir/manifest.plist"
+pre_notary_zip="$staging_dir/OneReader-prenotary.zip"
+mkdir -p "$dmg_staging"
+trap 'rm -rf "$staging_dir" 2>/dev/null || true' EXIT
 
 rm -f "$zip_path" "$dmg_path" "$manifest_path" \
   "$zip_path.sha256" "$dmg_path.sha256" "$manifest_path.sha256"

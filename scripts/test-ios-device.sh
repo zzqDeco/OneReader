@@ -20,6 +20,14 @@ if [[ "${ONEREADER_IOS_SKIP_UI_TESTS:-0}" != "1" ]]; then
   test_selection+=(-only-testing:OneReader-iOSUITests)
 fi
 
+cloudkit_enabled="${ONEREADER_CLOUDKIT_ENABLED:-NO}"
+if [[ "$cloudkit_enabled" == "YES" ]]; then
+  default_ios_entitlements="Resources/OneReader-iOS-CloudKit.entitlements"
+else
+  default_ios_entitlements="Resources/OneReader-iOS.entitlements"
+fi
+ios_entitlements="${ONEREADER_IOS_ENTITLEMENTS:-$default_ios_entitlements}"
+
 xcodebuild \
   -project "$repo_root/OneReader.xcodeproj" \
   -scheme OneReader-iOS \
@@ -35,7 +43,8 @@ xcodebuild \
   -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$ONEREADER_DEVELOPMENT_TEAM" \
   CODE_SIGN_STYLE=Automatic \
-  ONEREADER_CLOUDKIT_ENABLED="${ONEREADER_CLOUDKIT_ENABLED:-NO}" \
+  ONEREADER_CLOUDKIT_ENABLED="$cloudkit_enabled" \
+  ONEREADER_IOS_ENTITLEMENTS="$ios_entitlements" \
   ONEREADER_IOS_PUBLIC_PDF_TEST="${ONEREADER_IOS_PUBLIC_PDF_TEST:-NO}" \
   ONEREADER_IOS_BUNDLE_IDENTIFIER="${ONEREADER_IOS_ACCEPTANCE_BUNDLE_ID:-io.github.zzqDeco.OneReader.Acceptance}" \
   ONEREADER_CAPTURE_APP_GROUP="${ONEREADER_ACCEPTANCE_APP_GROUP:-group.io.github.zzqDeco.OneReader.acceptance}" \

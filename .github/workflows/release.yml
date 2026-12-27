@@ -93,9 +93,19 @@ jobs:
             mkdir -p "$signing_dir"
             chmod 700 "$signing_dir"
             keychain_path="$signing_dir/release-signing.keychain-db"
+            prior_keychains_file="$signing_dir/prior-keychains.txt"
             keychain_pass="$(openssl rand -hex 24)"
             p12_path="$signing_dir/developer-id.p12"
             asc_key_path="$signing_dir/AuthKey.p8"
+
+            # Emit cleanup path before mutating user keychains so `if: always()` cleans up even on mid-step failures.
+            printf 'keychain_path=%s\n' "$keychain_path" >> "$GITHUB_OUTPUT"
+
+            security list-keychains -d user | tr -d '"' | awk '{$1=$1; if ($0 != "") print}' > "$prior_keychains_file"
+            prior_keychains=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && prior_keychains+=("$kc")
+            done < "$prior_keychains_file"
 
             printf '%s' "$CERT_B64" | base64 --decode > "$p12_path"
             printf '%s' "$ASC_KEY_B64" | base64 --decode > "$asc_key_path"
@@ -105,7 +115,7 @@ jobs:
             security set-keychain-settings -lut 21600 "$keychain_path"
             security unlock-keychain -p "$keychain_pass" "$keychain_path"
             security import "$p12_path" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$keychain_path"
-            security list-keychain -d user -s "$keychain_path" login.keychain-db
+            security list-keychains -d user -s "$keychain_path" "${prior_keychains[@]}"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain_path" >/dev/null
 
             profile_path=""
@@ -116,7 +126,6 @@ jobs:
 
             {
               printf 'enabled=true\n'
-              printf 'keychain_path=%s\n' "$keychain_path"
               printf 'asc_key_path=%s\n' "$asc_key_path"
               printf 'profile_path=%s\n' "$profile_path"
             } >> "$GITHUB_OUTPUT"
@@ -158,10 +167,22 @@ jobs:
           KEYCHAIN_PATH: ${{ steps.apple_signing.outputs.keychain_path }}
         shell: bash
         run: |
-          if [[ -n "$KEYCHAIN_PATH" && -f "$KEYCHAIN_PATH" ]]; then
-            security delete-keychain "$KEYCHAIN_PATH" || true
+          signing_dir="$RUNNER_TEMP/apple-signing"
+          keychain_path="${KEYCHAIN_PATH:-$signing_dir/release-signing.keychain-db}"
+          prior_keychains_file="$signing_dir/prior-keychains.txt"
+          if [[ -f "$prior_keychains_file" ]]; then
+            prior_keychains=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && prior_keychains+=("$kc")
+            done < "$prior_keychains_file"
+            if [[ "${#prior_keychains[@]}" -gt 0 ]]; then
+              security list-keychains -d user -s "${prior_keychains[@]}" || true
+            fi
           fi
-          rm -rf "$RUNNER_TEMP/apple-signing"
+          if [[ -f "$keychain_path" ]]; then
+            security delete-keychain "$keychain_path" || true
+          fi
+          rm -rf "$signing_dir"
 
       - name: Upload release bundle
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

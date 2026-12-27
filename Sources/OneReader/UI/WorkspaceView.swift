@@ -182,9 +182,20 @@ struct WorkspaceView: View {
 #if DEBUG
         .fileDialogDefaultDirectory(model.importUITestDirectory)
 #endif
-        .sheet(isPresented: $isMobileNavigationPresented) {
+        .sheet(
+            isPresented: $isMobileNavigationPresented,
+            onDismiss: {
+                model.completeCompactInspectorDismissal()
+            }
+        ) {
             NavigationStack {
-                ReaderNavigationSidebar(showsLibraryBackButton: false)
+                ReaderNavigationSidebar(
+                    showsLibraryBackButton: false,
+                    onOpenProviderSettings: {
+                        model.deferProviderSettingsUntilCompactSheetDismisses()
+                        isMobileNavigationPresented = false
+                    }
+                )
                     .environmentObject(model)
                     .navigationTitle("阅读导航")
                     .toolbar {

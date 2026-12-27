@@ -106,11 +106,15 @@ scripts/setup-local-signing.sh --team <PAID_TEAM_ID>
   This writes gitignored `Config/Local.xcconfig` (included optionally by
   `Config/Base.xcconfig`) with `CODE_SIGN_STYLE = Automatic`,
   `ONEREADER_CLOUDKIT_ENABLED = YES`, and the development CloudKit entitlements.
-  For Production archives (`Developer ID Application` DMG or TestFlight / App
-  Store Connect), use `Resources/OneReader-CloudKit-Production.entitlements`
-  (macOS) and `Resources/OneReader-iOS-CloudKit-Production.entitlements`
-  (iOS/iPadOS) together with a CloudKit-enabled provisioning profile and deploy
-  the CloudKit container schema to Production in CloudKit Console.
+  For direct `codesign` macOS Developer ID packaging (`scripts/package-app.sh`
+  with `ONEREADER_MACOS_PROVISIONING_PROFILE`) or manual-signing distribution
+  builds, use `Resources/OneReader-CloudKit-Production.entitlements` (macOS) and
+  `Resources/OneReader-iOS-CloudKit-Production.entitlements` (iOS/iPadOS); for
+  Xcode Automatic Signing TestFlight / App Store archives (`scripts/export-appstore.sh`),
+  the base CloudKit entitlements are used during `archive` and automatically
+  promoted to `Production` / `production` during `-exportArchive`. Always deploy
+  the CloudKit container schema to Production in CloudKit Console before shipping
+  production builds.
 
 - Explicit command-line overrides remain supported:
 

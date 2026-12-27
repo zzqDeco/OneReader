@@ -138,13 +138,11 @@ struct ReaderPanelHeading: View {
 /// Formats FTS5 search snippets delimited by ASCII record/unit separators without
 /// mangling literal brackets such as `[1]` or `items[0]` in source text.
 enum SearchSnippetFormatter {
-    static let matchStart = "\u{001E}"
-    static let matchEnd = "\u{001F}"
+    static let matchStart = SearchSnippetMarkers.matchStart
+    static let matchEnd = SearchSnippetMarkers.matchEnd
 
     static func plainText(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: matchStart, with: "")
-            .replacingOccurrences(of: matchEnd, with: "")
+        SearchSnippetMarkers.strip(raw)
     }
 
     static func attributed(_ raw: String) -> AttributedString {

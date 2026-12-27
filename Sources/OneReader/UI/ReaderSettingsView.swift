@@ -162,7 +162,7 @@ private struct ProviderSettings: View {
         }
         .onChange(of: selectionID) { _, _ in loadSelection() }
         .onChange(of: model.providerProfiles.map(\.id)) { _, ids in
-            if let selectionID, !ids.contains(selectionID) {
+            if selectionID == nil || !ids.contains(selectionID!) {
                 self.selectionID = ids.first
                 loadSelection()
             }
@@ -174,7 +174,6 @@ private struct ProviderSettings: View {
         ) { profile in
             Button("删除“\(profile.displayName)”", role: .destructive) {
                 model.deleteProviderProfile(profile.id)
-                resetDraft()
             }
             Button("取消", role: .cancel) {}
         } message: { profile in
@@ -395,6 +394,7 @@ private struct ProviderSettings: View {
 
 private struct AboutAndStorageSettingsView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var isLicenseSheetPresented = false
 
     private static let thirdPartyPackages: [(name: String, version: String, license: String)] = [
         ("GRDB.swift", "7.10.0", "MIT"),
@@ -495,6 +495,10 @@ private struct AboutAndStorageSettingsView: View {
                         }
                     }
                 }
+                Button("查看完整开源许可与版权声明…") {
+                    isLicenseSheetPresented = true
+                }
+                .accessibilityIdentifier("settings-open-source-notices-button")
             }
         }
         .formStyle(.grouped)
@@ -503,6 +507,9 @@ private struct AboutAndStorageSettingsView: View {
 #endif
         .onAppear {
             model.refreshStorageSummary()
+        }
+        .sheet(isPresented: $isLicenseSheetPresented) {
+            OpenSourceNoticesSheet()
         }
     }
 
@@ -517,6 +524,112 @@ private struct AboutAndStorageSettingsView: View {
 
     private func formattedBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
+private struct OpenSourceNoticesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(Self.fullNoticesText)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(20)
+            }
+            .navigationTitle("开源许可与版权声明")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+#if os(macOS)
+        .frame(minWidth: 560, idealWidth: 660, minHeight: 460, idealHeight: 600)
+#endif
+    }
+
+    private static var fullNoticesText: String {
+        var sections: [String] = []
+        if let bundledLicense = readBundledText(name: "LICENSE", ext: nil) {
+            sections.append("=== OneReader (Apache License 2.0) ===\n\n\(bundledLicense)")
+        } else {
+            sections.append("""
+            === OneReader ===
+            Licensed under the Apache License, Version 2.0 (the "License");
+            you may not use this software except in compliance with the License.
+            You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+            """)
+        }
+
+        sections.append("""
+        === GRDB.swift (7.10.0) — MIT License ===
+        Copyright (C) 2015-2025 Gwendal Roué
+
+        === ZIPFoundation (0.9.20) — MIT License ===
+        Copyright (c) 2017-2025 Thomas Zoechling (https://www.peakstep.com)
+
+        === SwiftSoup (2.13.9) — MIT License ===
+        Copyright (c) 2009-2025 Jonathan Hedley <https://jsoup.org/>
+        Copyright (c) 2016-2025 Nabil Chatbi (Swift port)
+
+        MIT License Terms (GRDB.swift, ZIPFoundation, SwiftSoup):
+        Permission is hereby granted, free of charge, to any person obtaining a copy
+        of this software and associated documentation files (the "Software"), to deal
+        in the Software without restriction, including without limitation the rights
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        copies of the Software, and to permit persons to whom the Software is
+        furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all
+        copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        SOFTWARE.
+
+        === swift-markdown (0.8.0) — Apache License 2.0 NOTICE ===
+        The Swift Markdown Project (https://github.com/apple/swift-markdown)
+        Copyright (c) 2021 Apple Inc. and the Swift project authors
+        Licensed under the Apache License, Version 2.0 with Runtime Library Exception.
+
+        === swift-cmark (0.8.0) — BSD-2-Clause License ===
+        Copyright (c) 2014, John MacFarlane. All rights reserved.
+
+        Redistribution and use in source and binary forms, with or without
+        modification, are permitted provided that the following conditions are met:
+        * Redistributions of source code must retain the above copyright notice,
+          this list of conditions and the following disclaimer.
+        * Redistributions in binary form must reproduce the above copyright notice,
+          this list of conditions and the following disclaimer in the documentation
+          and/or other materials provided with the distribution.
+
+        THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+        AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+        IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+        ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+        LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+        CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+        SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+        INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+        CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+        ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+        POSSIBILITY OF SUCH DAMAGE.
+        """)
+        return sections.joined(separator: "\n\n")
+    }
+
+    private static func readBundledText(name: String, ext: String?) -> String? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: ext) else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
     }
 }
 

@@ -33,6 +33,11 @@ extension AppModel {
         }
     }
 
+    func deferProviderSettingsUntilCompactSheetDismisses() {
+        selectedSettingsTab = .provider
+        pendingSettingsAfterInspectorDismiss = true
+    }
+
     func completeCompactInspectorDismissal() {
         guard pendingSettingsAfterInspectorDismiss else { return }
         pendingSettingsAfterInspectorDismiss = false

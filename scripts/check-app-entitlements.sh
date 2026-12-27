@@ -56,6 +56,12 @@ if [[ "$mode" == "app" ]]; then
       echo "CloudKit-entitled macOS app is missing Contents/embedded.provisionprofile" >&2
       exit 1
     fi
+    app_id="$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifier" "$plist" 2>/dev/null || true)"
+    team_id="$(/usr/libexec/PlistBuddy -c "Print :com.apple.developer.team-identifier" "$plist" 2>/dev/null || true)"
+    if [[ -z "$app_id" || -z "$team_id" ]]; then
+      echo "CloudKit-entitled macOS app is missing com.apple.application-identifier or com.apple.developer.team-identifier." >&2
+      exit 1
+    fi
   fi
 fi
 

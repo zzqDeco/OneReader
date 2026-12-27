@@ -33,6 +33,8 @@ xcodebuild \
   -skipMacroValidation -disableAutomaticPackageResolution \
   -onlyUsePackageVersionsFromResolvedFile -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$ONEREADER_DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Automatic \
+  ONEREADER_CLOUDKIT_ENABLED=NO \
+  ONEREADER_IOS_ENTITLEMENTS=Resources/OneReader-iOS.entitlements \
   ONEREADER_IOS_PUBLIC_PDF_TEST="${ONEREADER_IOS_PUBLIC_PDF_TEST:-NO}" \
   ONEREADER_IOS_BUNDLE_IDENTIFIER=io.github.zzqDeco.OneReader.ImportZoomAcceptance \
   'ONEREADER_IOS_DISPLAY_NAME=OneReader Fix Preview' \

@@ -42,9 +42,12 @@ case "$platform" in
     scheme="OneReader-iOS"
     destination="generic/platform=iOS"
     archive_path="$output_root/OneReader-iOS.xcarchive"
+    # Under CODE_SIGN_STYLE=Automatic, `archive` signs with the Development profile and
+    # `-exportArchive` (method=app-store-connect) automatically re-signs and promotes
+    # `aps-environment` and CloudKit environment to Production.
     extra_settings=(
       "ONEREADER_CLOUDKIT_ENABLED=${ONEREADER_CLOUDKIT_ENABLED:-YES}"
-      "ONEREADER_IOS_ENTITLEMENTS=${ONEREADER_IOS_ENTITLEMENTS:-Resources/OneReader-iOS-CloudKit-Production.entitlements}"
+      "ONEREADER_IOS_ENTITLEMENTS=${ONEREADER_IOS_ENTITLEMENTS:-Resources/OneReader-iOS-CloudKit.entitlements}"
     )
     ;;
   macos)
@@ -52,7 +55,7 @@ case "$platform" in
     destination="generic/platform=macOS"
     archive_path="$output_root/OneReader-macOS.xcarchive"
     extra_settings=(
-      "ONEREADER_MACOS_ENTITLEMENTS=${ONEREADER_MACOS_ENTITLEMENTS:-Resources/OneReader-CloudKit-Production.entitlements}"
+      "ONEREADER_MACOS_ENTITLEMENTS=${ONEREADER_MACOS_ENTITLEMENTS:-Resources/OneReader-CloudKit.entitlements}"
     )
     ;;
   *)

@@ -7,9 +7,14 @@ struct ReaderNavigationSidebar: View {
     @Environment(\.openSettings) private var openSettings
 #endif
     let showsLibraryBackButton: Bool
+    let onOpenProviderSettings: (() -> Void)?
 
-    init(showsLibraryBackButton: Bool = true) {
+    init(
+        showsLibraryBackButton: Bool = true,
+        onOpenProviderSettings: (() -> Void)? = nil
+    ) {
         self.showsLibraryBackButton = showsLibraryBackButton
+        self.onOpenProviderSettings = onOpenProviderSettings
     }
 
     var body: some View {
@@ -481,6 +486,10 @@ struct ReaderNavigationSidebar: View {
     }
 
     private func openProviderSettings() {
+        if let onOpenProviderSettings {
+            onOpenProviderSettings()
+            return
+        }
 #if os(macOS)
         model.openProviderSettings(dismissingCompactInspector: false)
         openSettings()

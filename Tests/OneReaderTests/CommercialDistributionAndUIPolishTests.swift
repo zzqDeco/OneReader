@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import SwiftUI
 @testable import OneReader
 import XCTest
@@ -243,5 +244,237 @@ final class CommercialDistributionAndUIPolishTests: XCTestCase {
 #if os(macOS)
         XCTAssertFalse(KeychainProviderSecretStore.hasDataProtectionKeychainEntitlement())
 #endif
+    }
+
+    func testKeychainProviderSecretStoreMigrationAndEntitlementFallback() async throws {
+#if os(macOS)
+        let mock = MockSecItemBackend()
+        let legacyStore = KeychainProviderSecretStore(preferDataProtectionKeychain: false, backend: mock)
+        let ref = try await legacyStore.save(secret: "sk-legacy-secret", reference: nil)
+        XCTAssertEqual(mock.storedValue(account: ref, dataProtection: false), "sk-legacy-secret")
+        XCTAssertNil(mock.storedValue(account: ref, dataProtection: true))
+
+        // Entitled store transparently migrates legacy secret to Data Protection Keychain and removes legacy copy.
+        let entitledStore = KeychainProviderSecretStore(preferDataProtectionKeychain: true, backend: mock)
+        let migrated = try await entitledStore.secret(for: ref)
+        XCTAssertEqual(migrated, "sk-legacy-secret")
+        XCTAssertEqual(mock.storedValue(account: ref, dataProtection: true), "sk-legacy-secret")
+        XCTAssertNil(mock.storedValue(account: ref, dataProtection: false))
+
+        // Saving updates Data Protection copy without deleting it.
+        _ = try await entitledStore.save(secret: "sk-rotated-secret", reference: ref)
+        let rotated = try await entitledStore.secret(for: ref)
+        XCTAssertEqual(rotated, "sk-rotated-secret")
+        XCTAssertEqual(mock.storedValue(account: ref, dataProtection: true), "sk-rotated-secret")
+
+        // Delete removes both stores cleanly.
+        try await entitledStore.delete(reference: ref)
+        let afterDelete = try await entitledStore.secret(for: ref)
+        XCTAssertNil(afterDelete)
+
+        // When Data Protection returns errSecMissingEntitlement (-34018), store falls back safely to standard keychain.
+        let unentitledMock = MockSecItemBackend(rejectDataProtection: true)
+        let fallbackStore = KeychainProviderSecretStore(preferDataProtectionKeychain: true, backend: unentitledMock)
+        let fallbackRef = try await fallbackStore.save(secret: "sk-fallback-secret", reference: nil)
+        let fallbackRead = try await fallbackStore.secret(for: fallbackRef)
+        XCTAssertEqual(fallbackRead, "sk-fallback-secret")
+        try await fallbackStore.delete(reference: fallbackRef)
+        let afterFallbackDelete = try await fallbackStore.secret(for: fallbackRef)
+        XCTAssertNil(afterFallbackDelete)
+#endif
+    }
+
+    func testReadingToolSearchContentStripsSnippetHighlightMarkersAndKeepsBrackets() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OneReader-ToolSearchClean-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = try LibraryDatabase(rootURL: root)
+        let library = try ManagedLibrary(database: database)
+        let registry = try AdapterRegistry.standard(database: database)
+        let coordinator = AdapterCoordinator(database: database, registry: registry)
+        let toolHost = ReadingToolHost(database: database, coordinator: coordinator, registry: registry)
+
+        let sourceFile = root.appendingPathComponent("agent-search.md")
+        try """
+        # Evidence
+
+        See citation [1] and items[0] about astrodynamics verification.
+        """.write(to: sourceFile, atomically: true, encoding: .utf8)
+
+        let imported = try await library.importLocalSource(at: sourceFile)
+        _ = try await coordinator.prepareAndIndex(
+            sourceID: imported.source.id,
+            snapshotID: imported.snapshot.id
+        )
+        let manifest = try database.currentSnapshotManifest(spaceID: imported.space.id)
+        let result = try await toolHost.execute(
+            .searchContent,
+            arguments: ReadingToolArguments(
+                sourceID: imported.source.id,
+                snapshotID: imported.snapshot.id,
+                query: "astrodynamics",
+                limit: 5
+            ),
+            spaceID: imported.space.id,
+            snapshotManifest: manifest,
+            runID: "test-run-search",
+            limits: .standard
+        )
+        XCTAssertTrue(result.content.contains("[1]"))
+        XCTAssertTrue(result.content.contains("items[0]"))
+        XCTAssertTrue(result.content.contains("astrodynamics"))
+        XCTAssertFalse(result.content.contains(SearchSnippetMarkers.matchStart))
+        XCTAssertFalse(result.content.contains(SearchSnippetMarkers.matchEnd))
+    }
+
+    @MainActor
+    func testDeleteProviderProfileSkipsRetiredOllamaRowAndCompactSheetDefersSettings() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OneReader-ProviderOllamaSkip-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let model = AppModel(
+            libraryRootURL: root,
+            defaults: UserDefaults(suiteName: "OneReader.ProviderOllamaSkip.\(UUID().uuidString)")!,
+            secretStore: InMemoryProviderSecretStore(),
+            automaticBootstrap: false
+        )
+        await model.bootstrap()
+        let database = try XCTUnwrap(model.database)
+
+        // Insert a retired legacy 'ollama' row directly to ensure default promotion ignores it.
+        try await database.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO provider_profiles
+                        (id, display_name, provider_kind, endpoint, model_id,
+                         keychain_reference, is_default, created_at, updated_at,
+                         context_window, timeout_seconds, capabilities_json)
+                    VALUES ('legacy-ollama', 'Legacy Ollama', 'ollama', NULL,
+                            'llama3', NULL, 0, ?, ?, 32768, 120, X'5B5D')
+                    """,
+                arguments: [Date.now.addingTimeInterval(60), Date.now.addingTimeInterval(60)]
+            )
+        }
+        let primary = ProviderProfile(
+            id: "provider-a",
+            displayName: "Primary",
+            kind: .appleOnDevice,
+            modelID: "apple-on-device",
+            isDefault: true
+        )
+        let backup = ProviderProfile(
+            id: "provider-b",
+            displayName: "Backup",
+            kind: .openAIResponses,
+            modelID: "gpt-5-mini",
+            keychainReference: "ref-b",
+            isDefault: false,
+            updatedAt: Date.now.addingTimeInterval(-60)
+        )
+        try database.saveProviderProfile(primary)
+        try database.saveProviderProfile(backup)
+
+        _ = try database.deleteProviderProfile(id: primary.id)
+        let remaining = try database.fetchProviderProfiles()
+        XCTAssertEqual(remaining.map(\.id), [backup.id])
+        XCTAssertEqual(remaining.first?.isDefault, true)
+
+        // Compact navigation sheet handoff sets .provider tab and presents Settings only after dismissal.
+        XCTAssertFalse(model.isSettingsSheetPresented)
+        model.deferProviderSettingsUntilCompactSheetDismisses()
+        XCTAssertEqual(model.selectedSettingsTab, .provider)
+        XCTAssertFalse(model.isSettingsSheetPresented)
+        model.completeCompactInspectorDismissal()
+        XCTAssertTrue(model.isSettingsSheetPresented)
+    }
+}
+
+private final class MockSecItemBackend: KeychainSecItemBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private let rejectDataProtection: Bool
+    private var legacyItems: [String: Data] = [:]
+    private var dataProtectionItems: [String: Data] = [:]
+
+    init(rejectDataProtection: Bool = false) {
+        self.rejectDataProtection = rejectDataProtection
+    }
+
+    func storedValue(account: String, dataProtection: Bool) -> String? {
+        lock.withLock {
+            let store = dataProtection ? dataProtectionItems : legacyItems
+            return store[account].flatMap { String(data: $0, encoding: .utf8) }
+        }
+    }
+
+    private func isDataProtection(_ query: [String: Any]) -> Bool {
+        (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            let dp = isDataProtection(attributes)
+            if dp && rejectDataProtection { return errSecMissingEntitlement }
+            guard let account = attributes[kSecAttrAccount as String] as? String,
+                  let data = attributes[kSecValueData as String] as? Data else {
+                return errSecParam
+            }
+            if dp {
+                if dataProtectionItems[account] != nil { return errSecDuplicateItem }
+                dataProtectionItems[account] = data
+            } else {
+                if legacyItems[account] != nil { return errSecDuplicateItem }
+                legacyItems[account] = data
+            }
+            return errSecSuccess
+        }
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            let dp = isDataProtection(query)
+            if dp && rejectDataProtection { return errSecMissingEntitlement }
+            guard let account = query[kSecAttrAccount as String] as? String,
+                  let data = attributes[kSecValueData as String] as? Data else {
+                return errSecParam
+            }
+            if dp {
+                guard dataProtectionItems[account] != nil else { return errSecItemNotFound }
+                dataProtectionItems[account] = data
+            } else {
+                guard legacyItems[account] != nil else { return errSecItemNotFound }
+                legacyItems[account] = data
+            }
+            return errSecSuccess
+        }
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?) {
+        lock.withLock {
+            let dp = isDataProtection(query)
+            if dp && rejectDataProtection { return (errSecMissingEntitlement, nil) }
+            guard let account = query[kSecAttrAccount as String] as? String else {
+                return (errSecParam, nil)
+            }
+            let data = dp ? dataProtectionItems[account] : legacyItems[account]
+            guard let data else { return (errSecItemNotFound, nil) }
+            return (errSecSuccess, data)
+        }
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        lock.withLock {
+            let dp = isDataProtection(query)
+            if dp && rejectDataProtection { return errSecMissingEntitlement }
+            guard let account = query[kSecAttrAccount as String] as? String else {
+                return errSecParam
+            }
+            if dp {
+                return dataProtectionItems.removeValue(forKey: account) == nil ? errSecItemNotFound : errSecSuccess
+            } else {
+                return legacyItems.removeValue(forKey: account) == nil ? errSecItemNotFound : errSecSuccess
+            }
+        }
     }
 }

@@ -116,15 +116,19 @@ elif [[ -n "${ONEREADER_MACOS_PACKAGE_ENTITLEMENTS:-}" ]]; then
 fi
 
 ONEREADER_CLOUDKIT_CONTAINER_ID="${ONEREADER_CLOUDKIT_CONTAINER_ID:-iCloud.io.github.zzqDeco.OneReader}" \
-python3 - "$entitlements_source" "$staged_entitlements" <<'PY'
+ONEREADER_MACOS_PROVISIONING_PROFILE="${ONEREADER_MACOS_PROVISIONING_PROFILE:-}" \
+python3 - "$entitlements_source" "$staged_entitlements" "$contents_dir/Info.plist" <<'PY'
 import os
 import plistlib
+import subprocess
 import sys
 from pathlib import Path
 
 source_path = Path(sys.argv[1])
 dest_path = Path(sys.argv[2])
+info_plist_path = Path(sys.argv[3])
 data = plistlib.loads(source_path.read_bytes())
+bundle_id = plistlib.loads(info_plist_path.read_bytes())["CFBundleIdentifier"]
 replacements = {
     "$(ONEREADER_CLOUDKIT_CONTAINER_ID)": os.environ["ONEREADER_CLOUDKIT_CONTAINER_ID"],
 }
@@ -142,7 +146,47 @@ def expand(value):
         return {k: expand(v) for k, v in value.items()}
     return value
 
-dest_path.write_bytes(plistlib.dumps(expand(data), fmt=plistlib.FMT_XML, sort_keys=True))
+resolved = expand(data)
+
+profile_env = os.environ.get("ONEREADER_MACOS_PROVISIONING_PROFILE", "").strip()
+if profile_env:
+    profile_path = Path(profile_env)
+    decoded_bytes = None
+    try:
+        decoded_bytes = subprocess.check_output(
+            ["security", "cms", "-D", "-i", str(profile_path)],
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        raw = profile_path.read_bytes()
+        start = raw.find(b"<plist")
+        end = raw.find(b"</plist>", start)
+        if start != -1 and end != -1:
+            decoded_bytes = raw[start : end + len(b"</plist>")]
+    if not decoded_bytes:
+        raise SystemExit(f"Unable to decode macOS provisioning profile plist: {profile_path}")
+    profile = plistlib.loads(decoded_bytes)
+    profile_entitlements = profile.get("Entitlements", {})
+    if not isinstance(profile_entitlements, dict):
+        raise SystemExit("Provisioning profile is missing Entitlements dictionary.")
+
+    team_id = profile_entitlements.get("com.apple.developer.team-identifier")
+    app_id = profile_entitlements.get("com.apple.application-identifier")
+    if not isinstance(team_id, str) or not team_id:
+        raise SystemExit("Provisioning profile is missing com.apple.developer.team-identifier.")
+    expected_app_id = f"{team_id}.{bundle_id}"
+    if app_id != expected_app_id:
+        raise SystemExit(
+            f"Provisioning profile com.apple.application-identifier ({app_id!r}) "
+            f"does not match expected {expected_app_id!r}."
+        )
+    resolved["com.apple.developer.team-identifier"] = team_id
+    resolved["com.apple.application-identifier"] = app_id
+    keychain_groups = profile_entitlements.get("keychain-access-groups")
+    if isinstance(keychain_groups, list) and keychain_groups:
+        resolved["keychain-access-groups"] = keychain_groups
+
+dest_path.write_bytes(plistlib.dumps(resolved, fmt=plistlib.FMT_XML, sort_keys=True))
 PY
 
 plutil -lint "$contents_dir/Info.plist"
