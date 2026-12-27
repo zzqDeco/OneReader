@@ -19,9 +19,14 @@ struct ReaderSettingsView: View {
                 .environmentObject(model)
                 .tabItem { Label("同步", systemImage: "icloud") }
                 .tag(ReaderSettingsTab.sync)
+
+            AboutAndStorageSettingsView()
+                .environmentObject(model)
+                .tabItem { Label("关于", systemImage: "info.circle") }
+                .tag(ReaderSettingsTab.about)
         }
 #if os(macOS)
-        .frame(width: 680, height: 520)
+        .frame(width: 700, height: 540)
 #endif
     }
 }
@@ -65,6 +70,38 @@ private struct ReadingAppearanceSettings: View {
                 }
             }
 
+            Section("默认高亮颜色") {
+                HStack(spacing: 12) {
+                    ForEach(HighlightColor.allCases) { color in
+                        let isSelected = model.preferences.defaultHighlightColor == color
+                        Button {
+                            model.preferences.defaultHighlightColor = color
+                        } label: {
+                            Circle()
+                                .fill(InlineHighlightSupport.swatchColor(for: color))
+                                .frame(width: 22, height: 22)
+                                .overlay {
+                                    if isSelected {
+                                        Circle()
+                                            .strokeBorder(Color.primary.opacity(0.8), lineWidth: 2)
+                                            .padding(-3)
+                                    }
+                                }
+                                .frame(minWidth: 30, minHeight: 30)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(color.title)设为默认高亮颜色")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .help(color.title)
+                    }
+                    Spacer()
+                    Text(model.preferences.defaultHighlightColor.title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("PDF") {
                 LabeledContent("默认缩放 \(Int(model.preferences.pdfScale * 100))%") {
                     Slider(value: $model.preferences.pdfScale, in: 0.5...2.5, step: 0.05)
@@ -73,9 +110,19 @@ private struct ReadingAppearanceSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section {
+                Button("恢复默认阅读排版") {
+                    model.preferences = ReaderPreferences()
+                }
+                .disabled(model.preferences == ReaderPreferences())
+                .accessibilityIdentifier("settings-reset-appearance")
+            }
         }
         .formStyle(.grouped)
+#if os(macOS)
         .padding()
+#endif
     }
 }
 
@@ -91,15 +138,16 @@ private struct ProviderSettings: View {
     @State private var contextWindow = 32_000
     @State private var timeoutSeconds = 120.0
     @State private var draftID = UUID().uuidString.lowercased()
+    @State private var isDeleteConfirmationPresented = false
 
     var body: some View {
         Group {
 #if os(macOS)
             HSplitView {
                 providerSidebar
-                    .frame(minWidth: 190, idealWidth: 220)
+                    .frame(minWidth: 200, idealWidth: 230)
                 providerForm
-                    .frame(minWidth: 430)
+                    .frame(minWidth: 440)
             }
 #else
             NavigationStack {
@@ -113,17 +161,55 @@ private struct ProviderSettings: View {
             loadSelection()
         }
         .onChange(of: selectionID) { _, _ in loadSelection() }
+        .onChange(of: model.providerProfiles.map(\.id)) { _, ids in
+            if let selectionID, !ids.contains(selectionID) {
+                self.selectionID = ids.first
+                loadSelection()
+            }
+        }
+        .confirmationDialog(
+            "删除模型配置？",
+            isPresented: $isDeleteConfirmationPresented,
+            presenting: existingProfile
+        ) { profile in
+            Button("删除“\(profile.displayName)”", role: .destructive) {
+                model.deleteProviderProfile(profile.id)
+                resetDraft()
+            }
+            Button("取消", role: .cancel) {}
+        } message: { profile in
+            Text("将移除“\(profile.displayName)”配置及其在设备钥匙串中保存的 API Key，不影响任何本地文档、标注或已有译文缓存。")
+        }
     }
 
     private var providerSidebar: some View {
         VStack(spacing: 0) {
             List(selection: $selectionID) {
                 ForEach(model.providerProfiles) { profile in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.displayName)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(profile.displayName)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if profile.isDefault {
+                                Text("默认")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(ReaderTheme.teal)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(ReaderTheme.teal.opacity(0.12), in: Capsule())
+                            }
+                            if let passed = profile.lastTestSucceeded {
+                                Image(systemName: passed ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(passed ? ReaderTheme.teal : .orange)
+                                    .accessibilityLabel(passed ? "连接已验证" : "最近测试未通过")
+                            }
+                        }
                         Text("\(profile.kind.displayName) · \(profile.modelID)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     .tag(profile.id)
                 }
@@ -143,85 +229,104 @@ private struct ProviderSettings: View {
     private var providerForm: some View {
         Form {
 #if os(iOS)
-                Section("模型配置") {
-                    Picker("配置", selection: $selectionID) {
-                        Text("新建模型配置").tag(String?.none)
-                        ForEach(model.providerProfiles) { profile in
-                            Text(profile.displayName).tag(String?.some(profile.id))
-                        }
+            Section("模型配置") {
+                Picker("配置", selection: $selectionID) {
+                    Text("新建模型配置").tag(String?.none)
+                    ForEach(model.providerProfiles) { profile in
+                        Text(profile.isDefault ? "\(profile.displayName)（默认）" : profile.displayName)
+                            .tag(String?.some(profile.id))
                     }
-                    Button("新建模型配置", systemImage: "plus") { resetDraft() }
                 }
+                Button("新建模型配置", systemImage: "plus") { resetDraft() }
+            }
 #endif
-                Section("模型服务") {
-                    TextField("名称", text: $displayName)
-                    Picker("类型", selection: $kind) {
-                        ForEach(ProviderKind.allCases, id: \.self) { kind in
-                            Text(kind.displayName).tag(kind)
-                        }
+            Section("模型服务") {
+                TextField("名称", text: $displayName)
+                Picker("类型", selection: $kind) {
+                    ForEach(ProviderKind.allCases, id: \.self) { kind in
+                        Text(kind.displayName).tag(kind)
                     }
-                    TextField("模型 ID", text: $modelID)
-                    if kind != .appleOnDevice {
-                        TextField("服务地址（留空使用默认值）", text: $endpoint)
-                    }
-                    if kind.requiresSecret {
-                        SecureField(existingProfile?.keychainReference == nil
-                                    ? "API Key"
-                                    : "API Key（留空保持不变）", text: $secret)
-                    }
-                    Toggle("设为全局默认", isOn: $isDefault)
                 }
-
-                Section("运行边界") {
-                    Stepper(
-                        "上下文窗口 \(contextWindow.formatted()) tokens",
-                        value: $contextWindow,
-                        in: 8_000...1_000_000,
-                        step: 8_000
-                    )
-                    Stepper(
-                        "超时 \(Int(timeoutSeconds)) 秒",
-                        value: $timeoutSeconds,
-                        in: 10...600,
-                        step: 10
+                TextField(modelIDPlaceholder, text: $modelID)
+                if kind != .appleOnDevice {
+                    TextField("服务地址（留空使用默认值）", text: $endpoint)
+                }
+                if kind.requiresSecret {
+                    SecureField(
+                        existingProfile?.keychainReference == nil
+                            ? "API Key"
+                            : "API Key（留空保持不变）",
+                        text: $secret
                     )
                 }
+                Toggle("设为全局默认", isOn: $isDefault)
+            }
 
-                Section {
-                    HStack {
-                        Button("连接与工具能力测试") {
-                            model.testProvider(draftProfile, secret: secret)
-                        }
-                        .disabled(!isDraftValid || model.providerTestInFlightID != nil)
-                        if model.providerTestInFlightID != nil {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                        if let result = model.providerTestResult,
-                           result.profileID == draftProfile.id {
-                            Label(
-                                result.succeeded ? "通过" : "失败：\(result.category)",
-                                systemImage: result.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill"
-                            )
-                            .foregroundStyle(result.succeeded ? ReaderTheme.teal : .red)
-                        }
-                        Spacer()
-                        Button("保存") {
-                            model.saveProviderProfile(draftProfile, secret: secret)
-                            secret = ""
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!isDraftValid)
+            Section("运行边界") {
+                Stepper(
+                    "上下文窗口 \(contextWindow.formatted()) tokens",
+                    value: $contextWindow,
+                    in: 8_000...1_000_000,
+                    step: 8_000
+                )
+                Stepper(
+                    "超时 \(Int(timeoutSeconds)) 秒",
+                    value: $timeoutSeconds,
+                    in: 10...600,
+                    step: 10
+                )
+            }
+
+            Section {
+                HStack {
+                    Button("连接与工具能力测试") {
+                        model.testProvider(draftProfile, secret: secret)
                     }
-                }
-
-                Section {
-                    Text("API Key 只写入设备钥匙串。数据库与日志只保存引用；自动测试不会调用真实模型。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    .disabled(!isDraftValid || model.providerTestInFlightID != nil)
+                    if model.providerTestInFlightID != nil {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    if let result = model.providerTestResult,
+                       result.profileID == draftProfile.id {
+                        Label(
+                            result.succeeded ? "通过" : "失败：\(result.category)",
+                            systemImage: result.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill"
+                        )
+                        .foregroundStyle(result.succeeded ? ReaderTheme.teal : .red)
+                    }
+                    Spacer()
+                    if existingProfile != nil {
+                        Button("删除…", role: .destructive) {
+                            isDeleteConfirmationPresented = true
+                        }
+                        .accessibilityIdentifier("provider-delete-button")
+                    }
+                    Button("保存") {
+                        model.saveProviderProfile(draftProfile, secret: secret)
+                        secret = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!isDraftValid)
+                    .accessibilityIdentifier("provider-save-button")
                 }
             }
-            .formStyle(.grouped)
+
+            Section {
+                Text("API Key 只写入设备钥匙串，不随 iCloud 同步。数据库与日志只保存引用；核心阅读、目录、搜索、标注和本地 OCR 无需配置模型。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var modelIDPlaceholder: String {
+        switch kind {
+        case .appleOnDevice: "模型 ID（例如 apple-on-device）"
+        case .openAIResponses: "模型 ID（例如 gpt-5-mini）"
+        case .anthropicMessages: "模型 ID（例如 claude-sonnet-4-5）"
+        }
     }
 
     private var existingProfile: ProviderProfile? {
@@ -285,6 +390,133 @@ private struct ProviderSettings: View {
         isDefault = model.providerProfiles.isEmpty
         contextWindow = 32_000
         timeoutSeconds = 120
+    }
+}
+
+private struct AboutAndStorageSettingsView: View {
+    @EnvironmentObject private var model: AppModel
+
+    private static let thirdPartyPackages: [(name: String, version: String, license: String)] = [
+        ("GRDB.swift", "7.10.0", "MIT"),
+        ("ZIPFoundation", "0.9.20", "MIT"),
+        ("SwiftSoup", "2.13.9", "MIT"),
+        ("swift-markdown", "0.8.0", "Apache-2.0"),
+        ("swift-cmark", "0.8.0", "BSD-2-Clause & MIT"),
+    ]
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(ReaderTheme.accentMuted)
+                        Image(systemName: "books.vertical.fill")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(ReaderTheme.accent)
+                    }
+                    .frame(width: 48, height: 48)
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("OneReader")
+                            .font(.headline)
+                        Text("版本 \(appVersionDescription)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text(
+                            "数据架构 v\(LibraryDatabase.schemaVersion) · 适配器 v\(LibraryDatabase.adapterSchemaVersion) · 阅读助手 v\(LibraryDatabase.agentRuntimeSchemaVersion)"
+                        )
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section("本机存储与维护") {
+                LabeledContent("阅读空间与来源") {
+                    Text("\(model.spaces.count) 个空间 · \(model.sources.count) 份来源")
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("托管原始快照") {
+                    Text(formattedBytes(model.storageSummary.managedBytes))
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("派生索引与缓存") {
+                    Text(formattedBytes(model.storageSummary.derivedBytes))
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("资料库数据库") {
+                    Text(formattedBytes(model.storageSummary.databaseBytes))
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button {
+                        Task { await model.performManualStorageMaintenance() }
+                    } label: {
+                        Label("整理孤立缓存与过期同步墓碑", systemImage: "internaldrive")
+                    }
+                    .disabled(model.isRunningStorageMaintenance)
+                    .accessibilityIdentifier("settings-storage-maintenance-button")
+                    if model.isRunningStorageMaintenance {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+                if let message = model.lastStorageMaintenanceMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("隐私与数据主权") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("• 100% 本机优先：核心阅读、全文搜索、标注与本地 Vision OCR 完全离线工作，不收集任何遥测或广告追踪数据。")
+                    Text("• 显式披露：仅在你主动发起 AI 问答、路线整理或双语翻译并确认发送范围后，才会将声明片段发往你指定的模型服务。")
+                    Text("• 私有同步：开启 iCloud 同步后，数据仅保存在你的个人 iCloud 私有数据库，API Key 始终保留在本机钥匙串。")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Section("开源许可与第三方致谢") {
+                LabeledContent("OneReader 许可协议") {
+                    Text("Apache License 2.0")
+                        .foregroundStyle(.secondary)
+                }
+                DisclosureGroup("已锁定的 5 项开源依赖") {
+                    ForEach(Self.thirdPartyPackages, id: \.name) { pkg in
+                        LabeledContent(pkg.name) {
+                            Text("\(pkg.version) · \(pkg.license)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+#if os(macOS)
+        .padding()
+#endif
+        .onAppear {
+            model.refreshStorageSummary()
+        }
+    }
+
+    private var appVersionDescription: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        if let short, let build, !short.isEmpty, !build.isEmpty {
+            return "\(short) (\(build))"
+        }
+        return "0.6.1 (11)"
+    }
+
+    private func formattedBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 }
 

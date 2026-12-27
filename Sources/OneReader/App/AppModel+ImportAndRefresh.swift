@@ -135,17 +135,25 @@ extension AppModel {
         largeImportConfirmation = nil
         switch confirmation.request {
         case .local(let url):
-            importLocalURLs(
-                [url],
-                destination: confirmation.destination,
-                allowLargeImport: true
-            )
+            if confirmation.destination == .inbox {
+                captureURLs([url], allowLargeImport: true)
+            } else {
+                importLocalURLs(
+                    [url],
+                    destination: confirmation.destination,
+                    allowLargeImport: true
+                )
+            }
         case .remote(let url):
-            importRemoteURL(
-                url,
-                destination: confirmation.destination,
-                allowLargeImport: true
-            )
+            if confirmation.destination == .inbox {
+                captureURLs([url], allowLargeImport: true)
+            } else {
+                importRemoteURL(
+                    url,
+                    destination: confirmation.destination,
+                    allowLargeImport: true
+                )
+            }
         }
     }
 

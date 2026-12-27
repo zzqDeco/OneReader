@@ -3,6 +3,9 @@ import SwiftUI
 struct ReaderNavigationSidebar: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+#if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+#endif
     let showsLibraryBackButton: Bool
 
     init(showsLibraryBackButton: Bool = true) {
@@ -332,7 +335,14 @@ struct ReaderNavigationSidebar: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
-                if model.currentGraph != nil {
+                if model.activeProvider == nil {
+                    Button("配置模型…") {
+                        openProviderSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("route-configure-provider-button")
+                } else if model.currentGraph != nil {
                     Button("按此目标重排路线") {
                         model.reprojectReadingRouteForSelectedGoal()
                     }
@@ -403,8 +413,7 @@ struct ReaderNavigationSidebar: View {
                             Text(hit.title.isEmpty ? hit.locator.conciseDescription : hit.title)
                                 .font(.subheadline.weight(.medium))
                                 .lineLimit(1)
-                            Text(hit.context.replacingOccurrences(of: "[", with: "")
-                                .replacingOccurrences(of: "]", with: ""))
+                            Text(SearchSnippetFormatter.attributed(hit.context))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(3)
@@ -419,8 +428,7 @@ struct ReaderNavigationSidebar: View {
                     .accessibilityLabel(
                         "\(hit.title.isEmpty ? hit.locator.conciseDescription : hit.title)，"
                         + "\(searchHitSubtitle(hit))，"
-                        + hit.context.replacingOccurrences(of: "[", with: "")
-                            .replacingOccurrences(of: "]", with: "")
+                        + SearchSnippetFormatter.plainText(hit.context)
                     )
                 }
                 .listStyle(.sidebar)
@@ -470,6 +478,15 @@ struct ReaderNavigationSidebar: View {
 
     private func sourceLabel(_ sourceID: String) -> String {
         model.source(id: sourceID)?.displayName ?? "未命名来源"
+    }
+
+    private func openProviderSettings() {
+#if os(macOS)
+        model.openProviderSettings(dismissingCompactInspector: false)
+        openSettings()
+#else
+        model.openProviderSettings(dismissingCompactInspector: false)
+#endif
     }
 }
 

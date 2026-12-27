@@ -271,15 +271,11 @@ struct LibraryHomeView: View {
                                     .lineLimit(1)
                             }
                         }
-                        Text(
-                            hit.context
-                                .replacingOccurrences(of: "[", with: "")
-                                .replacingOccurrences(of: "]", with: "")
-                        )
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
+                        Text(SearchSnippetFormatter.attributed(hit.context))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -519,30 +515,7 @@ private struct SpaceBookCard: View {
     }
 
     private var cardDetail: String {
-        let progress = Int(model.progressFraction(for: space.id) * 100)
-        if sources.count == 1, let sole = sources.first {
-            let label = singleSourceKindLabel(sole)
-            return progress > 0 ? "\(label) · \(progress)%" : label
-        }
-        return progress > 0 ? "\(sources.count) 个来源 · \(progress)%" : "\(sources.count) 个来源"
-    }
-
-    private func singleSourceKindLabel(_ source: Source) -> String {
-        switch source.originKind {
-        case .githubRepository: return "GitHub 仓库"
-        case .remoteURL: return "网页快照"
-        case .localDirectory: return "本地目录"
-        case .localFile:
-            let ext = (source.displayName as NSString).pathExtension.lowercased()
-            switch ext {
-            case "pdf": return "PDF"
-            case "epub": return "EPUB"
-            case "md", "markdown": return "Markdown"
-            case "txt": return "纯文本"
-            case "html", "htm": return "网页"
-            default: return "本地文件"
-            }
-        }
+        model.spaceSourceSummary(for: space.id, includeProgress: true)
     }
 
     private var leadingSymbol: String {

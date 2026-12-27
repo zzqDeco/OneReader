@@ -93,6 +93,7 @@ enum ReaderSettingsTab: String, Hashable, Sendable {
     case appearance
     case provider
     case sync
+    case about
 }
 
 @MainActor
@@ -225,6 +226,9 @@ final class AppModel: ObservableObject {
     @Published var providerTestInFlightID: String?
     @Published var providerTestResult: ProviderConnectionTest?
     @Published var syncStatus: SyncStatusSnapshot = .initial
+    @Published var storageSummary = LibraryStorageSummary()
+    @Published var isRunningStorageMaintenance = false
+    @Published var lastStorageMaintenanceMessage: String?
     @Published var selectedSettingsTab: ReaderSettingsTab = .appearance
     @Published var isSettingsSheetPresented = false
     var pendingSettingsAfterInspectorDismiss = false
@@ -529,6 +533,80 @@ final class AppModel: ObservableObject {
 
     var waitingAgentRun: AgentRun? {
         agentRuns.first { $0.state == .waitingForUser || $0.state == .interrupted }
+    }
+
+    var isEvidenceQARunning: Bool {
+        agentRuns.contains {
+            $0.task == .answerWithEvidence && ($0.state == .queued || $0.state == .running)
+        }
+    }
+
+    func singleSourceKindLabel(_ source: Source) -> String {
+        switch source.originKind {
+        case .githubRepository: return "GitHub 仓库"
+        case .remoteURL: return "网页快照"
+        case .localDirectory: return "本地目录"
+        case .localFile:
+            let ext = (source.displayName as NSString).pathExtension.lowercased()
+            switch ext {
+            case "pdf": return "PDF"
+            case "epub": return "EPUB"
+            case "md", "markdown", "mdown", "mkd": return "Markdown"
+            case "txt", "text": return "纯文本"
+            case "html", "htm", "xhtml": return "网页"
+            case "png", "jpg", "jpeg", "heic", "webp": return "图像"
+            case "swift", "py", "js", "ts", "rs", "go", "c", "h", "cpp", "java", "kt", "json", "yaml", "yml":
+                return "代码"
+            default: return "本地文件"
+            }
+        }
+    }
+
+    func spaceSourceSummary(for spaceID: String, includeProgress: Bool = false) -> String {
+        let spaceSources = sourceIDs(in: spaceID).compactMap(source(id:))
+        let base: String
+        if spaceSources.count == 1, let sole = spaceSources.first {
+            base = singleSourceKindLabel(sole)
+        } else {
+            base = "\(spaceSources.count) 个来源"
+        }
+        guard includeProgress else { return base }
+        let progress = Int(progressFraction(for: spaceID) * 100)
+        return progress > 0 ? "\(base) · \(progress)%" : base
+    }
+
+    func refreshStorageSummary() {
+        guard let layout = database?.layout else { return }
+        Task { [weak self] in
+            let summary = await Task.detached(priority: .utility) {
+                layout.computeStorageSummary()
+            }.value
+            await MainActor.run {
+                self?.storageSummary = summary
+            }
+        }
+    }
+
+    func performManualStorageMaintenance() async {
+        guard let managedLibrary, let layout = database?.layout, !isRunningStorageMaintenance else {
+            return
+        }
+        isRunningStorageMaintenance = true
+        defer { isRunningStorageMaintenance = false }
+        do {
+            let report = try await managedLibrary.performStorageMaintenance()
+            let summary = await Task.detached(priority: .utility) {
+                layout.computeStorageSummary()
+            }.value
+            storageSummary = summary
+            if report.prunedContainerCount == 0 && report.prunedTombstoneCount == 0 {
+                lastStorageMaintenanceMessage = "资料库存储状态良好，没有需要清理的孤立缓存或过期墓碑。"
+            } else {
+                lastStorageMaintenanceMessage = "已清理 \(report.prunedContainerCount) 个孤立容器、\(report.prunedTombstoneCount) 条过期同步墓碑。"
+            }
+        } catch {
+            lastStorageMaintenanceMessage = "存储维护失败：\(error.localizedDescription)"
+        }
     }
 
     var waitingAgentAttentionKind: AgentRunAttentionKind? {

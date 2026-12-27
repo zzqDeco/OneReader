@@ -3,6 +3,11 @@ import SwiftUI
 struct ReaderInspectorView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+#if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+#else
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+#endif
     @State private var notesEditing: NotesEntry?
     @State private var pendingNoteDeletion: Annotation?
 
@@ -329,6 +334,26 @@ struct ReaderInspectorView: View {
 
     private var askView: some View {
         VStack(spacing: 0) {
+            if model.isEvidenceQARunning {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在检索原文证据并生成回答…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("取消") {
+                        model.cancelAgentRun()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .accessibilityIdentifier("ask-cancel-run-button")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(ReaderTheme.teal.opacity(0.08))
+                Divider()
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let currentQA = model.currentEvidenceQA {
@@ -354,11 +379,19 @@ struct ReaderInspectorView: View {
                             }
                         }
                     } else {
-                        ContentUnavailableView(
-                            "带证据问答",
-                            systemImage: "sparkles",
-                            description: Text("回答只会引用当前版本中已经验证、可以跳转的原文。")
-                        )
+                        ContentUnavailableView {
+                            Label("带证据问答", systemImage: "sparkles")
+                        } description: {
+                            Text("回答只会引用当前版本中已经验证、可以跳转的原文。")
+                        } actions: {
+                            if model.activeProvider == nil {
+                                Button("配置模型…") {
+                                    openProviderSettings()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityIdentifier("ask-configure-provider-button")
+                            }
+                        }
                         .frame(minHeight: 300)
                     }
                 }
@@ -375,9 +408,19 @@ struct ReaderInspectorView: View {
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
                     .accessibilityLabel("向阅读助手提问")
                 HStack {
-                    Text(model.activeProvider?.displayName ?? "未配置模型")
+                    if let provider = model.activeProvider {
+                        Text(provider.displayName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("配置模型…") {
+                            openProviderSettings()
+                        }
+                        .buttonStyle(.borderless)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ReaderTheme.teal)
+                        .accessibilityIdentifier("ask-footer-configure-provider-button")
+                    }
                     Spacer()
                     Button {
                         model.askAgent(model.inspectorQuestionDraft)
@@ -386,11 +429,24 @@ struct ReaderInspectorView: View {
                         ReaderActionLabel(title: "提问", systemImage: "arrow.up")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.inspectorQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(
+                        model.activeProvider == nil
+                            || model.isEvidenceQARunning
+                            || model.inspectorQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
                 }
             }
             .padding(12)
         }
+    }
+
+    private func openProviderSettings() {
+#if os(macOS)
+        model.openProviderSettings(dismissingCompactInspector: false)
+        openSettings()
+#else
+        model.openProviderSettings(dismissingCompactInspector: horizontalSizeClass == .compact)
+#endif
     }
 }
 

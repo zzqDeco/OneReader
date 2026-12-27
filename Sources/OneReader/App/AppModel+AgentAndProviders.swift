@@ -271,6 +271,29 @@ extension AppModel {
         }
     }
 
+    func deleteProviderProfile(_ profileID: String) {
+        guard let database else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let keychainReference = try database.deleteProviderProfile(id: profileID)
+                if let keychainReference {
+                    try? await secretStore.delete(reference: keychainReference)
+                }
+                if providerTestResult?.profileID == profileID {
+                    providerTestResult = nil
+                }
+                if providerTestInFlightID == profileID {
+                    providerTestInFlightID = nil
+                }
+                providerProfiles = try database.fetchProviderProfiles()
+                refreshSelectedAgentActivityAfterProviderMutation()
+            } catch {
+                notice = AppNotice(title: "无法删除模型服务", message: error.localizedDescription)
+            }
+        }
+    }
+
     func testProvider(_ profile: ProviderProfile, secret: String?) {
         guard let database else { return }
         providerTestInFlightID = profile.id

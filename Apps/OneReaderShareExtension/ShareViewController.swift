@@ -46,6 +46,7 @@ private final class ShareCaptureModel: ObservableObject {
     @Published var targetSpaceID = ""
     @Published var running = false
     @Published var finished = false
+    @Published var statusBanner: String?
     @Published var setupError: String?
     private let providers: [NSItemProvider]
     private let finish: () -> Void
@@ -104,6 +105,16 @@ private final class ShareCaptureModel: ObservableObject {
             }
             running = false
             finished = true
+            let allSucceeded = !rows.isEmpty && rows.allSatisfy(\.received)
+            if allSucceeded {
+                statusBanner = "已全部存入 OneReader，正在返回…"
+                try? await Task.sleep(for: .milliseconds(350))
+                if !Task.isCancelled {
+                    finish()
+                }
+            } else if rows.contains(where: \.failed) {
+                statusBanner = "部分项目未接收，请查看逐项说明后点“完成”。"
+            }
         }
     }
 
@@ -145,6 +156,17 @@ private struct ShareCaptureView: View {
                         .accessibilityElement(children: .combine)
                     }
                 }
+                if let banner = model.statusBanner {
+                    Section {
+                        Label(
+                            banner,
+                            systemImage: model.rows.allSatisfy(\.received)
+                                ? "checkmark.circle.fill"
+                                : "exclamationmark.triangle.fill"
+                        )
+                        .foregroundStyle(model.rows.allSatisfy(\.received) ? Color.accentColor : Color.orange)
+                    }
+                }
                 if let error = model.setupError {
                     Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
                 }
@@ -162,7 +184,7 @@ private struct ShareCaptureView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if !model.finished {
-                        Button("接收") { model.receive() }
+                        Button("保存到 OneReader") { model.receive() }
                             .disabled(model.running || model.setupError != nil)
                     }
                 }

@@ -55,7 +55,12 @@ public struct OneReaderScene: Scene {
             WorkspaceView()
                 .environmentObject(model)
                 .frame(minWidth: 900, minHeight: 650)
+                .handlesExternalEvents(
+                    preferring: Set(arrayLiteral: "*"),
+                    allowing: Set(arrayLiteral: "*")
+                )
         }
+        .handlesExternalEvents(matching: Set(arrayLiteral: "*"))
         .defaultSize(width: 1_440, height: 900)
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
@@ -85,6 +90,9 @@ public struct OneReaderScene: Scene {
                 }
             }
             CommandMenu("阅读") {
+                Button("返回资料库") { model.closeReadingWorkspace() }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                    .disabled(!model.isReadingWorkspaceOpen)
                 Button("笔记中心") { model.openNotesCenter() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
                 Button("立即同步") { model.triggerManualSync() }
