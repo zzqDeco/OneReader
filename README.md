@@ -127,12 +127,43 @@ page count, first page, pinch/buttons, scrolling and relaunch. Without this
 opt-in the public-book case is skipped; a release acceptance run must explicitly
 enable it and report no skipped required case. Never commit the input PDF.
 
-An ad-hoc signed, sandboxed macOS Developer Preview is written to
-`dist/OneReader.app`; the universal iPhone/iPad Simulator product is written
-under `.onereader/DerivedData-iOS/`.
+### Paid Apple Developer signing, notarization, and App Store export
 
-After validation, `scripts/package-release.sh` creates an unnotarized Developer
-Preview DMG and ZIP with SHA-256 sidecars and `release-manifest.json`. It does
+Open-source builds and secret-free CI default to offline/unsigned-safe settings
+in `Config/Base.xcconfig`. To enable paid-team automatic signing, native
+CloudKit sync, and the App Group Share Extension locally without committing
+credentials:
+
+```bash
+scripts/setup-local-signing.sh --team <PAID_TEAM_ID>
+```
+
+To run the unified isolated iPhone/iPad acceptance suite (`OneReader-iOSLayoutTests`
++ `OneReader-iOSUITests`):
+
+```bash
+ONEREADER_IOS_DEVICE_ID=<device-udid> \
+ONEREADER_DEVELOPMENT_TEAM=<paid-team-id> \
+scripts/test-ios-device.sh
+```
+
+To produce a Developer ID signed and Apple notarized macOS release locally, or
+export a TestFlight / App Store Connect archive:
+
+```bash
+ONEREADER_SIGNING_MODE=developer-id scripts/package-app.sh
+ONEREADER_NOTARIZE=1 ONEREADER_NOTARY_KEYCHAIN_PROFILE=<profile> scripts/package-release.sh
+
+ONEREADER_DEVELOPMENT_TEAM=<paid-team-id> scripts/export-appstore.sh ios
+ONEREADER_DEVELOPMENT_TEAM=<paid-team-id> scripts/export-appstore.sh macos
+```
+
+An ad-hoc signed, Hardened Runtime, sandboxed macOS Developer Preview is
+written to `dist/OneReader.app` by default; the universal iPhone/iPad Simulator
+product is written under `.onereader/DerivedData-iOS/`.
+
+After validation, `scripts/package-release.sh` creates a DMG (with `/Applications`
+drag link) and ZIP with SHA-256 sidecars and `release-manifest.json`. It does
 not publish, tag, or push anything.
 
 ## Current architecture

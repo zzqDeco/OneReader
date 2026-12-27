@@ -10,3 +10,6 @@ xcuserdata/
 !OneReader.xcodeproj/**
 OneReader.xcodeproj/xcuserdata/
 OneReader.xcodeproj/project.xcworkspace/xcuserdata/
+Config/Local.xcconfig
+*.provisionprofile
+*.mobileprovision

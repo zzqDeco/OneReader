@@ -105,6 +105,17 @@ struct ContentNode: Identifiable, Codable, Hashable, Sendable {
     let isReadable: Bool
 }
 
+enum SearchSnippetMarkers {
+    static let matchStart = "\u{001E}"
+    static let matchEnd = "\u{001F}"
+
+    static func strip(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: matchStart, with: "")
+            .replacingOccurrences(of: matchEnd, with: "")
+    }
+}
+
 struct ContentSearchHit: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let sourceID: String
@@ -114,6 +125,21 @@ struct ContentSearchHit: Identifiable, Codable, Hashable, Sendable {
     let title: String
     let context: String
     let rank: Double
+
+    /// Strips internal UI highlight delimiters before handing hits to Agent tools
+    /// or evidence validators so source quotes match verbatim Observations.
+    var sanitizedForAgent: ContentSearchHit {
+        ContentSearchHit(
+            id: id,
+            sourceID: sourceID,
+            snapshotID: snapshotID,
+            adapterID: adapterID,
+            locator: locator,
+            title: title,
+            context: SearchSnippetMarkers.strip(context),
+            rank: rank
+        )
+    }
 }
 
 enum PresentationSurface: String, Codable, Hashable, Sendable {

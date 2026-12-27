@@ -63,9 +63,15 @@ enum CloudKitEntitlementChecker {
             "com.apple.developer.icloud-container-identifiers" as CFString,
             nil
         ) as? [String] ?? []
+        let appIdentifier = SecTaskCopyValueForEntitlement(
+            task,
+            "com.apple.application-identifier" as CFString,
+            nil
+        ) as? String ?? ""
         let hasCloudKit = services.contains("CloudKit") || services.contains("CloudKit-Anonymous")
         let hasContainer = containers.contains(containerID)
-        if hasCloudKit && hasContainer {
+        let hasAppIdentifier = !appIdentifier.isEmpty
+        if hasCloudKit && hasContainer && hasAppIdentifier {
             return .available(containerID: containerID)
         }
         return .missingEntitlement(

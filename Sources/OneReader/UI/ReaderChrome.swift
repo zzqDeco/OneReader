@@ -134,3 +134,44 @@ struct ReaderPanelHeading: View {
         }
     }
 }
+
+/// Formats FTS5 search snippets delimited by ASCII record/unit separators without
+/// mangling literal brackets such as `[1]` or `items[0]` in source text.
+enum SearchSnippetFormatter {
+    static let matchStart = SearchSnippetMarkers.matchStart
+    static let matchEnd = SearchSnippetMarkers.matchEnd
+
+    static func plainText(_ raw: String) -> String {
+        SearchSnippetMarkers.strip(raw)
+    }
+
+    static func attributed(_ raw: String) -> AttributedString {
+        var result = AttributedString()
+        var remaining = raw[...]
+        while !remaining.isEmpty {
+            guard let startRange = remaining.range(of: matchStart) else {
+                result.append(AttributedString(String(remaining).replacingOccurrences(of: matchEnd, with: "")))
+                break
+            }
+            if startRange.lowerBound > remaining.startIndex {
+                let prefix = String(remaining[..<startRange.lowerBound])
+                    .replacingOccurrences(of: matchEnd, with: "")
+                result.append(AttributedString(prefix))
+            }
+            let afterStart = remaining[startRange.upperBound...]
+            guard let endRange = afterStart.range(of: matchEnd) else {
+                var highlighted = AttributedString(String(afterStart))
+                highlighted.inlinePresentationIntent = .stronglyEmphasized
+                highlighted.foregroundColor = ReaderTheme.teal
+                result.append(highlighted)
+                break
+            }
+            var highlighted = AttributedString(String(afterStart[..<endRange.lowerBound]))
+            highlighted.inlinePresentationIntent = .stronglyEmphasized
+            highlighted.foregroundColor = ReaderTheme.teal
+            result.append(highlighted)
+            remaining = afterStart[endRange.upperBound...]
+        }
+        return result
+    }
+}

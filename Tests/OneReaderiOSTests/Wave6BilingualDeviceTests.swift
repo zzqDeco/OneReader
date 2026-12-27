@@ -1,5 +1,6 @@
 #if os(iOS)
 import CoreGraphics
+import Security
 import SwiftUI
 import UIKit
 import XCTest
@@ -333,6 +334,23 @@ final class Wave6BilingualDeviceTests: XCTestCase {
         XCTAssertEqual(origin.y, 644, accuracy: 0.001)
     }
 
+    func testIOSKeychainProviderSecretStorePersistsAcrossSaveUpdateAndDelete() async throws {
+        let backend = SingleStoreIOSKeychainBackend()
+        let store = KeychainProviderSecretStore(backend: backend)
+
+        let ref = try await store.save(secret: "sk-ios-initial", reference: nil)
+        let firstRead = try await store.secret(for: ref)
+        XCTAssertEqual(firstRead, "sk-ios-initial")
+
+        _ = try await store.save(secret: "sk-ios-updated", reference: ref)
+        let secondRead = try await store.secret(for: ref)
+        XCTAssertEqual(secondRead, "sk-ios-updated")
+
+        try await store.delete(reference: ref)
+        let deletedRead = try await store.secret(for: ref)
+        XCTAssertNil(deletedRead)
+    }
+
     // MARK: - Helpers
 
     private func temporaryRoot(_ name: String) -> URL {
@@ -419,6 +437,46 @@ private struct DeviceFakeTranslationDriver: ReadingAgentModelDriver {
             ),
             usage: nil
         )
+    }
+}
+
+private final class SingleStoreIOSKeychainBackend: KeychainSecItemBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            guard let account = attributes[kSecAttrAccount as String] as? String,
+                  let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
+            if items[account] != nil { return errSecDuplicateItem }
+            items[account] = data
+            return errSecSuccess
+        }
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            guard let account = query[kSecAttrAccount as String] as? String,
+                  let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
+            guard items[account] != nil else { return errSecItemNotFound }
+            items[account] = data
+            return errSecSuccess
+        }
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?) {
+        lock.withLock {
+            guard let account = query[kSecAttrAccount as String] as? String else { return (errSecParam, nil) }
+            guard let data = items[account] else { return (errSecItemNotFound, nil) }
+            return (errSecSuccess, data)
+        }
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        lock.withLock {
+            guard let account = query[kSecAttrAccount as String] as? String else { return errSecParam }
+            return items.removeValue(forKey: account) == nil ? errSecItemNotFound : errSecSuccess
+        }
     }
 }
 #endif

@@ -195,7 +195,10 @@ Search can target the current Source, current Space, or complete Library.
 In the Library shelf, unified search queries matching Spaces, full-text indexed
 Observations across the Library, and private Notes/Highlights in parallel, and
 opening a hit jumps directly to its Space and Snapshot-bound Locator.
-Results include title, source, Snapshot-bound Locator, and jump context. The
+Results include title, source, Snapshot-bound Locator, and jump context. FTS5
+snippets delimit matches with ASCII separators (`\u{001E}` / `\u{001F}`) rather
+than literal brackets so citations like `[1]` and code like `items[0]` stay
+intact while matched terms highlight visually in Library and Space search. The
 FTS fast path has a bounded exact-substring fallback for unsegmented scripts.
 Indexed hits derive a query-specific quote/range Locator while preserving PDF
 page identity. Only the active AdapterPlan's completed projection is visible;
@@ -422,16 +425,24 @@ PDF-only controls. Interactive PDF controls have at least 44-point targets and
 explicit accessibility labels. Shared Mac-mounted layout tests do not prove
 physical-iPhone Dynamic Type scaling or touch/gesture acceptance.
 
-macOS commands expose import, Space import, search, previous/next content,
-bookmark, highlight, bilingual reading (`⇧⌘B` / `⇧⌘T`), zoom/font sizing
-(`⌘=`, `⌘-`, `⌘0`), and the 900 x 650 / 1440 x 900 window presets. iPhone and
-iPad expose import, reading navigation, search, Reading Assistance, and Settings in the
-toolbar and preserve hardware-keyboard shortcuts where the platform supports
-them. A toolbar or keyboard search request also reveals a hidden navigation
-column (or the compact navigation sheet) before selecting Search. Controls and
-search results have explicit accessibility labels, text is
-selectable, and animation honors Reduce Motion. Reader theme, font size, line
-width, line spacing, and PDF scale persist across launches.
+macOS commands expose import, Space import, return to Library (`⇧⌘L`), search,
+previous/next content, bookmark, highlight, bilingual reading (`⇧⌘B` / `⇧⌘T`),
+zoom/font sizing (`⌘=`, `⌘-`, `⌘0`), and the 900 x 650 / 1440 x 900 window
+presets; external Finder file opens coalesce into the active workspace window.
+When the split sidebar is collapsed on macOS or regular-width iPad, a leading
+toolbar button keeps Return to Library one click away. iPhone and iPad expose
+import, reading navigation, search, Reading Assistance, and Settings in the
+toolbar (including regular-width iPad while reading) and preserve
+hardware-keyboard shortcuts where the platform supports them. Settings provides
+appearance defaults (including default highlight color and typography reset),
+Provider profile creation/testing/deletion, CloudKit sync diagnostics, and an
+**关于** tab with storage footprint maintenance, privacy disclosures, and
+in-app Apache-2.0 / third-party attributions. A toolbar or keyboard search
+request also reveals a hidden navigation column (or the compact navigation
+sheet) before selecting Search. Controls and search results have explicit
+accessibility labels, text is selectable, and animation honors Reduce Motion.
+Reader theme, font size, line width, line spacing, default highlight color, and
+PDF scale persist across launches.
 
 The Open Original control is capability honest. macOS can hand its saved local
 origin to Finder; iOS/iPadOS show the control only for explicit HTTP(S) origins.

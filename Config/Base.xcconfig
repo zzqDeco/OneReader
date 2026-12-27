@@ -1,0 +1,14 @@
+// Base cross-platform build configuration for OneReader.
+// Committed defaults keep open-source forks and secret-free CI builds green.
+// Paid Apple Developer Team overrides belong in the gitignored Config/Local.xcconfig.
+
+ONEREADER_IOS_BUNDLE_IDENTIFIER = io.github.zzqDeco.OneReader
+ONEREADER_IOS_DISPLAY_NAME = OneReader
+ONEREADER_IOS_PUBLIC_PDF_TEST = NO
+ONEREADER_CAPTURE_APP_GROUP = group.io.github.zzqDeco.OneReader.capture
+ONEREADER_CLOUDKIT_CONTAINER_ID = iCloud.io.github.zzqDeco.OneReader
+ONEREADER_CLOUDKIT_ENABLED = NO
+ONEREADER_MACOS_ENTITLEMENTS = Resources/OneReader.entitlements
+ONEREADER_IOS_ENTITLEMENTS = Resources/OneReader-iOS.entitlements
+
+#include? "Local.xcconfig"

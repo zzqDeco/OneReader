@@ -447,7 +447,7 @@ extension LibraryDatabase {
                        search_documents.adapter_id,
                        COALESCE(search_documents.title, '') AS title,
                        COALESCE(search_documents.body, '') AS body,
-                       snippet(search_document_fts, 5, '[', ']', ' … ', 24) AS context,
+                       snippet(search_document_fts, 5, char(30), char(31), ' … ', 24) AS context,
                        bm25(search_document_fts) AS score
                 FROM search_document_fts
                 JOIN search_documents
@@ -662,9 +662,33 @@ extension LibraryDatabase {
             ),
             fingerprint: AdapterUtilities.sha256(exact)
         )
+        let excerptLower = body.index(
+            range.lowerBound,
+            offsetBy: -90,
+            limitedBy: body.startIndex
+        ) ?? body.startIndex
+        let excerptUpper = body.index(
+            range.upperBound,
+            offsetBy: 90,
+            limitedBy: body.endIndex
+        ) ?? body.endIndex
+        let leading = String(body[excerptLower..<range.lowerBound])
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\u{001E}", with: "")
+            .replacingOccurrences(of: "\u{001F}", with: "")
+        let matched = String(body[range])
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\u{001E}", with: "")
+            .replacingOccurrences(of: "\u{001F}", with: "")
+        let trailing = String(body[range.upperBound..<excerptUpper])
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\u{001E}", with: "")
+            .replacingOccurrences(of: "\u{001F}", with: "")
+        let highlightedContext = "\(leading)\u{001E}\(matched)\u{001F}\(trailing)"
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return (
             locator,
-            AdapterUtilities.excerpt(from: body, matching: range),
+            highlightedContext,
             baseUTF16 + utf16Range.location
         )
     }

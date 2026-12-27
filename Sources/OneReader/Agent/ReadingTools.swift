@@ -310,7 +310,7 @@ final class ReadingToolHost: @unchecked Sendable {
                 query: query,
                 limit: min(arguments.limit ?? limits.maxSearchHits, limits.maxSearchHits)
             )
-            return try encode(hits)
+            return try encode(hits.map(\.sanitizedForAgent))
 
         case .resolveLocator:
             guard let locator = try decodeLocator(arguments.locatorJSON) else {

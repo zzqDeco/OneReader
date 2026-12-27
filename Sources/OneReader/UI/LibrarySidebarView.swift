@@ -44,12 +44,15 @@ struct LibrarySidebarView: View {
                 if !model.spaces.isEmpty {
                     Section("阅读空间") {
                         ForEach(model.spaces.filter { $0.organizationState != .archived }) { space in
+                            let isFavorite = model.isSpaceEffectivelyFavorite(space.id)
+                            let summary = model.spaceSourceSummary(for: space.id)
                             Button {
                                 model.openSpace(space.id)
                             } label: {
                                 SpaceSidebarRow(
                                     space: space,
-                                    sourceCount: model.sourceIDs(in: space.id).count,
+                                    isFavorite: isFavorite,
+                                    sourceSummary: summary,
                                     progress: model.progressFraction(for: space.id)
                                 )
                             }
@@ -61,7 +64,7 @@ struct LibrarySidebarView: View {
                                     : Color.clear
                             )
                             .contextMenu {
-                                Button(space.isFavorite ? "取消收藏" : "收藏") {
+                                Button(isFavorite ? "取消收藏" : "收藏") {
                                     model.toggleSpaceFavorite(space.id)
                                 }
                                 Button("重命名空间…") {
@@ -89,7 +92,6 @@ struct LibrarySidebarView: View {
             }
             .buttonStyle(.bordered)
             .padding(12)
-            .keyboardShortcut("o", modifiers: [.command])
             .accessibilityHint("打开统一来源导入器")
         }
         .navigationTitle("OneReader")
@@ -110,7 +112,7 @@ struct LibrarySidebarView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("OneReader")
                     .font(.headline)
-                Text("本机阅读资料库")
+                Text(brandSubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -120,6 +122,13 @@ struct LibrarySidebarView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var brandSubtitle: String {
+        if model.syncStatus.isEnabled && model.syncStatus.availability.isUsable {
+            return "iCloud 同步已开启"
+        }
+        return "本机优先 · 离线资料库"
+    }
+
     private func count(for collection: LibraryCollection) -> Int {
         switch collection {
         case .allSpaces: model.spaces.filter { $0.organizationState != .archived }.count
@@ -127,7 +136,9 @@ struct LibrarySidebarView: View {
         case .processing: model.activePendingImportCount + model.agentRuns.filter {
             $0.state == .queued || $0.state == .running
         }.count
-        case .favorites: model.spaces.filter { $0.isFavorite && $0.organizationState != .archived }.count
+        case .favorites: model.spaces.filter {
+            model.isSpaceEffectivelyFavorite($0.id) && $0.organizationState != .archived
+        }.count
         case .inbox: model.spaces.filter { $0.organizationState == .inbox }.count
             + model.captureJobs.filter { $0.phase != .ready && $0.sourceID == nil }.count
         case .reading: model.spaces.filter { $0.organizationState == .reading }.count
@@ -139,19 +150,20 @@ struct LibrarySidebarView: View {
 
 private struct SpaceSidebarRow: View {
     let space: ReadingSpace
-    let sourceCount: Int
+    let isFavorite: Bool
+    let sourceSummary: String
     let progress: Double
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: space.isFavorite ? "star.fill" : "book.closed")
-                .foregroundStyle(space.isFavorite ? ReaderTheme.orange : ReaderTheme.teal)
+            Image(systemName: isFavorite ? "star.fill" : "book.closed")
+                .foregroundStyle(isFavorite ? ReaderTheme.orange : ReaderTheme.teal)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 3) {
                 Text(space.title)
                     .lineLimit(1)
                 HStack(spacing: 6) {
-                    Text("\(sourceCount) 个来源")
+                    Text(sourceSummary)
                     if progress > 0 {
                         Text("·")
                         Text("\(Int(progress * 100))%")
@@ -165,6 +177,6 @@ private struct SpaceSidebarRow: View {
         .padding(.vertical, 3)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(space.title)，\(sourceCount) 个来源，进度 \(Int(progress * 100))%")
+        .accessibilityLabel("\(space.title)，\(sourceSummary)，进度 \(Int(progress * 100))%")
     }
 }

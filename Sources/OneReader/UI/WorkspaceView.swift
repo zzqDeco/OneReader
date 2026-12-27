@@ -182,9 +182,20 @@ struct WorkspaceView: View {
 #if DEBUG
         .fileDialogDefaultDirectory(model.importUITestDirectory)
 #endif
-        .sheet(isPresented: $isMobileNavigationPresented) {
+        .sheet(
+            isPresented: $isMobileNavigationPresented,
+            onDismiss: {
+                model.completeCompactInspectorDismissal()
+            }
+        ) {
             NavigationStack {
-                ReaderNavigationSidebar(showsLibraryBackButton: false)
+                ReaderNavigationSidebar(
+                    showsLibraryBackButton: false,
+                    onOpenProviderSettings: {
+                        model.deferProviderSettingsUntilCompactSheetDismisses()
+                        isMobileNavigationPresented = false
+                    }
+                )
                     .environmentObject(model)
                     .navigationTitle("阅读导航")
                     .toolbar {
@@ -343,6 +354,19 @@ struct WorkspaceView: View {
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
+        if model.isReadingWorkspaceOpen, !usesCompactReader, columnVisibility == .detailOnly {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    model.closeReadingWorkspace()
+                } label: {
+                    Label("返回资料库", systemImage: "chevron.left")
+                }
+                .help("返回资料库 (⇧⌘L)")
+                .accessibilityLabel("返回资料库")
+                .accessibilityIdentifier("reader-toolbar-back-to-library")
+            }
+        }
+
         ToolbarItemGroup(placement: .primaryAction) {
 #if os(iOS)
             if usesCompactReader, !model.isReadingWorkspaceOpen {
@@ -401,13 +425,14 @@ struct WorkspaceView: View {
             }
 
 #if os(iOS)
-            if !model.isReadingWorkspaceOpen {
+            if !model.isReadingWorkspaceOpen || !usesCompactReader {
                 Button {
                     model.isSettingsSheetPresented = true
                 } label: {
                     Label("设置", systemImage: "gearshape")
                 }
-                .help("阅读与模型设置")
+                .help("阅读、模型与同步设置")
+                .accessibilityIdentifier("workspace-settings-button")
             } else if usesCompactReader {
                 Menu {
                     Button("加入当前阅读空间", systemImage: "plus") {

@@ -85,6 +85,43 @@ extension LibraryDatabase {
     }
 
     @discardableResult
+    func deleteProviderProfile(id: String) throws -> String? {
+        try pool.write { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT keychain_reference, is_default FROM provider_profiles WHERE id = ?",
+                arguments: [id]
+            ) else {
+                return nil
+            }
+            let keychainReference: String? = row["keychain_reference"]
+            let wasDefault: Bool = row["is_default"]
+            try db.execute(
+                sql: "DELETE FROM provider_profiles WHERE id = ?",
+                arguments: [id]
+            )
+            if wasDefault {
+                if let replacementID = try String.fetchOne(
+                    db,
+                    sql: """
+                        SELECT id FROM provider_profiles
+                        WHERE provider_kind != 'ollama'
+                        ORDER BY updated_at DESC, id ASC
+                        LIMIT 1
+                        """
+                ) {
+                    try db.execute(
+                        sql: "UPDATE provider_profiles SET is_default = 1 WHERE id = ?",
+                        arguments: [replacementID]
+                    )
+                }
+            }
+            try Self.invalidateRunsWithStaleProviderBinding(db)
+            return keychainReference
+        }
+    }
+
+    @discardableResult
     func recordProviderConnectionTest(_ result: ProviderConnectionTest) throws -> Bool {
         let capabilities = try AgentPersistenceCoder.encoder.encode(
             result.capabilities.map(\.rawValue).sorted()

@@ -145,6 +145,52 @@ struct ApplicationSupportLayout: Sendable {
         _ = try relativePath(for: candidate)
         return candidate
     }
+
+    func computeStorageSummary(fileManager: FileManager = .default) -> LibraryStorageSummary {
+        let managedBytes = Self.directorySize(at: sourcesURL, fileManager: fileManager)
+            + Self.directorySize(at: snapshotsURL, fileManager: fileManager)
+        let derivedBytes = Self.directorySize(at: derivedURL, fileManager: fileManager)
+            + Self.directorySize(at: artifactsURL, fileManager: fileManager)
+        let databaseBytes = Self.fileByteCount(at: databaseURL, fileManager: fileManager)
+            + Self.fileByteCount(at: URL(fileURLWithPath: databaseURL.path + "-wal"), fileManager: fileManager)
+            + Self.fileByteCount(at: URL(fileURLWithPath: databaseURL.path + "-shm"), fileManager: fileManager)
+        return LibraryStorageSummary(
+            managedBytes: managedBytes,
+            derivedBytes: derivedBytes,
+            databaseBytes: databaseBytes
+        )
+    }
+
+    private static func fileByteCount(at url: URL, fileManager: FileManager) -> Int64 {
+        guard fileManager.fileExists(atPath: url.path) else { return 0 }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey])
+        return Int64(values?.totalFileAllocatedSize ?? values?.fileSize ?? 0)
+    }
+
+    private static func directorySize(at url: URL, fileManager: FileManager) -> Int64 {
+        guard fileManager.fileExists(atPath: url.path),
+              let enumerator = fileManager.enumerator(
+                  at: url,
+                  includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .totalFileAllocatedSizeKey],
+                  options: [.skipsHiddenFiles]
+              ) else { return 0 }
+        var total: Int64 = 0
+        for case let entry as URL in enumerator {
+            guard let values = try? entry.resourceValues(
+                forKeys: [.isRegularFileKey, .fileSizeKey, .totalFileAllocatedSizeKey]
+            ), values.isRegularFile == true else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+}
+
+struct LibraryStorageSummary: Equatable, Sendable {
+    var managedBytes: Int64 = 0
+    var derivedBytes: Int64 = 0
+    var databaseBytes: Int64 = 0
+
+    var totalBytes: Int64 { managedBytes + derivedBytes + databaseBytes }
 }
 
 enum LibraryStorageError: LocalizedError, Equatable {

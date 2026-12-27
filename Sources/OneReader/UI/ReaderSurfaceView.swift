@@ -872,6 +872,38 @@ struct ReaderAppearancePanel: View {
                 }
             }
 
+            Section("默认高亮颜色") {
+                HStack(spacing: 10) {
+                    ForEach(HighlightColor.allCases) { color in
+                        let isSelected = model.preferences.defaultHighlightColor == color
+                        Button {
+                            model.preferences.defaultHighlightColor = color
+                        } label: {
+                            Circle()
+                                .fill(InlineHighlightSupport.swatchColor(for: color))
+                                .frame(width: 20, height: 20)
+                                .overlay {
+                                    if isSelected {
+                                        Circle()
+                                            .strokeBorder(Color.primary.opacity(0.8), lineWidth: 2)
+                                            .padding(-3)
+                                    }
+                                }
+                                .frame(minWidth: 28, minHeight: 28)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(color.title)设为默认高亮颜色")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .help(color.title)
+                    }
+                    Spacer()
+                    Text(model.preferences.defaultHighlightColor.title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if model.isBilingualReadingAvailable {
                 Section {
                     Button {
@@ -885,6 +917,14 @@ struct ReaderAppearancePanel: View {
                     }
                     .disabled(!model.canTranslateCurrentPresentation)
                 }
+            }
+
+            Section {
+                Button("恢复默认阅读排版") {
+                    model.preferences = ReaderPreferences()
+                }
+                .disabled(model.preferences == ReaderPreferences())
+                .accessibilityIdentifier("appearance-reset-defaults")
             }
         }
         .formStyle(.grouped)

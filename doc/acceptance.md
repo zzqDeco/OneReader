@@ -24,7 +24,7 @@ model secret.
 ## v0.6.1 integrated macOS & physical iPhone acceptance
 
 On 2026-12-21, trunk `main` (carrying Waves 1–6 PRs `#43`–`#48`, Schema v17
-`v17-drop-redundant-observation-source-index`, native `URLSession` Agent driver
+`v17-index-hygiene-and-notes-fts`, native `URLSession` Agent driver
 with 5-pin dependency lock and Ollama removal, unified `UI/Surfaces/`,
 paragraph-level Bilingual Reading closing Issue `#25`, and the SwiftUI 26
 `GraphHost.invalidate()` dismantle-exclusivity fix superseding unpublished

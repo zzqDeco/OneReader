@@ -133,16 +133,40 @@ Provider protocol, or Agent tool would violate the shared-product contract.
   networking exception. File access comes from the document picker; ordinary
   client networking follows the platform sandbox and HTTPS-only remote Provider
   policy.
-- Provider secrets remain in the device Keychain. Source bytes leave a device
-  only after the existing endpoint-bound Provider disclosure.
+- Provider secrets remain in the device Keychain (preferring the entitlements-backed
+  Data Protection Keychain on signed macOS builds with automatic legacy migration
+  and safe fallback for ad-hoc/test processes). Source bytes leave a device only
+  after the existing endpoint-bound Provider disclosure.
+- `Resources/PrivacyInfo.xcprivacy` is bundled into `OneReader-macOS`,
+  `OneReader-iOS`, and `OneReader-Share`, declaring `NSPrivacyTracking = false`
+  and Required Reason API categories (`E174.1` disk space, `C617.1` container
+  file timestamps, and `CA92.1` app UserDefaults). Both `Info.plist` and
+  `Info-iOS.plist` declare `ITSAppUsesNonExemptEncryption = false` and
+  `LSApplicationCategoryType = public.app-category.productivity`.
 
 ## Build and validation
 
+Signing defaults live in checked-in `Config/Base.xcconfig`, which optionally
+includes gitignored `Config/Local.xcconfig` (`#include? "Local.xcconfig"`). Run
+`scripts/setup-local-signing.sh` to activate a paid Apple Developer Team,
+CloudKit, and App Group locally without committing Team IDs or credentials.
 Run `scripts/generate-xcode-project.sh` after changing `project.yml`, then commit
 the regenerated project and plists together. `scripts/check-xcode-project.sh`
-recreates the project in a temporary same-named root and rejects drift.
-`scripts/check-apple-platform-metadata.py` verifies platform declarations,
-bundle/version metadata, and every icon slot.
+recreates the project in a temporary same-named root (excluding `Local.xcconfig`)
+and rejects drift. `scripts/check-apple-platform-metadata.py` verifies platform
+declarations, bundle/version/compliance metadata, `PrivacyInfo.xcprivacy`, and
+every icon slot.
+
+`scripts/package-app.sh` compiles `Assets.xcassets -> Assets.car`, bundles
+`PrivacyInfo.xcprivacy`, enables Hardened Runtime (`--options runtime`), and
+supports both `ONEREADER_SIGNING_MODE=adhoc` (default for secret-free validation)
+and `ONEREADER_SIGNING_MODE=developer-id` (with optional embedded macOS
+`.provisionprofile` and Production CloudKit entitlements).
+`scripts/export-appstore.sh` archives and exports `OneReader-iOS` or
+`OneReader-macOS` for TestFlight and App Store Connect using
+`Config/ExportOptions-AppStore.plist`. `scripts/test-ios-device.sh` runs both
+`OneReader-iOSLayoutTests` and `OneReader-iOSUITests` against an isolated
+acceptance Bundle ID and App Group on a connected paid-team device.
 
 `scripts/build-ios-simulator.sh` defaults to an unsigned universal iPhone/iPad
 Simulator build with dependency versions constrained by `Package.resolved`.

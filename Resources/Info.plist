@@ -33,6 +33,8 @@
 	<string>OneReader</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.zzqDeco.OneReader</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -56,10 +58,16 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>11</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.1</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 OneReader Contributors. Licensed under Apache-2.0.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>OneReaderCloudKitContainerID</key>

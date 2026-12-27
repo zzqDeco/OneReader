@@ -75,6 +75,11 @@ def main() -> int:
 
     add_equal(errors, "macOS minimum version", mac_info.get("LSMinimumSystemVersion"), "26.1")
     add_equal(errors, "macOS icon", mac_info.get("CFBundleIconFile"), "AppIcon")
+    add_equal(errors, "macOS icon name", mac_info.get("CFBundleIconName"), "AppIcon")
+    add_equal(errors, "macOS export encryption compliance", mac_info.get("ITSAppUsesNonExemptEncryption"), False)
+    add_equal(errors, "macOS app category", mac_info.get("LSApplicationCategoryType"), "public.app-category.productivity")
+    add_equal(errors, "iOS export encryption compliance", ios_info.get("ITSAppUsesNonExemptEncryption"), False)
+    add_equal(errors, "iOS app category", ios_info.get("LSApplicationCategoryType"), "public.app-category.productivity")
     add_equal(errors, "iOS device requirement", ios_info.get("LSRequiresIPhoneOS"), True)
     add_equal(
         errors,
@@ -86,13 +91,49 @@ def main() -> int:
         errors.append("iPad orientations are missing")
 
     package = (ROOT / "Package.swift").read_text(encoding="utf-8")
+    base_xcconfig_path = ROOT / "Config/Base.xcconfig"
+    if not base_xcconfig_path.is_file():
+        errors.append("Config/Base.xcconfig is missing")
+        base_xcconfig = ""
+    else:
+        base_xcconfig = base_xcconfig_path.read_text(encoding="utf-8")
     for expected in (
-        f"ONEREADER_IOS_BUNDLE_IDENTIFIER: {BUNDLE_ID}",
-        "ONEREADER_IOS_DISPLAY_NAME: OneReader",
+        f"ONEREADER_IOS_BUNDLE_IDENTIFIER = {BUNDLE_ID}",
+        "ONEREADER_IOS_DISPLAY_NAME = OneReader",
+        "ONEREADER_CLOUDKIT_CONTAINER_ID = iCloud.io.github.zzqDeco.OneReader",
+        "ONEREADER_CAPTURE_APP_GROUP = group.io.github.zzqDeco.OneReader.capture",
+        '#include? "Local.xcconfig"',
+    ):
+        if expected not in base_xcconfig:
+            errors.append(f"Config/Base.xcconfig is missing default setting {expected}")
+    for expected in (
+        "Debug: Config/Base.xcconfig",
+        "Release: Config/Base.xcconfig",
         "PRODUCT_BUNDLE_IDENTIFIER: $(ONEREADER_IOS_BUNDLE_IDENTIFIER)",
     ):
         if expected not in project:
             errors.append(f"project.yml is missing default identity setting {expected}")
+    privacy_path = ROOT / "Resources/PrivacyInfo.xcprivacy"
+    if not privacy_path.is_file():
+        errors.append("Resources/PrivacyInfo.xcprivacy is missing")
+    else:
+        privacy = plistlib.loads(privacy_path.read_bytes())
+        add_equal(errors, "PrivacyInfo NSPrivacyTracking", privacy.get("NSPrivacyTracking"), False)
+        api_types = privacy.get("NSPrivacyAccessedAPITypes", [])
+        reasons_by_category = {
+            entry.get("NSPrivacyAccessedAPIType"): set(entry.get("NSPrivacyAccessedAPITypeReasons", []))
+            for entry in api_types
+            if isinstance(entry, dict)
+        }
+        for category, reason in (
+            ("NSPrivacyAccessedAPICategoryDiskSpace", "E174.1"),
+            ("NSPrivacyAccessedAPICategoryFileTimestamp", "C617.1"),
+            ("NSPrivacyAccessedAPICategoryUserDefaults", "CA92.1"),
+        ):
+            if reason not in reasons_by_category.get(category, set()):
+                errors.append(f"PrivacyInfo.xcprivacy missing {category} reason {reason}")
+    if project.count("Resources/PrivacyInfo.xcprivacy") < 3:
+        errors.append("project.yml must bundle Resources/PrivacyInfo.xcprivacy into macOS, iOS, and Share targets")
     add_equal(errors, "iOS Documents sharing", ios_info.get("UIFileSharingEnabled"), True)
     add_equal(errors, "iPhone ProMotion opt-in", ios_info.get("CADisableMinimumFrameDurationOnPhone"), True)
     for expected in (
