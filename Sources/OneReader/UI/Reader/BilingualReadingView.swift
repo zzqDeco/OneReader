@@ -2,6 +2,7 @@ import SwiftUI
 
 struct BilingualReadingView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: BilingualReadingModel
 #if os(macOS)
     @Environment(\.openSettings) private var openSettings
@@ -221,13 +222,13 @@ struct BilingualReadingView: View {
                 }
             }
         }
-        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackgroundColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.separator.opacity(0.32), lineWidth: 0.5)
-        }
+        .readerCard(
+            tone: .custom(cardBackgroundColor),
+            radius: DS.Radius.cover,
+            padding: DS.Space.sm,
+            borderOpacity: DS.Border.standardOpacity
+        )
         .accessibilityElement(children: .contain)
     }
 
@@ -334,39 +335,29 @@ struct BilingualReadingView: View {
     }
 
     private var proseFont: Font {
-        let design: Font.Design
-        switch model.preferences.fontFamily {
-        case .serif: design = .serif
-        case .sansSerif: design = .default
-        case .monospaced: design = .monospaced
-        }
-        return .system(size: model.preferences.fontSize, design: design)
+        DS.Typography.Prose.swiftUIFont(
+            family: model.preferences.fontFamily,
+            size: model.preferences.fontSize
+        )
     }
 
     private var forcedColorScheme: ColorScheme? {
-        switch model.preferences.theme {
-        case .system: nil
-        case .paper, .sepia: .light
-        case .dark: .dark
-        }
+        DS.Color.CanvasPalette.preferredColorScheme(for: model.preferences.theme)
+    }
+
+    private var canvasPalette: ReaderCanvasPalette {
+        DS.Color.CanvasPalette.forPreferences(
+            model.preferences.theme,
+            environmentScheme: colorScheme
+        )
     }
 
     private var contentBackgroundColor: Color {
-        switch model.preferences.theme {
-        case .system: ReaderTheme.paper
-        case .paper: Color(red: 0.985, green: 0.976, blue: 0.940)
-        case .sepia: ReaderTheme.sepiaPaper
-        case .dark: Color(red: 0.086, green: 0.090, blue: 0.094)
-        }
+        canvasPalette.background.swiftUIColor
     }
 
     private var cardBackgroundColor: Color {
-        switch model.preferences.theme {
-        case .system: ReaderTheme.raised
-        case .paper: Color.white.opacity(0.78)
-        case .sepia: Color(red: 0.985, green: 0.968, blue: 0.922)
-        case .dark: Color(red: 0.132, green: 0.137, blue: 0.145)
-        }
+        canvasPalette.elevatedCard.swiftUIColor
     }
 
     private func openProviderSettings() {

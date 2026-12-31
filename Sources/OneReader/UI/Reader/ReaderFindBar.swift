@@ -32,10 +32,10 @@ struct ReaderFindBar: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(ReaderTheme.window, in: RoundedRectangle(cornerRadius: 8))
+            .background(DS.Color.Chrome.window, in: DS.Radius.shape(DS.Radius.compact))
             .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(.separator.opacity(0.6), lineWidth: 0.5)
+                DS.Radius.shape(DS.Radius.compact)
+                    .strokeBorder(.separator.opacity(DS.Border.emphasizedOpacity), lineWidth: DS.Border.hairline)
             }
 
             Group {

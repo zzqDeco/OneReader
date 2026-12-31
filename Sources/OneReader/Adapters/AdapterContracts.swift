@@ -105,17 +105,6 @@ struct ContentNode: Identifiable, Codable, Hashable, Sendable {
     let isReadable: Bool
 }
 
-enum SearchSnippetMarkers {
-    static let matchStart = "\u{001E}"
-    static let matchEnd = "\u{001F}"
-
-    static func strip(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: matchStart, with: "")
-            .replacingOccurrences(of: matchEnd, with: "")
-    }
-}
-
 struct ContentSearchHit: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let sourceID: String

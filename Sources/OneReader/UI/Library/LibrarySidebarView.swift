@@ -99,12 +99,12 @@ struct LibrarySidebarView: View {
     }
 
     private var brandHeader: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: DS.Space.sm) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(ReaderTheme.accentMuted)
+                DS.Radius.shape(DS.Radius.compact)
+                    .fill(DS.Color.Chrome.brandMuted)
                 Image(systemName: "books.vertical.fill")
-                    .foregroundStyle(ReaderTheme.accent)
+                    .foregroundStyle(DS.Color.Chrome.brand)
                     .font(.body.weight(.semibold))
             }
             .frame(width: 32, height: 32)

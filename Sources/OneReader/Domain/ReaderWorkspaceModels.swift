@@ -669,3 +669,16 @@ struct PDFZoomRequest: Identifiable, Sendable {
     let id = UUID()
     let action: PDFZoomAction
 }
+
+/// Non-printable ASCII record/unit separators used to mark FTS5 search hits
+/// without conflicting with literal brackets (`[1]`, `items[0]`) in source prose.
+enum SearchSnippetMarkers {
+    static let matchStart = "\u{001E}"
+    static let matchEnd = "\u{001F}"
+
+    static func strip(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: matchStart, with: "")
+            .replacingOccurrences(of: matchEnd, with: "")
+    }
+}

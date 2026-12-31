@@ -390,6 +390,7 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
         textView.isApplyingAnchor = true
         textView.pendingAnchor = { textView in
             guard textView.anchorSignature == anchorSignature else { return }
+            defer { textView.isApplyingAnchor = false }
             if locator.payload["positionKind"] == "textViewport",
                let offset = Double(locator.payload["textViewportOffsetY"] ?? ""), offset.isFinite,
                abs(offset) < 1_000_000, targetRange.location < value.length,
@@ -408,10 +409,6 @@ struct NativeSelectableTextPresentation: NSViewRepresentable {
             } else {
                 textView.setSelectedRange(targetRange)
                 if targetRange.location > 0 || targetRange.length > 0 { textView.scrollRangeToVisible(targetRange) }
-            }
-            DispatchQueue.main.async {
-                guard textView.anchorSignature == anchorSignature else { return }
-                textView.isApplyingAnchor = false
             }
         }
         textView.schedulePendingAnchor()

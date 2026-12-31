@@ -141,9 +141,7 @@ struct CaptureInboxSection: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(16)
-        .background(ReaderTheme.raised, in: RoundedRectangle(cornerRadius: ReaderTheme.panelRadius))
-        .overlay { RoundedRectangle(cornerRadius: ReaderTheme.panelRadius).stroke(.separator.opacity(0.4), lineWidth: 0.5) }
+        .readerCard()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("capture-job-\(job.id)")
     }

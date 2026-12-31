@@ -81,9 +81,7 @@ struct ImportSourceSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(15)
-                .background(ReaderTheme.raised, in: RoundedRectangle(cornerRadius: ReaderTheme.panelRadius))
-                .overlay { RoundedRectangle(cornerRadius: ReaderTheme.panelRadius).stroke(.separator.opacity(0.4), lineWidth: 0.5) }
+                .readerCard(padding: DS.Space.md)
 
                 Divider()
 
@@ -207,10 +205,8 @@ private struct ImportOptionCard: View {
                 }
                 Spacer()
             }
-            .padding(15)
             .frame(maxWidth: .infinity, minHeight: 86)
-            .background(ReaderTheme.raised, in: RoundedRectangle(cornerRadius: ReaderTheme.panelRadius))
-            .overlay { RoundedRectangle(cornerRadius: ReaderTheme.panelRadius).strokeBorder(.separator.opacity(0.4), lineWidth: 0.5) }
+            .readerCard(padding: DS.Space.md, clipHitShape: true)
         }
         .buttonStyle(.plain)
     }

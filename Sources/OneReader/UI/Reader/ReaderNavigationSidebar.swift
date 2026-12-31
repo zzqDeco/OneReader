@@ -300,8 +300,7 @@ struct ReaderNavigationSidebar: View {
                         description: Text("基础目录与阅读不受影响。配置模型后可基于真实证据生成冻结路线。")
                     )
                     readingIntentControls
-                        .padding(12)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 11))
+                        .readerCard(tone: .regularMaterial, radius: DS.Radius.card, padding: DS.Space.sm, borderOpacity: nil)
                 }
                 .padding(16)
             }

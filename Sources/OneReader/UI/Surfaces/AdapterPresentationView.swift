@@ -167,11 +167,7 @@ struct AdapterPresentationView: View {
     }
 
     private var preferredColorScheme: ColorScheme? {
-        switch preferences.theme {
-        case .system: nil
-        case .paper, .sepia: .light
-        case .dark: .dark
-        }
+        DS.Color.CanvasPalette.preferredColorScheme(for: preferences.theme)
     }
 
     private var resolvedColorScheme: ColorScheme {
@@ -179,12 +175,7 @@ struct AdapterPresentationView: View {
     }
 
     private var backgroundColor: Color {
-        switch preferences.theme {
-        case .system: ReaderTheme.paper
-        case .paper: Color(red: 0.985, green: 0.976, blue: 0.940)
-        case .sepia: ReaderTheme.sepiaPaper
-        case .dark: Color(red: 0.086, green: 0.090, blue: 0.094)
-        }
+        DS.Color.CanvasPalette.surfaceBackground(for: preferences.theme)
     }
 
     private func unavailable(_ message: String) -> some View {

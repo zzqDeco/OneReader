@@ -9,8 +9,6 @@ import Foundation
 import PDFKit
 import SwiftUI
 
-typealias EditorialPalette = ReaderTheme
-
 extension NSAttributedString.Key {
     static let oneReaderHighlightAnnotationID = NSAttributedString.Key(
         "com.onereader.highlight.annotation-id"
@@ -59,43 +57,19 @@ enum InlineHighlightSupport {
     }
 
     static func swatchColor(for color: HighlightColor) -> Color {
-        switch color {
-        case .amber: Color(red: 0.92, green: 0.72, blue: 0.22)
-        case .sage: Color(red: 0.42, green: 0.72, blue: 0.52)
-        case .sky: Color(red: 0.36, green: 0.66, blue: 0.92)
-        case .rose: Color(red: 0.90, green: 0.46, blue: 0.52)
-        case .violet: Color(red: 0.66, green: 0.50, blue: 0.88)
-        }
+        DS.Color.Highlight.swatch(for: color)
     }
 
     static func nativeColor(for color: HighlightColor) -> PlatformHighlightColor {
-        platformColor(for: color, alpha: 0.28)
+        DS.Color.Highlight.nativeTextColor(for: color)
     }
 
     static func pdfColor(for color: HighlightColor) -> PlatformHighlightColor {
-        platformColor(for: color, alpha: 0.35)
+        DS.Color.Highlight.pdfAnnotationColor(for: color)
     }
 
     static func webCSSBackground(for color: HighlightColor) -> String {
-        switch color {
-        case .amber: "rgba(245, 196, 66, 0.36)"
-        case .sage: "rgba(116, 192, 140, 0.34)"
-        case .sky: "rgba(96, 174, 240, 0.34)"
-        case .rose: "rgba(236, 126, 142, 0.34)"
-        case .violet: "rgba(176, 138, 228, 0.34)"
-        }
-    }
-
-    private static func platformColor(for color: HighlightColor, alpha: CGFloat) -> PlatformHighlightColor {
-        let base: PlatformHighlightColor
-        switch color {
-        case .amber: base = .systemYellow
-        case .sage: base = .systemGreen
-        case .sky: base = .systemBlue
-        case .rose: base = .systemPink
-        case .violet: base = .systemPurple
-        }
-        return base.withAlphaComponent(alpha)
+        DS.Color.Highlight.webCSSBackground(for: color)
     }
 
     static func highlightsSignature(
