@@ -28,6 +28,14 @@ The primary workspace contains:
 The Agent never replaces the reading surface and basic reading never waits for
 a Provider.
 
+All workspace views consume the decoupled visual design system under
+`Sources/OneReader/Design/Tokens/` (`DS.Color`, `DS.Space`, `DS.Radius`,
+`DS.Border`, `DS.Metrics`, `DS.Typography`) and zero-`AppModel` primitives under
+`Sources/OneReader/Design/Components/`, with feature views split cleanly across
+`UI/Workspace/`, `UI/Library/`, `UI/Reader/`, `UI/Inspector/`, `UI/Notes/`,
+`UI/Settings/`, and `UI/Surfaces/`. See
+[Design System](../design-system/onereader/MASTER.md).
+
 The Library also provides a native [notes center](notes-center.md) for global
 Annotation search, tags, safe edits/deletions and static Markdown exports. It
 shares the Inspector's original Annotation IDs and resolves the original

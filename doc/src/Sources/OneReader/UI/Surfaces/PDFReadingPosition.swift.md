@@ -1,4 +1,4 @@
-# `Sources/OneReader/UI/PDFReadingPosition.swift`
+# `Sources/OneReader/UI/Surfaces/PDFReadingPosition.swift`
 
 Owns shared PDFKit viewport capture for AppKit and UIKit. The native scroll view
 retains its own delegate and gesture recognizers. Offset/bounds notifications

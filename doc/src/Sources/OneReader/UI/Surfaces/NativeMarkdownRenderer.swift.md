@@ -1,4 +1,4 @@
-# `Sources/OneReader/UI/NativeMarkdownRenderer.swift`
+# `Sources/OneReader/UI/Surfaces/NativeMarkdownRenderer.swift`
 
 Converts the pinned `swift-markdown` AST into a selectable
 `NSAttributedString` for native reading. It handles headings, paragraphs,

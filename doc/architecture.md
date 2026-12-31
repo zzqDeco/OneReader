@@ -228,10 +228,15 @@ imported Source cannot race a second index job and leave Processing stuck.
 
 Native PDFKit, selectable Markdown/text/code, controlled WebKit, native OCR
 image, and Quick Look presentations share one cross-platform routing layer in
-`UI/AdapterPresentationView.swift` backed by unified surface bridges under
-`UI/Surfaces/` (`WebPresentationSurface`, `PDFPresentationSurface`,
+`UI/Surfaces/AdapterPresentationView.swift` backed by unified surface bridges
+under `UI/Surfaces/` (`WebPresentationSurface`, `PDFPresentationSurface`,
 `TextPresentationSurface`, `ImagePresentationSurface`, and
-`QuickLookPresentationSurface`). Search results, annotations,
+`QuickLookPresentationSurface`). Visual styling is decoupled under
+`Sources/OneReader/Design/Tokens/` (`DS` single-source color, layout, and
+typography tokens driving SwiftUI, AppKit/UIKit, and WebKit CSS) and
+`Sources/OneReader/Design/Components/` (zero-`AppModel` primitives), while
+feature views are partitioned across `UI/Workspace/`, `UI/Library/`,
+`UI/Reader/`, `UI/Inspector/`, `UI/Notes/`, `UI/Settings/`, and `UI/Surfaces/`. Search results, annotations,
 history, source positions, ReadingUnits, and frozen plan steps retain their
 snapshot-bound Locators. Presentation-specific callbacks normalize into one
 host-owned position update containing Locator, granularity, optional fraction,

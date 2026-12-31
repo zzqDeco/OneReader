@@ -17,6 +17,7 @@ delivered work. Stable behavior belongs in [doc/](../doc/README.md).
 
 | Document | Purpose | Status |
 | --- | --- | --- |
+| [Visual design system decoupling](visual-design-system.plan.md) | Four-layer visual design system (`Design/Tokens/`, `Design/Components/`, 7 `UI/` feature directories) with three-target color parity and static boundary tests | Delivered |
 | [Commercial distribution and release UI polish](commercial-distribution-and-polish.plan.md) | Zero-leak paid Apple Developer signing layer, PrivacyInfo & store compliance, dual-mode notarized DMG & TestFlight export, Data Protection Keychain, and release-grade UI/UX polish | Delivered |
 | [v0.6.1 release](release-v0.6.1.plan.md) | Version 0.6.1 (11) milestone release across Waves 1–6 (#43–#48), SwiftUI 26 dismantle exclusivity fix, physical iPhone acceptance, and immutable `release/v0.6.1` publication | Delivered |
 | [v0.6.0 release](release-v0.6.0.plan.md) | Unpublished `0.6.0 (10)` candidate halted in hosted iOS Simulator Release validation before tagging; superseded by `v0.6.1 (11)` | Superseded |

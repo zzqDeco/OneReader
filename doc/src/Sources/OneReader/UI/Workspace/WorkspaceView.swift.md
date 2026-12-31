@@ -1,4 +1,4 @@
-# `Sources/OneReader/UI/WorkspaceView.swift`
+# `Sources/OneReader/UI/Workspace/WorkspaceView.swift`
 
 Owns the Library-first Apple-platform composition, generic import surfaces,
 toolbar actions, removal/large-import confirmations, and drag/drop.
@@ -39,7 +39,7 @@ is actually reading.
 
 The visual-refinement branch uses a 240-point ideal reading-navigation column
 and quieter drawer elevation. Named navigation/Inspector tabs and adaptive
-notes/import/OCR action groups use [shared chrome](ReaderChrome.swift.md), but
+notes/import/OCR action groups use the [shared design system](../../Design/DesignSystem.md), but
 the root still accepts only the host's available tabs. No visual policy may
 re-enable a deferred feature, change a modal handoff, or replace native reader
 gesture/position capture.

@@ -9,7 +9,33 @@
 
 **Framework:** SwiftUI with narrow AppKit/UIKit/PDFKit bridges
 
-**Updated:** 2026-10-14
+**Updated:** 2026-12-31
+
+## Implementation architecture
+
+OneReader enforces a strict four-layer unidirectional UI architecture verified
+automatically by `DesignSystemTokensAndBoundaryTests`:
+
+1. `Sources/OneReader/Domain/`: pure value preference enums (`ReaderThemePreference`,
+   `HighlightColor`, `ReaderFontFamily`) and `SearchSnippetMarkers`.
+2. `Sources/OneReader/Design/Tokens/` (`DS` namespace + backward-compatible
+   `ReaderTheme` / `ReaderChromeMetrics` facades): single-source 8-bit sRGB
+   `RGBAColorSpec` / `AdaptiveColorSpec` tokens (`DS.Color.Chrome`,
+   `DS.Color.CanvasPalette`, `DS.Color.Highlight`, `DS.Color.BookSpine`) that
+   deterministically derive SwiftUI `Color`, native `NSColor`/`UIColor`, and
+   WebKit CSS `#RRGGBB` / `rgba(...)`, alongside `DS.Space`, continuous squircle
+   `DS.Radius`, `DS.Border`, `DS.Metrics`, and `DS.Typography`.
+3. `Sources/OneReader/Design/Components/`: pure value-driven SwiftUI primitives
+   with zero `AppModel`, persistence, agent, or rendering-framework coupling
+   (`ReaderCard`, `.readerCard(...)`, `.readerFloatingBar()`, `ReaderNoticeBanner`,
+   `ReaderStatusBadge`, `ReaderPillBadge`, `HighlightSwatchPicker`,
+   `ReaderSectionHeading`, `ReaderPanelHeading`, `EditorialCover`,
+   `LibraryContinuationLabel`, `ReaderAdaptiveActions`, `ReaderSurfaceCompactBar`,
+   `ReaderSurfacePDFZoomControls`, `ReaderStatePlaceholder`, `SearchSnippetText`).
+4. `Sources/OneReader/UI/`: seven feature directories (`Workspace/`, `Library/`,
+   `Reader/`, `Inspector/`, `Notes/`, `Settings/`, `Surfaces/`) that bind state
+   and compose `Design/Components/` with zero hardcoded RGB/Hex colors or raw
+   `RoundedRectangle(cornerRadius:)` calls.
 
 ## Product character
 
@@ -23,16 +49,19 @@ Reading content is always more prominent than Agent Activity or chat.
 Use semantic platform colors before fixed RGB values so light mode, dark mode,
 increased contrast, and native materials remain correct.
 
-| Role | SwiftUI token | Use |
+| Role | Design token (`DS` / facade) | Use |
 | --- | --- | --- |
-| App/background | `ReaderTheme.window` | Primary surfaces |
-| Reading surface | `ReaderTheme.paper` | Reader canvas |
+| App/background | `DS.Color.Chrome.window` (`ReaderTheme.window`) | Primary chrome surfaces |
+| Grouped backdrop | `DS.Color.Chrome.grouped` (`ReaderTheme.grouped`) | Library & Notes canvas |
+| Raised card | `DS.Color.Chrome.raised` (`ReaderTheme.raised`) | Actionable cards & headers |
+| Reading canvas | `DS.Color.CanvasPalette` (`.system`, `.paper`, `.sepia`, `.dark`) | Shared across SwiftUI, TextKit, WebKit & Bilingual |
+| Inline highlights | `DS.Color.Highlight` (5 colors) | Shared across swatch pickers, TextKit, PDFKit & WebKit |
 | Primary text | `.primary` | Titles and body |
 | Secondary text | `.secondary` | Metadata and hints |
-| Selection/focus | `.tint` with teal accent | Current source, unit, and controls |
-| Completion | `.green` | Completed units only |
-| Warning/action | `.orange` | Stale evidence and exceptional actions |
-| Separator | semantic platform separator | Structural boundaries |
+| Selection/focus | `DS.Color.Chrome.brand` (`ReaderTheme.accent`) | Current source, unit, search hits, and controls |
+| Completion | `DS.Color.Chrome.completed` (`.green`) | Completed units only |
+| Warning/action | `DS.Color.Chrome.warning` (`ReaderTheme.highlight`) | Stale evidence and exceptional actions |
+| Separator | `DS.Border.hairline` (`0.5 pt`) with semantic separator | Structural boundaries |
 
 The app accent is a restrained teal. Orange is semantic, not decorative. Never
 place body text directly on a saturated accent.

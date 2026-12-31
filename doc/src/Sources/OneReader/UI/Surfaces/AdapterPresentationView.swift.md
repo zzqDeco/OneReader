@@ -1,4 +1,4 @@
-# `Sources/OneReader/UI/AdapterPresentationView.swift`
+# `Sources/OneReader/UI/Surfaces/AdapterPresentationView.swift`
 
 Owns platform-neutral presentation-surface registration (`PresentationRegistry`),
 viewport sizing helpers (`ReaderViewportSizing`), shared PDF geometry parsing
@@ -6,7 +6,7 @@ viewport sizing helpers (`ReaderViewportSizing`), shared PDF geometry parsing
 The native platform bridges live under `Sources/OneReader/UI/Surfaces/`
 (`WebPresentationSurface`, `PDFPresentationSurface`, `TextPresentationSurface`,
 `ImagePresentationSurface`, and `QuickLookPresentationSurface`); see
-[Presentation surfaces](Surfaces/PresentationSurfaces.swift.md).
+[Presentation surfaces](PresentationSurfaces.swift.md).
 
 WebKit is non-persistent and has JavaScript disabled. Managed resources are
 served through a read-only custom scheme rooted at one snapshot directory;

@@ -1,4 +1,4 @@
-# `Sources/OneReader/UI/PDFZoomController+iOS.swift`
+# `Sources/OneReader/UI/Surfaces/PDFZoomController.swift`
 
 Owns iOS PDF scale updates without taking native pinch-gesture ownership.
 Fit width derives from the current PDF page's displayed width, rotation, page
