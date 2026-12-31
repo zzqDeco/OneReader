@@ -17,11 +17,11 @@
   the prior stored job before moving draft pages without re-stamping them.
 - `Persistence/LibraryDatabase.swift`: transactional active-OCR comparison guards plan
   activation and index begin/stage/publish; startup removes stale active pointers only.
-- `UI/NativePDFSelectionAnchor.swift`: native PDFKit selections always use a native PDF
+- `UI/Surfaces/NativePDFSelectionAnchor.swift`: native PDFKit selections always use a native PDF
   locator, preserving source/path identity while removing OCR and viewport/text offsets.
-- `UI/OCRReaderControls.swift`: local recognition scope, progress, retry, version selection
+- `UI/Reader/OCRReaderControls.swift`: local recognition scope, progress, retry, version selection
   and selectable recognized text. No provider calls are made here.
-- `UI/OCRPDFOverlay.swift`: bounded-to-visible-page OCR regions owned by PDFKit; only explicit
+- `UI/Reader/OCRPDFOverlay.swift`: bounded-to-visible-page OCR regions owned by PDFKit; only explicit
   selection mode hit-tests. Coordinates are converted by PDFKit, never persisted from screen.
 - `UI/Surfaces/ImagePresentationSurface.swift`: native image magnification and original-image position
   persistence; decode is cached by managed URL, not repeated on position changes.

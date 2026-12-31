@@ -33,7 +33,7 @@ conflict-safe replication boundaries across:
   `Sources/OneReader/App/AppModel+Sync.swift`: startup, foreground, silent-push,
   debounced local-edit, and manual sync orchestration plus automatic local
   adapter/FTS rebuild after synced Snapshots materialize.
-- `Sources/OneReader/UI/CloudSyncSettingsView.swift`: native macOS/iOS Sync
+- `Sources/OneReader/UI/Settings/CloudSyncSettingsView.swift`: native macOS/iOS Sync
   settings and status surface.
 
 ## Invariants

@@ -68,13 +68,20 @@ enum ControlledWebPresentationSupport {
         colorScheme: ColorScheme,
         compactMetrics: Bool
     ) -> String {
-        let isDark = colorScheme == .dark
-        let isSepia = !isDark && preferences.theme == .sepia
-        let foreground = isDark ? "#E8E6E1" : (isSepia ? "#2F271E" : "#22211E")
-        let secondary = isDark ? "#AAA7A0" : (isSepia ? "#6B5E4E" : "#66625B")
-        let border = isDark ? "#3A3B3C" : (isSepia ? "#D5C7A9" : "#D8D2C7")
-        let muted = isDark ? "#202224" : (isSepia ? "#EAE0C8" : "#F1EEE6")
-        let background = isDark ? "#161719" : (isSepia ? "#F4EDDC" : "#FBFAF6")
+        let palette = DS.Color.CanvasPalette.resolve(
+            theme: preferences.theme,
+            effectiveColorScheme: colorScheme
+        )
+        let isDark = palette == DS.Color.CanvasPalette.dark
+        let foreground = palette.primaryInk.cssHex
+        let secondary = palette.secondaryInk.cssHex
+        let border = palette.border.cssHex
+        let muted = palette.codeBackground.cssHex
+        let background = palette.background.cssHex
+        let blockquoteRule = palette.blockquoteRule.cssHex
+        let linkColor = palette.link.cssHex
+        let selectionFill = palette.selectionFill.cssRGBA
+        let lineHeight = DS.Typography.Prose.webLineHeight(lineSpacing: preferences.lineSpacing)
         let fontStack = preferences.fontFamily.cssFontStack
         let bodyPadding = compactMetrics ? "28px 22px 80px" : "42px 40px 96px"
         let headingTopMargin = compactMetrics ? "1.45em" : "1.55em"
@@ -93,7 +100,7 @@ enum ControlledWebPresentationSupport {
             <style id="onereader-reader-theme">
             :root { color-scheme: \(isDark ? "dark" : "light"); }
             * { box-sizing: border-box; }
-            body { color: \(foreground); background: \(background); font: \(preferences.fontSize)px/\(1.52 + preferences.lineSpacing / 32) \(fontStack); max-width: \(min(preferences.lineWidth, ReaderTheme.proseMaxWidth))px; margin: 0 auto; padding: \(bodyPadding); overflow-wrap: anywhere; }
+            body { color: \(foreground); background: \(background); font: \(preferences.fontSize)px/\(lineHeight) \(fontStack); max-width: \(min(preferences.lineWidth, DS.Metrics.proseMaxWidth))px; margin: 0 auto; padding: \(bodyPadding); overflow-wrap: anywhere; }
             h1, h2, h3 { line-height: 1.22; letter-spacing: -0.015em; margin: \(headingTopMargin) 0 .55em; }
             h1:first-child, h2:first-child { margin-top: 0; }
             p, ul, ol { margin: 0 0 1em; }
@@ -101,13 +108,13 @@ enum ControlledWebPresentationSupport {
             pre { overflow-x: auto; padding: \(prePadding); border: 1px solid \(border); border-radius: 8px; background: \(muted); }
             pre, code { font-family: ui-monospace, SFMono-Regular, monospace; }
             code { font-size: .9em; }
-            blockquote { color: \(secondary); margin: \(quoteMargin); padding: .1em 0 .1em \(quoteLeftPadding); border-left: 3px solid #0F766E; }
+            blockquote { color: \(secondary); margin: \(quoteMargin); padding: .1em 0 .1em \(quoteLeftPadding); border-left: 3px solid \(blockquoteRule); }
             table { \(tableRule) }
             th, td { \(cellRule) }
             th { background: \(muted); font-weight: 600; }
             hr { border: 0; border-top: 1px solid \(border); margin: \(hrMargin); }
-            a { color: #0F766E; text-underline-offset: .16em; }
-            ::selection { background: rgba(177, 125, 56, .30); }
+            a { color: \(linkColor); text-underline-offset: .16em; }
+            ::selection { background: \(selectionFill); }
             </style>
             """
         if let range = html.range(of: "</head>", options: .caseInsensitive) {

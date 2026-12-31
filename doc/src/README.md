@@ -20,12 +20,12 @@ architecture document.
 | Native bounded iPhone/iPad sharing | [Share Extension](Apps/OneReaderShareExtension/ShareViewController.swift.md) |
 | Shared executable entry | [OneReader app main](Apps/OneReaderApp/OneReaderAppMain.swift.md) |
 | Generated Apple application targets | [XcodeGen project](project.yml.md) |
-| Native workspace composition, lifecycle dialogs and responsive Inspector | [Workspace view](Sources/OneReader/UI/WorkspaceView.swift.md) |
-| Shared native chrome and adaptive action boundaries | [Reader chrome](Sources/OneReader/UI/ReaderChrome.swift.md) |
-| Stable reading surface and adaptive native controls | [Reader surface](Sources/OneReader/UI/ReaderSurfaceView.swift.md) |
-| Debounced Notes display and localized annotation state | [Notes presentation](Sources/OneReader/UI/NotesPresentation.swift.md) |
+| Visual design system tokens and pure UI components | [Design system](Sources/OneReader/Design/DesignSystem.md) |
+| Native workspace composition, lifecycle dialogs and responsive Inspector | [Workspace view](Sources/OneReader/UI/Workspace/WorkspaceView.swift.md) |
+| Stable reading surface, header/footer chrome, and appearance panel | [Reader surface](Sources/OneReader/UI/Reader/ReaderSurfaceView.swift.md) |
+| Debounced Notes display and localized annotation state | [Notes presentation](Sources/OneReader/UI/Notes/NotesPresentation.swift.md) |
 | Notes read outcomes and fenced opening errors | [Notes query lifecycle](Sources/OneReader/App/NotesCenterModel.swift.md) |
-| Native selectable Markdown | [Markdown renderer](Sources/OneReader/UI/NativeMarkdownRenderer.swift.md) |
+| Native selectable Markdown | [Markdown renderer](Sources/OneReader/UI/Surfaces/NativeMarkdownRenderer.swift.md) |
 | Reader persistence | [Reader persistence](Sources/OneReader/Persistence/ReaderPersistence.swift.md) |
 | Global annotation queries, tags, routes and Markdown export | [Notes center](Sources/OneReader/Persistence/NotesPersistence.swift.md) |
 | Application Support layout | [Library paths](Sources/OneReader/Persistence/ApplicationSupportLayout.swift.md) |
@@ -38,10 +38,10 @@ architecture document.
 | Text chunks, navigation, and stable ranges | [Text adapters](Sources/OneReader/Adapters/TextAdapters.swift.md) |
 | Secure ZIP/EPUB extraction | [Secure archive extractor](Sources/OneReader/Adapters/SecureArchiveExtractor.swift.md) |
 | Remote web and GitHub snapshots | [Remote source importer](Sources/OneReader/Sources/RemoteSourceImporter.swift.md) |
-| Unified native presentation routing | [Adapter presentation](Sources/OneReader/UI/AdapterPresentationView.swift.md) |
+| Unified native presentation routing | [Adapter presentation](Sources/OneReader/UI/Surfaces/AdapterPresentationView.swift.md) |
 | Cross-platform native surface bridges | [Presentation surfaces](Sources/OneReader/UI/Surfaces/PresentationSurfaces.swift.md) |
-| Shared PDF viewport capture and restore | [PDF reading position](Sources/OneReader/UI/PDFReadingPosition.swift.md) |
-| iOS live PDF zoom and fit-width ownership | [PDF zoom controller](Sources/OneReader/UI/PDFZoomController+iOS.swift.md) |
+| Shared PDF viewport capture and restore | [PDF reading position](Sources/OneReader/UI/Surfaces/PDFReadingPosition.swift.md) |
+| Live PDF zoom and fit-width ownership | [PDF zoom controller](Sources/OneReader/UI/Surfaces/PDFZoomController.swift.md) |
 | Reading Agent session and turn lifecycle | [Reading Agent runtime](Sources/OneReader/Agent/ReadingAgentRuntime.swift.md) |
 | Agent domain records and hard budgets | [Agent models](Sources/OneReader/Agent/AgentModels.swift.md) |
 | Native Agent projection, wire clients, and bounded driver | [Native Agent model driver](Sources/OneReader/Agent/NativeAgentModelDriver.swift.md) |
