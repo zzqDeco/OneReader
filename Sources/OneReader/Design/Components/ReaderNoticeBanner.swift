@@ -58,14 +58,10 @@ struct ReaderNoticeBanner<Actions: View>: View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
             if Actions.self == EmptyView.self {
                 headerLabel
+                subtitleLabel
             } else if subtitle != nil || isEmphasizedTitle {
                 headerLabel
-                if let subtitle {
-                    Text(subtitle)
-                        .font(DS.Typography.Chrome.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                subtitleLabel
                 ReaderAdaptiveActions {
                     actions
                 }
@@ -81,6 +77,16 @@ struct ReaderNoticeBanner<Actions: View>: View {
         .padding(.vertical, subtitle == nil && !isEmphasizedTitle ? DS.Space.xs + 2 : DS.Space.sm)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tone.backgroundColor)
+    }
+
+    @ViewBuilder
+    private var subtitleLabel: some View {
+        if let subtitle {
+            Text(subtitle)
+                .font(DS.Typography.Chrome.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var headerLabel: some View {

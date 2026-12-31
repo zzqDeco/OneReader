@@ -68,11 +68,11 @@ enum ControlledWebPresentationSupport {
         colorScheme: ColorScheme,
         compactMetrics: Bool
     ) -> String {
-        let isDark = colorScheme == .dark
         let palette = DS.Color.CanvasPalette.resolve(
             theme: preferences.theme,
             effectiveColorScheme: colorScheme
         )
+        let isDark = palette == DS.Color.CanvasPalette.dark
         let foreground = palette.primaryInk.cssHex
         let secondary = palette.secondaryInk.cssHex
         let border = palette.border.cssHex

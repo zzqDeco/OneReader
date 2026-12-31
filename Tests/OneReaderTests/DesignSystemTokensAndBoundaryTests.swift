@@ -37,15 +37,18 @@ final class DesignSystemTokensAndBoundaryTests: XCTestCase {
     }
 
     func testCanvasPaletteMatchesWebPresentationCSSAcrossAllThemes() {
-        let cases: [(ReaderThemePreference, ColorScheme, String)] = [
-            (.system, .light, "#FBFAF6"),
-            (.paper, .light, "#FBFAF0"),
-            (.sepia, .light, "#F4EDDC"),
-            (.dark, .dark, "#161719"),
-            (.sepia, .dark, "#161719"),
+        let cases: [(ReaderThemePreference, ColorScheme, String, String)] = [
+            (.system, .light, "#FBFAF6", "light"),
+            (.system, .dark, "#161719", "dark"),
+            (.paper, .light, "#FBFAF0", "light"),
+            (.paper, .dark, "#161719", "dark"),
+            (.sepia, .light, "#F4EDDC", "light"),
+            (.sepia, .dark, "#161719", "dark"),
+            (.dark, .light, "#161719", "dark"),
+            (.dark, .dark, "#161719", "dark"),
         ]
 
-        for (theme, scheme, expectedBackgroundHex) in cases {
+        for (theme, scheme, expectedBackgroundHex, expectedColorSchemeCSS) in cases {
             let palette = DS.Color.CanvasPalette.resolve(theme: theme, effectiveColorScheme: scheme)
             XCTAssertEqual(palette.background.cssHex, expectedBackgroundHex)
 
@@ -57,11 +60,42 @@ final class DesignSystemTokensAndBoundaryTests: XCTestCase {
                 colorScheme: scheme,
                 compactMetrics: false
             )
+            XCTAssertTrue(html.contains(":root { color-scheme: \(expectedColorSchemeCSS); }"))
             XCTAssertTrue(html.contains("background: \(palette.background.cssHex)"))
             XCTAssertTrue(html.contains("color: \(palette.primaryInk.cssHex)"))
             XCTAssertTrue(html.contains("border-left: 3px solid \(palette.blockquoteRule.cssHex)"))
             XCTAssertTrue(html.contains("color: \(palette.link.cssHex)"))
             XCTAssertTrue(html.contains(palette.selectionFill.cssRGBA))
+        }
+
+        XCTAssertNil(DS.Color.CanvasPalette.preferredColorScheme(for: .system))
+        XCTAssertEqual(DS.Color.CanvasPalette.preferredColorScheme(for: .paper), .light)
+        XCTAssertEqual(DS.Color.CanvasPalette.preferredColorScheme(for: .sepia), .light)
+        XCTAssertEqual(DS.Color.CanvasPalette.preferredColorScheme(for: .dark), .dark)
+
+        XCTAssertEqual(
+            DS.Color.CanvasPalette.forPreferences(.system, environmentScheme: .light).background.cssHex,
+            "#FBFAF6"
+        )
+        XCTAssertEqual(
+            DS.Color.CanvasPalette.forPreferences(.system, environmentScheme: .dark).background.cssHex,
+            "#161719"
+        )
+        XCTAssertEqual(
+            DS.Color.CanvasPalette.forPreferences(.paper, environmentScheme: .dark).background.cssHex,
+            "#FBFAF0"
+        )
+        XCTAssertEqual(
+            DS.Color.CanvasPalette.forPreferences(.sepia, environmentScheme: .dark).background.cssHex,
+            "#F4EDDC"
+        )
+        XCTAssertEqual(
+            DS.Color.CanvasPalette.forPreferences(.dark, environmentScheme: .light).background.cssHex,
+            "#161719"
+        )
+
+        for theme in ReaderThemePreference.allCases {
+            _ = DS.Color.CanvasPalette.surfaceBackground(for: theme)
         }
     }
 

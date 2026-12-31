@@ -205,8 +205,9 @@ private struct ImportOptionCard: View {
                 }
                 Spacer()
             }
+            .padding(DS.Space.md)
             .frame(maxWidth: .infinity, minHeight: 86)
-            .readerCard(padding: DS.Space.md, clipHitShape: true)
+            .readerCard(padding: nil, clipHitShape: true)
         }
         .buttonStyle(.plain)
     }

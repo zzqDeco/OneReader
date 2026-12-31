@@ -78,7 +78,7 @@ struct ReaderSurfaceView: View {
                 ReaderSurfaceFooterView(highlightHelp: highlightHelp)
             }
         }
-        .background(DS.Color.CanvasPalette.surfaceBackground(for: model.preferences.theme))
+        .background(DS.Color.Chrome.paper)
         .navigationTitle(model.presentationDocument?.title ?? model.selectedSpace?.title ?? "OneReader")
         .sheet(isPresented: $model.isOCRPanelPresented) {
             OCRReaderPanel(controller: model.ocrController).environmentObject(model)
@@ -159,23 +159,29 @@ struct ReaderSurfaceView: View {
     private var presentation: some View {
         switch model.presentationState {
         case .empty:
-            ReaderStatePlaceholder(
-                mode: .empty(
-                    title: "选择可阅读内容",
-                    systemImage: "book.pages",
-                    detail: "从左侧目录或来源列表选择内容。"
+            ThemedCanvasPlaceholder(theme: model.preferences.theme) {
+                ReaderStatePlaceholder(
+                    mode: .empty(
+                        title: "选择可阅读内容",
+                        systemImage: "book.pages",
+                        detail: "从左侧目录或来源列表选择内容。"
+                    )
                 )
-            )
+            }
         case .loading:
-            ReaderStatePlaceholder(mode: .loading(title: "正在准备基础阅读视图…"))
+            ThemedCanvasPlaceholder(theme: model.preferences.theme) {
+                ReaderStatePlaceholder(mode: .loading(title: "正在准备基础阅读视图…"))
+            }
         case .unavailable(let message):
-            ReaderStatePlaceholder(
-                mode: .empty(
-                    title: "无法呈现当前内容",
-                    systemImage: "doc.questionmark",
-                    detail: message
+            ThemedCanvasPlaceholder(theme: model.preferences.theme) {
+                ReaderStatePlaceholder(
+                    mode: .empty(
+                        title: "无法呈现当前内容",
+                        systemImage: "doc.questionmark",
+                        detail: message
+                    )
                 )
-            )
+            }
         case .ready(let document):
             let appModel = model
             let activeCaptureTargetID = captureTargetID
@@ -267,5 +273,19 @@ struct ReaderSurfaceView: View {
 #else
         false
 #endif
+    }
+}
+
+private struct ThemedCanvasPlaceholder<Content: View>: View {
+    @Environment(\.colorScheme) private var environmentColorScheme
+    let theme: ReaderThemePreference
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let resolvedScheme = DS.Color.CanvasPalette.preferredColorScheme(for: theme)
+            ?? environmentColorScheme
+        content
+            .background(DS.Color.CanvasPalette.surfaceBackground(for: theme))
+            .environment(\.colorScheme, resolvedScheme)
     }
 }

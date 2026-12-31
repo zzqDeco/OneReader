@@ -16,7 +16,8 @@
 - `App/NotesCenterModel.swift` owns cancellable pagination generation, selection
   and mutation invalidation. AppModel initializes it with narrow refresh/open
   callbacks; original-snapshot preview suppresses durable progress and index work.
-- `UI/NotesCenterView.swift`, `NotesTagManager.swift`, and `NotesExportView.swift`
+- `UI/Notes/NotesCenterView.swift`, `UI/Notes/NotesTagManager.swift`, and
+  `UI/Notes/NotesExportView.swift`
   provide native controls, selectable retained content, scope previews, explicit
   destructive confirmations, error feedback, cancellation and directory consent.
   The Inspector uses the same editor and mutation service.

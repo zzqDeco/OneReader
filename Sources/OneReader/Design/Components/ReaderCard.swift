@@ -20,46 +20,35 @@ struct ReaderCardModifier: ViewModifier {
     let borderOpacity: Double?
     let clipHitShape: Bool
 
+    private var solidFillColor: Color? {
+        switch tone {
+        case .raised: DS.Color.Chrome.raised
+        case .window: DS.Color.Chrome.window
+        case .muted: DS.Color.Chrome.mutedFill
+        case .brandSubtle: DS.Color.Chrome.brandMuted
+        case .warningSubtle: DS.Color.Chrome.warningMuted
+        case .custom(let color): color
+        case .regularMaterial, .thinMaterial: nil
+        }
+    }
+
     func body(content: Content) -> some View {
         let shape = DS.Radius.shape(radius)
-        let padded = Group {
-            if let padding {
-                content.padding(padding)
-            } else {
-                content
-            }
-        }
+        let padded = content.padding(padding ?? 0)
         let surfaced = Group {
-            switch tone {
-            case .raised:
-                padded.background(DS.Color.Chrome.raised, in: shape)
-            case .window:
-                padded.background(DS.Color.Chrome.window, in: shape)
-            case .muted:
-                padded.background(DS.Color.Chrome.mutedFill, in: shape)
-            case .brandSubtle:
-                padded.background(DS.Color.Chrome.brandMuted, in: shape)
-            case .warningSubtle:
-                padded.background(DS.Color.Chrome.warningMuted, in: shape)
-            case .regularMaterial:
+            if let fillColor = solidFillColor {
+                padded.background(fillColor, in: shape)
+            } else if case .regularMaterial = tone {
                 padded.background(.regularMaterial, in: shape)
-            case .thinMaterial:
+            } else {
                 padded.background(.thinMaterial, in: shape)
-            case .custom(let color):
-                padded.background(color, in: shape)
             }
         }
-        let bordered = Group {
-            if let borderOpacity {
-                surfaced.overlay {
-                    shape.strokeBorder(
-                        .separator.opacity(borderOpacity),
-                        lineWidth: DS.Border.hairline
-                    )
-                }
-            } else {
-                surfaced
-            }
+        let bordered = surfaced.overlay {
+            shape.strokeBorder(
+                .separator.opacity(borderOpacity ?? 0),
+                lineWidth: borderOpacity == nil ? 0 : DS.Border.hairline
+            )
         }
         if clipHitShape {
             bordered.contentShape(shape)

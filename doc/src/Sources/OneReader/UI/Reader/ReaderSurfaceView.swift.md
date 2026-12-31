@@ -1,8 +1,12 @@
-# ReaderSurfaceView.swift
+# UI/Reader/ReaderSurfaceView.swift
 
-Owns the common reading-surface shell and native header/footer actions. The
-source renderer remains `AdapterPresentationView`; chrome must not introduce
-another renderer, gesture, zoom controller, or progress persistence path.
+Owns the common reading-surface shell in `UI/Reader/ReaderSurfaceView.swift`,
+coordinating extracted header/footer/selection/highlight chrome in
+`UI/Reader/ReaderHeaderAndFooter.swift`, live typography/theme controls in
+`UI/Reader/ReaderAppearancePanel.swift`, and pure adaptive chrome layouts in
+`Design/Components/ReaderAdaptiveControls.swift`. The source renderer remains
+`UI/Surfaces/AdapterPresentationView.swift`; chrome must not introduce another
+renderer, gesture, zoom controller, or progress persistence path.
 
 - Adaptive Mac header/footer controls measure action width and preserve one
   content tree across reflow. Titles, limitations, saved-position and selection
