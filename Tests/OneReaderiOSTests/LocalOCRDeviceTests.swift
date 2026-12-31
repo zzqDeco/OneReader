@@ -9,7 +9,9 @@ final class LocalOCRDeviceTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("OneReader-OCR-Device-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 700)).image { context in
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 700), format: format).image { context in
             UIColor.white.setFill(); context.fill(CGRect(x: 0, y: 0, width: 1200, height: 700))
             for (line, y) in [("OneReader local OCR", 160.0), ("离线识别与阅读", 360.0)] {
                 (line as NSString).draw(at: CGPoint(x: 80, y: y), withAttributes: [
