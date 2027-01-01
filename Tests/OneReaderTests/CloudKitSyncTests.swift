@@ -3024,6 +3024,47 @@ final class CloudKitSyncTests: XCTestCase {
         spaceRecord["isDeleted"] = Int64(0) as CKRecordValue
         XCTAssertFalse(CloudKitRecordCodec.isLiveSnapshotBlobWithoutAsset(spaceRecord))
     }
+
+    func testStaleGenerationStartFinishingDuringNewerStartDoesNotStopNewerGeneration() async throws {
+        let (db, _) = try makeTestLibrary(name: "stale-start-teardown")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let transport = StaggeredGenerationStartTestTransport()
+        let coordinator = SyncCoordinator(database: db, transport: transport, storagePolicy: policy)
+        await coordinator.start()
+
+        let gen1Task = Task {
+            await coordinator.setEnabled(true)
+        }
+        await transport.waitUntilStartEntered(attempt: 1)
+
+        await coordinator.setEnabled(false)
+        let gen2Task = Task {
+            await coordinator.setEnabled(true)
+        }
+        await transport.waitUntilStartEntered(attempt: 2)
+
+        let stopCountWhenGen2Entered = await transport.stopCount()
+        await transport.releaseStart(attempt: 1)
+        await gen1Task.value
+
+        let stopCountAfterGen1Completed = await transport.stopCount()
+        XCTAssertEqual(stopCountAfterGen1Completed, stopCountWhenGen2Entered)
+
+        await transport.releaseStart(attempt: 2)
+        await gen2Task.value
+        let activeAfterGen2 = await transport.isActive()
+        XCTAssertTrue(activeAfterGen2)
+
+        await coordinator.syncNow()
+        let syncCount = await transport.syncNowCount()
+        XCTAssertGreaterThanOrEqual(syncCount, 1)
+
+        await coordinator.stop()
+    }
 }
 
 private actor CountingStartTestTransport: CloudSyncTransport {
@@ -3187,6 +3228,77 @@ private actor CapturingBatchTestTransport: CloudSyncTransport {
     func notifyPendingLocalChanges() async {}
     func syncNow() async throws {}
     func resetState() async throws {}
+}
+
+private actor StaggeredGenerationStartTestTransport: CloudSyncTransport {
+    private var startAttempt = 0
+    private var enteredAttempts: Set<Int> = []
+    private var enteredWaiters: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var releaseWaiters: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var preReleasedAttempts: Set<Int> = []
+    private var stops = 0
+    private var active = false
+    private var syncs = 0
+
+    func checkAvailability() async -> SyncAvailability {
+        .available(containerID: SyncConfiguration.defaultContainerID)
+    }
+
+    func start(
+        onRemoteBatch: @escaping @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+        onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
+    ) async throws {
+        startAttempt += 1
+        let attempt = startAttempt
+        active = true
+        enteredAttempts.insert(attempt)
+        enteredWaiters.removeValue(forKey: attempt)?.resume()
+        if !preReleasedAttempts.remove(attempt).isNil {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            releaseWaiters[attempt] = continuation
+        }
+    }
+
+    func waitUntilStartEntered(attempt: Int) async {
+        if enteredAttempts.contains(attempt) { return }
+        await withCheckedContinuation { continuation in
+            enteredWaiters[attempt] = continuation
+        }
+    }
+
+    func releaseStart(attempt: Int) {
+        if let continuation = releaseWaiters.removeValue(forKey: attempt) {
+            continuation.resume()
+        } else {
+            preReleasedAttempts.insert(attempt)
+        }
+    }
+
+    func stop() async {
+        stops += 1
+        active = false
+    }
+
+    func stopCount() -> Int { stops }
+    func isActive() -> Bool { active }
+    func syncNowCount() -> Int { syncs }
+
+    func notifyPendingLocalChanges() async {}
+
+    func syncNow() async throws {
+        guard active else {
+            throw SyncError.missingEntitlement("stopped")
+        }
+        syncs += 1
+    }
+
+    func resetState() async throws {}
+}
+
+private extension Optional {
+    var isNil: Bool { self == nil }
 }
 
 private final class LockBox<Value>: @unchecked Sendable {

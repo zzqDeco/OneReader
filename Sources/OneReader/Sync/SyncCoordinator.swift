@@ -100,6 +100,7 @@ actor SyncCoordinator {
 
     func stop() async {
         lifecycleGeneration &+= 1
+        let shouldStopTransport = isTransportStarted || startTask != nil
         debounceTask?.cancel()
         debounceTask = nil
         pushObserverTask?.cancel()
@@ -110,7 +111,7 @@ actor SyncCoordinator {
         activeSyncTask = nil
         needsFollowUpSync = false
         database.setSyncMutationObserver(nil)
-        if isTransportStarted {
+        if shouldStopTransport {
             isTransportStarted = false
             await transport.stop()
         }
@@ -201,9 +202,10 @@ actor SyncCoordinator {
         }
         guard availability.isUsable else {
             lifecycleGeneration &+= 1
+            let shouldStopTransport = isTransportStarted || startTask != nil
             startTask?.cancel()
             startTask = nil
-            if isTransportStarted {
+            if shouldStopTransport {
                 isTransportStarted = false
                 await transport.stop()
             }
@@ -328,6 +330,7 @@ actor SyncCoordinator {
     func resetSyncState() async {
         lifecycleGeneration &+= 1
         let resetGeneration = lifecycleGeneration
+        let shouldStopTransport = isTransportStarted || startTask != nil
         debounceTask?.cancel()
         debounceTask = nil
         startTask?.cancel()
@@ -335,6 +338,10 @@ actor SyncCoordinator {
         activeSyncTask?.cancel()
         activeSyncTask = nil
         needsFollowUpSync = false
+        if shouldStopTransport {
+            isTransportStarted = false
+            await transport.stop()
+        }
         do {
             try database.resetCloudSyncMetadataPreservingLibrary()
             try await transport.resetState()
@@ -342,10 +349,6 @@ actor SyncCoordinator {
             let enabled = try database.isCloudSyncEnabled()
             if enabled {
                 _ = try database.enqueueAllLocalRecordsForSync()
-                if isTransportStarted {
-                    isTransportStarted = false
-                    await transport.stop()
-                }
                 availability = await transport.checkAvailability()
                 guard lifecycleGeneration == resetGeneration else { return }
                 if availability.isUsable {
@@ -478,7 +481,7 @@ actor SyncCoordinator {
         let task = Task<Bool, Error> { [weak self] in
             try await transport.start(
                 onRemoteBatch: { [weak self] batch in
-                    guard let self else { return SyncApplyResult() }
+                    guard let self else { throw CancellationError() }
                     return try await self.applyRemoteBatch(batch, generation: startGeneration)
                 },
                 onStatusEvent: { [weak self] newPhase, _, _ in
@@ -504,7 +507,7 @@ actor SyncCoordinator {
 
     private func completeTransportStart(generation: UInt64) async -> Bool {
         guard lifecycleGeneration == generation else {
-            if !isTransportStarted {
+            if !isTransportStarted && startTask == nil {
                 await transport.stop()
             }
             return false

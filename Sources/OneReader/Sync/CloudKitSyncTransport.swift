@@ -116,6 +116,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, @unchecked Send
         onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
     ) async throws {
         let availability = await checkAvailability()
+        try Task.checkCancellation()
         switch availability {
         case .available:
             break
@@ -164,7 +165,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, @unchecked Send
             self.syncEngine = engine
             return true
         }
-        guard isAdopted else { return }
+        guard isAdopted else { throw CancellationError() }
 
         let zone = CKRecordZone(zoneName: configuration.zoneName)
         engine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
