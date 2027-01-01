@@ -20,6 +20,9 @@ xcodebuild \
   -skipMacroValidation \
   -onlyUsePackageVersionsFromResolvedFile \
   CODE_SIGNING_ALLOWED=NO \
+  DEVELOPMENT_TEAM="" \
+  ONEREADER_CLOUDKIT_ENABLED=NO \
+  ONEREADER_IOS_ENTITLEMENTS=Resources/OneReader-iOS.entitlements \
   ARCHS=arm64 \
   build-for-testing
 
@@ -83,6 +86,9 @@ if [[ -n "$test_destination" ]]; then
     -onlyUsePackageVersionsFromResolvedFile \
     -only-testing:OneReader-iOSLayoutTests \
     CODE_SIGNING_ALLOWED=NO \
+    DEVELOPMENT_TEAM="" \
+    ONEREADER_CLOUDKIT_ENABLED=NO \
+    ONEREADER_IOS_ENTITLEMENTS=Resources/OneReader-iOS.entitlements \
     ARCHS=arm64 \
     test-without-building
   echo "OneReader-iOSLayoutTests passed on iOS Simulator ($test_destination)."

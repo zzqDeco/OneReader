@@ -20,6 +20,30 @@ enum CloudKitRecordCodec {
         static let payloadAsset = "payloadAsset"
     }
 
+    /// Metadata fields excluding `payloadAsset` (`CKAsset`), used by incremental zone delta
+    /// queries so multi-megabyte snapshot blobs are never double-downloaded or echoed; genuinely
+    /// missing local blobs are fetched on demand via `retryMissingBlobDownloadsIfNeeded`.
+    static let metadataDesiredKeys: [CKRecord.FieldKey] = [
+        Field.schemaVersion,
+        Field.entityID,
+        Field.updatedAt,
+        Field.modifiedByDeviceID,
+        Field.isDeleted,
+        Field.payloadJSON,
+        Field.blobDigest,
+        Field.blobArchiveFormat,
+        Field.blobArchiveSHA256,
+        Field.blobEntryRelativePath,
+        Field.blobUncompressedByteCount,
+        Field.blobRevisionKind,
+    ]
+
+    static func isLiveSnapshotBlobWithoutAsset(_ record: CKRecord) -> Bool {
+        record.recordType == SyncRecordType.snapshotBlob.rawValue
+            && ((record[Field.isDeleted] as? Int64 ?? 0) == 0)
+            && record[Field.payloadAsset] == nil
+    }
+
     static func zoneID(zoneName: String = SyncConfiguration.zoneName) -> CKRecordZone.ID {
         CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
     }

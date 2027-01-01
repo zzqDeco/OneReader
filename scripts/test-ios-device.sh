@@ -5,7 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${ONEREADER_IOS_DEVICE_ID:?Set ONEREADER_IOS_DEVICE_ID to a connected physical iOS/iPadOS device UDID}"
 : "${ONEREADER_DEVELOPMENT_TEAM:?Set ONEREADER_DEVELOPMENT_TEAM to your paid Apple Developer Team ID}"
 
-device_listing="$(xcrun devicectl list devices --columns Identifier Reality Platform State)"
+device_listing="$(xcrun devicectl list devices --columns UDID Identifier Fidelity Platform State 2>/dev/null || xcrun devicectl list devices --columns Identifier Reality Platform State)"
 device_line="$(printf '%s\n' "$device_listing" | awk -v id="$ONEREADER_IOS_DEVICE_ID" 'index($0, id) > 0 && $0 !~ /unavailable/ && $0 ~ /(available|connected)/')"
 if [[ -z "$device_line" || "$device_line" != *"physical"* || "$device_line" != *"iOS"* ]]; then
   echo "Refusing to run: $ONEREADER_IOS_DEVICE_ID is not a connected, available physical iOS/iPadOS device." >&2

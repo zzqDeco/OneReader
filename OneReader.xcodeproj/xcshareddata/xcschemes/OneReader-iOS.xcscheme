@@ -98,6 +98,11 @@
             value = "$(ONEREADER_IOS_PUBLIC_PDF_TEST)"
             isEnabled = "YES">
          </EnvironmentVariable>
+         <EnvironmentVariable
+            key = "ONEREADER_LIVE_CLOUDKIT_RUN_ID"
+            value = "$(ONEREADER_LIVE_CLOUDKIT_RUN_ID)"
+            isEnabled = "YES">
+         </EnvironmentVariable>
       </EnvironmentVariables>
    </TestAction>
    <LaunchAction
