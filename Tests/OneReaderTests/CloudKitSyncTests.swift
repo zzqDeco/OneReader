@@ -2796,6 +2796,134 @@ final class CloudKitSyncTests: XCTestCase {
         XCTAssertEqual(try db.syncTombstone(for: key)?.deletedAt.timeIntervalSince1970 ?? 0, t3.timeIntervalSince1970, accuracy: 0.001)
         XCTAssertEqual(try db.syncRecordVersion(for: key)?.systemFields, sfDelete)
     }
+
+    func testColdStartRemoteBatchDeliveredDuringTransportStartIsAppliedNotDropped() async throws {
+        let server = InMemoryCloudSyncServer()
+        let (dbA, libA) = try makeTestLibrary(name: "coldstart-a")
+        let (dbB, _) = try makeTestLibrary(name: "coldstart-b")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+
+        let dir = try makeTempDir(prefix: "coldstart-src")
+        let docURL = try makeFile(in: dir, name: "coldstart.md", contents: "# Cold Start\n\nParagraph for cross-device sync.")
+        let imported = try await libA.importLocalSource(at: docURL)
+
+        let transportA1 = InMemoryCloudSyncTransport(server: server, database: dbA, storagePolicy: policy)
+        let coordinatorA1 = SyncCoordinator(database: dbA, transport: transportA1, storagePolicy: policy)
+        await coordinatorA1.start()
+        await coordinatorA1.setEnabled(true)
+        await coordinatorA1.syncNow()
+        let sequenceAfterSeed = try await server.fetchChanges(sinceSequence: 0).newSequence
+        await coordinatorA1.stop()
+
+        let transportB = InMemoryCloudSyncTransport(server: server, database: dbB, storagePolicy: policy)
+        let coordinatorB = SyncCoordinator(database: dbB, transport: transportB, storagePolicy: policy)
+        await coordinatorB.start()
+        await coordinatorB.setEnabled(true)
+        await coordinatorB.syncNow()
+
+        let syncedSpace = try XCTUnwrap(dbB.fetchSpaces().first { $0.id == imported.space.id })
+        let syncedSource = try XCTUnwrap(dbB.fetchSources().first { $0.id == imported.source.id })
+        let syncedSnapshotID = try XCTUnwrap(syncedSource.latestSnapshotID)
+        let syncedSnapshot = try XCTUnwrap(dbB.fetchSnapshot(id: syncedSnapshotID))
+
+        let later = Date.now.addingTimeInterval(5)
+        let locator = Locator(
+            sourceID: syncedSource.id,
+            snapshotID: syncedSnapshot.id,
+            adapterID: MarkdownAdapter.id,
+            payload: ["path": "coldstart.md"],
+            structuralPath: "Cold Start",
+            textQuote: TextQuote(prefix: nil, exact: "Paragraph for cross-device sync.", suffix: nil),
+            fingerprint: syncedSnapshot.digest
+        )
+        var progressB = try dbB.fetchReadingProgress(spaceID: syncedSpace.id)
+        progressB.sourcePositions[syncedSource.id] = SourcePosition(
+            sourceID: syncedSource.id,
+            locator: locator,
+            updatedAt: later,
+            progressFraction: 0.88,
+            granularity: .text,
+            displayLabel: "88%"
+        )
+        progressB.lastActiveAt = later
+        try dbB.saveReadingProgress(progressB, spaceID: syncedSpace.id)
+
+        let annotationID = UUID().uuidString.lowercased()
+        try dbB.saveAnnotation(
+            Annotation(
+                id: annotationID,
+                spaceID: syncedSpace.id,
+                sourceID: syncedSource.id,
+                snapshotID: syncedSnapshot.id,
+                kind: .highlight,
+                locator: locator,
+                anchorState: .current,
+                selectedText: "Paragraph for cross-device sync.",
+                note: "iPhone -> Mac cold-start highlight",
+                color: HighlightColor.sage.rawValue,
+                createdAt: later,
+                updatedAt: later
+            )
+        )
+        let savedAnnotation = try XCTUnwrap(dbB.fetchAnnotations(spaceID: syncedSpace.id).first { $0.id == annotationID })
+        let tagID = try await dbB.createNotesTag(name: "cold-start-tag")
+        try await dbB.editNote(
+            id: savedAnnotation.id,
+            expectedUpdatedAt: savedAnnotation.updatedAt,
+            note: "iPhone -> Mac cold-start highlight",
+            tagIDs: [tagID]
+        )
+        await coordinatorB.syncNow()
+        await coordinatorB.stop()
+
+        // Cold-start Device A with a transport that delivers remote changes during start()
+        // and advances its change token before start() returns, matching CKSyncEngine's
+        // automatic initial fetch on persisted state.
+        let coldStartTransport = ColdStartAutoFetchTestTransport(
+            server: server,
+            initialSequence: sequenceAfterSeed
+        )
+        let coordinatorA2 = SyncCoordinator(database: dbA, transport: coldStartTransport, storagePolicy: policy)
+        await coordinatorA2.start()
+
+        let convergedProgress = try dbA.fetchReadingProgress(spaceID: imported.space.id)
+        XCTAssertEqual(
+            convergedProgress.sourcePositions[imported.source.id]?.progressFraction ?? -1,
+            0.88,
+            accuracy: 0.001
+        )
+        let convergedAnnotations = try dbA.fetchAnnotations(spaceID: imported.space.id)
+        XCTAssertTrue(
+            convergedAnnotations.contains {
+                $0.id == annotationID && $0.note == "iPhone -> Mac cold-start highlight"
+            }
+        )
+        let convergedTags = try await dbA.notesTags()
+        XCTAssertTrue(convergedTags.contains { $0.normalizedName == "cold-start-tag" })
+
+        await coordinatorA2.stop()
+    }
+
+    func testZoneChangeTokenMetadataPersistsPerZoneAndClearsOnSyncReset() throws {
+        let (db, _) = try makeTestLibrary(name: "zone-token")
+        let tokenA = Data("token-zone-a".utf8)
+        let tokenB = Data("token-zone-b".utf8)
+
+        XCTAssertNil(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLibraryZone"))
+        try db.saveSyncZoneChangeTokenData(tokenA, zoneName: "OneReaderLibraryZone")
+        try db.saveSyncZoneChangeTokenData(tokenB, zoneName: "OneReaderLiveAcceptance_123")
+
+        XCTAssertEqual(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLibraryZone"), tokenA)
+        XCTAssertEqual(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLiveAcceptance_123"), tokenB)
+
+        try db.resetCloudSyncMetadataPreservingLibrary()
+        XCTAssertNil(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLibraryZone"))
+        XCTAssertNil(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLiveAcceptance_123"))
+    }
 }
 
 private actor CountingStartTestTransport: CloudSyncTransport {
@@ -2888,6 +3016,52 @@ private actor BlockingFetchTestTransport: CloudSyncTransport {
         try Task.checkCancellation()
         guard started else { return }
         didAttemptSendAfterStop = true
+    }
+}
+
+private actor ColdStartAutoFetchTestTransport: CloudSyncTransport {
+    private let server: InMemoryCloudSyncServer
+    private var lastFetchedSequence: Int64
+    private var onRemoteBatch: (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)?
+
+    init(server: InMemoryCloudSyncServer, initialSequence: Int64) {
+        self.server = server
+        self.lastFetchedSequence = initialSequence
+    }
+
+    func checkAvailability() async -> SyncAvailability {
+        .available(containerID: SyncConfiguration.defaultContainerID)
+    }
+
+    func start(
+        onRemoteBatch: @escaping @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+        onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
+    ) async throws {
+        self.onRemoteBatch = onRemoteBatch
+        let fetched = try await server.fetchChanges(sinceSequence: lastFetchedSequence)
+        lastFetchedSequence = fetched.newSequence
+        if !fetched.batch.upserts.isEmpty || !fetched.batch.deletes.isEmpty || fetched.batch.zoneWasReset {
+            _ = try await onRemoteBatch(fetched.batch)
+        }
+    }
+
+    func stop() async {
+        onRemoteBatch = nil
+    }
+
+    func notifyPendingLocalChanges() async {}
+
+    func syncNow() async throws {
+        guard let onRemoteBatch else { return }
+        let fetched = try await server.fetchChanges(sinceSequence: lastFetchedSequence)
+        lastFetchedSequence = fetched.newSequence
+        if !fetched.batch.upserts.isEmpty || !fetched.batch.deletes.isEmpty || fetched.batch.zoneWasReset {
+            _ = try await onRemoteBatch(fetched.batch)
+        }
+    }
+
+    func resetState() async throws {
+        lastFetchedSequence = 0
     }
 }
 

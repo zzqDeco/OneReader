@@ -262,6 +262,7 @@ schemes:
       config: Debug
       environmentVariables:
         ONEREADER_IOS_PUBLIC_PDF_TEST: "$(ONEREADER_IOS_PUBLIC_PDF_TEST)"
+        ONEREADER_LIVE_CLOUDKIT_RUN_ID: "$(ONEREADER_LIVE_CLOUDKIT_RUN_ID)"
       targets:
         - OneReader-iOSLayoutTests
         - OneReader-iOSUITests

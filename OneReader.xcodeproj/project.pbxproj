@@ -16,6 +16,7 @@
 		2A877D9E069B279BBF3146BE /* ReaderTouchScrollUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22478D0908D096D22B11B2C6 /* ReaderTouchScrollUITests.swift */; };
 		3F49794A8B172C0847377018 /* CloudSyncDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09075E9EFCBD623AA8870117 /* CloudSyncDeviceTests.swift */; };
 		401CDDF144091281C1FD2C94 /* PDFZoomControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B16F9C52EC2B36DD8B3E562 /* PDFZoomControllerTests.swift */; };
+		43B3500AA4F8486AF41B9A3E /* LiveCloudKitCrossDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA5E768C71D7766C92636933 /* LiveCloudKitCrossDeviceTests.swift */; };
 		48EF4395824D35F7E0A0ECD9 /* THIRD_PARTY_NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = 6A335D6083456D374CF26B3F /* THIRD_PARTY_NOTICES.md */; };
 		537CAA4299F6780F6092D470 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = AC35A80D4A1FB8234BB3609C /* AppIcon.icns */; };
 		551477CAFE22CA393B1DC48E /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 233805488FC9498D5700C60F /* LICENSE */; };
@@ -101,6 +102,7 @@
 		AC35A80D4A1FB8234BB3609C /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
 		B2E4A19D0EC5A6B3300BE687 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		CA2DF273C7AE79DEBD1A3720 /* LocalOCRDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalOCRDeviceTests.swift; sourceTree = "<group>"; };
+		CA5E768C71D7766C92636933 /* LiveCloudKitCrossDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCloudKitCrossDeviceTests.swift; sourceTree = "<group>"; };
 		D879AFF6EDD02DA574722F3B /* OneReader-iOSUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = "OneReader-iOSUITests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
 		D9D4F0749046D466FB1E11CA /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
 		DBBD99416CA13C7BA877D649 /* OneReaderAppMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OneReaderAppMain.swift; sourceTree = "<group>"; };
@@ -217,6 +219,7 @@
 			isa = PBXGroup;
 			children = (
 				09075E9EFCBD623AA8870117 /* CloudSyncDeviceTests.swift */,
+				CA5E768C71D7766C92636933 /* LiveCloudKitCrossDeviceTests.swift */,
 				CA2DF273C7AE79DEBD1A3720 /* LocalOCRDeviceTests.swift */,
 				33CBE90F497F70EAD1A856F4 /* NativePDFSelectionDeviceTests.swift */,
 				E2B15D4487BA748939CB0249 /* OCRPresentationTests.swift */,
@@ -510,6 +513,7 @@
 				3F49794A8B172C0847377018 /* CloudSyncDeviceTests.swift in Sources */,
 				234183C0C4659ECF861EB7DC /* InMemoryCloudSyncTransport.swift in Sources */,
 				13C1FDD90433FE87511C16C4 /* InMemoryProviderSecretStore.swift in Sources */,
+				43B3500AA4F8486AF41B9A3E /* LiveCloudKitCrossDeviceTests.swift in Sources */,
 				9D271553BC31B366C10E3197 /* LocalOCRDeviceTests.swift in Sources */,
 				D3B7CBF0C4D9B51B112712B6 /* NativePDFSelectionDeviceTests.swift in Sources */,
 				ADCD1BF8ADB1509C520755B4 /* OCRPresentationTests.swift in Sources */,

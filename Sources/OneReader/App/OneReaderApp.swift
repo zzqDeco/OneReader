@@ -44,6 +44,13 @@ public struct OneReaderScene: Scene {
         } else {
             _model = StateObject(wrappedValue: AppModel())
         }
+#elseif DEBUG && os(macOS)
+        if ProcessInfo.processInfo.environment["ONEREADER_LIVE_CLOUDKIT_STAGE"] != nil {
+            _model = StateObject(wrappedValue: AppModel(automaticBootstrap: false))
+            LiveCloudKitAcceptanceHarness.scheduleMacProcessStage()
+        } else {
+            _model = StateObject(wrappedValue: AppModel())
+        }
 #else
         _model = StateObject(wrappedValue: AppModel())
 #endif

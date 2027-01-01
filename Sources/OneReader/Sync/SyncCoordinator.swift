@@ -478,10 +478,10 @@ actor SyncCoordinator {
             try await transport.start(
                 onRemoteBatch: { [weak self] batch in
                     guard let self else { return SyncApplyResult() }
-                    return try await self.applyRemoteBatch(batch)
+                    return try await self.applyRemoteBatch(batch, generation: startGeneration)
                 },
                 onStatusEvent: { [weak self] newPhase, _, _ in
-                    await self?.handleTransportStatusEvent(newPhase)
+                    await self?.handleTransportStatusEvent(newPhase, generation: startGeneration)
                 }
             )
             guard let self else {
@@ -543,8 +543,10 @@ actor SyncCoordinator {
         await syncNow()
     }
 
-    private func applyRemoteBatch(_ batch: SyncRemoteBatch) async throws -> SyncApplyResult {
-        guard isTransportStarted, readSyncEnabled(context: "applyRemoteBatch") else {
+    private func applyRemoteBatch(_ batch: SyncRemoteBatch, generation: UInt64) async throws -> SyncApplyResult {
+        guard lifecycleGeneration == generation,
+              (isTransportStarted || startTask != nil),
+              readSyncEnabled(context: "applyRemoteBatch") else {
             return SyncApplyResult()
         }
         let result = try mergeEngine.apply(batch: batch)
@@ -558,8 +560,10 @@ actor SyncCoordinator {
         return result
     }
 
-    private func handleTransportStatusEvent(_ newPhase: SyncPhase) async {
-        guard isTransportStarted, readSyncEnabled(context: "handleTransportStatusEvent") else {
+    private func handleTransportStatusEvent(_ newPhase: SyncPhase, generation: UInt64) async {
+        guard lifecycleGeneration == generation,
+              (isTransportStarted || startTask != nil),
+              readSyncEnabled(context: "handleTransportStatusEvent") else {
             return
         }
         phase = newPhase

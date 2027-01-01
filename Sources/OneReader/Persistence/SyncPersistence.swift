@@ -190,6 +190,38 @@ extension LibraryDatabase {
         }
     }
 
+    static func syncZoneChangeTokenMetadataKey(zoneName: String) -> String {
+        "zone_change_token_\(zoneName)"
+    }
+
+    func loadSyncZoneChangeTokenData(zoneName: String) throws -> Data? {
+        let key = Self.syncZoneChangeTokenMetadataKey(zoneName: zoneName)
+        return try pool.read { db in
+            try Data.fetchOne(
+                db,
+                sql: "SELECT value FROM sync_metadata WHERE key = ?",
+                arguments: [key]
+            )
+        }
+    }
+
+    func saveSyncZoneChangeTokenData(_ data: Data?, zoneName: String) throws {
+        let key = Self.syncZoneChangeTokenMetadataKey(zoneName: zoneName)
+        try pool.write { db in
+            if let data {
+                try db.execute(
+                    sql: "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES (?, ?)",
+                    arguments: [key, data]
+                )
+            } else {
+                try db.execute(
+                    sql: "DELETE FROM sync_metadata WHERE key = ?",
+                    arguments: [key]
+                )
+            }
+        }
+    }
+
     func loadLastSyncDate() throws -> Date? {
         try pool.read { db in
             guard let data = try Data.fetchOne(
@@ -269,7 +301,7 @@ extension LibraryDatabase {
                 last_error = NULL,
                 updated_at = ?;
                 DELETE FROM sync_metadata
-                WHERE key IN (?, ?, ?);
+                WHERE key IN (?, ?, ?) OR key LIKE 'zone_change_token_%';
                 """, arguments: [
                     Date.now,
                     Self.syncMetadataEngineStateKey,
