@@ -301,7 +301,7 @@ extension LibraryDatabase {
                 last_error = NULL,
                 updated_at = ?;
                 DELETE FROM sync_metadata
-                WHERE key IN (?, ?, ?) OR key LIKE 'zone_change_token_%';
+                WHERE key IN (?, ?, ?) OR key GLOB 'zone_change_token_*';
                 """, arguments: [
                     Date.now,
                     Self.syncMetadataEngineStateKey,

@@ -125,11 +125,9 @@ actor SyncCoordinator {
             return
         }
 
-        let entryGeneration = lifecycleGeneration
-        availability = await transport.checkAvailability()
-
         if !enabled {
             lifecycleGeneration &+= 1
+            let shouldStopTransport = isTransportStarted || startTask != nil
             debounceTask?.cancel()
             debounceTask = nil
             startTask?.cancel()
@@ -137,7 +135,7 @@ actor SyncCoordinator {
             activeSyncTask?.cancel()
             activeSyncTask = nil
             needsFollowUpSync = false
-            if isTransportStarted {
+            if shouldStopTransport {
                 isTransportStarted = false
                 await transport.stop()
             }
@@ -145,6 +143,9 @@ actor SyncCoordinator {
             await publishStatus()
             return
         }
+
+        let entryGeneration = lifecycleGeneration
+        availability = await transport.checkAvailability()
 
         guard lifecycleGeneration == entryGeneration,
               readSyncEnabled(context: "setEnabled") else {
@@ -503,7 +504,7 @@ actor SyncCoordinator {
 
     private func completeTransportStart(generation: UInt64) async -> Bool {
         guard lifecycleGeneration == generation else {
-            if !isTransportStarted && startTask == nil {
+            if !isTransportStarted {
                 await transport.stop()
             }
             return false
@@ -516,14 +517,14 @@ actor SyncCoordinator {
             Self.logger.error("\(message, privacy: .public)")
             persistLastSyncError(message)
             phase = .error(message: message, retryable: true)
-            if !isTransportStarted && startTask == nil {
+            if !isTransportStarted {
                 await transport.stop()
             }
             await publishStatus()
             return false
         }
         guard enabled else {
-            if !isTransportStarted && startTask == nil {
+            if !isTransportStarted {
                 await transport.stop()
             }
             return false
@@ -547,7 +548,7 @@ actor SyncCoordinator {
         guard lifecycleGeneration == generation,
               (isTransportStarted || startTask != nil),
               readSyncEnabled(context: "applyRemoteBatch") else {
-            return SyncApplyResult()
+            throw CancellationError()
         }
         let result = try mergeEngine.apply(batch: batch)
         await publishStatus()

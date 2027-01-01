@@ -5,11 +5,43 @@ import OSLog
 /// Native Apple CloudKit `CKSyncEngine` transport bound to the user's private
 /// database (`OneReaderLibraryZone`). Strictly gated by `CloudKitEntitlementChecker`
 /// so ad-hoc macOS or Personal Team iOS builds never instantiate `CKContainer`.
-final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDelegate, @unchecked Sendable {
+final class CloudKitSyncTransport: NSObject, CloudSyncTransport, @unchecked Sendable {
     private static let logger = Logger(
         subsystem: "io.github.zzqDeco.OneReader",
         category: "CloudKitSyncTransport"
     )
+
+    /// Per-generation delegate proxy bound to a single `start()` invocation so a retired
+    /// `CKSyncEngine` from a prior `stop()` can never adopt or interfere with a new generation.
+    private final class EngineDelegateProxy: NSObject, CKSyncEngineDelegate, @unchecked Sendable {
+        private weak var owner: CloudKitSyncTransport?
+        private let generation: UInt64
+
+        init(owner: CloudKitSyncTransport, generation: UInt64) {
+            self.owner = owner
+            self.generation = generation
+            super.init()
+        }
+
+        func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+            await owner?.handleEvent(event, syncEngine: syncEngine, generation: generation)
+        }
+
+        func nextRecordZoneChangeBatch(
+            _ context: CKSyncEngine.SendChangesContext,
+            syncEngine: CKSyncEngine
+        ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+            await owner?.nextRecordZoneChangeBatch(context, syncEngine: syncEngine, generation: generation)
+        }
+
+        func nextFetchChangesOptions(
+            _ context: CKSyncEngine.FetchChangesContext,
+            syncEngine: CKSyncEngine
+        ) async -> CKSyncEngine.FetchChangesOptions {
+            guard let owner else { return context.options }
+            return await owner.nextFetchChangesOptions(context, syncEngine: syncEngine, generation: generation)
+        }
+    }
 
     private let configuration: SyncConfiguration
     private let database: LibraryDatabase
@@ -27,7 +59,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     }
 
     private var syncEngine: CKSyncEngine?
-    private var isStartingEngine = false
+    private var activeDelegateProxy: EngineDelegateProxy?
     private var container: CKContainer?
     private var onRemoteBatch: (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)?
     private var onStatusEvent: (@Sendable (SyncPhase, Date?, String?) async -> Void)?
@@ -106,20 +138,22 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             }
         }()
 
-        let startGeneration: UInt64 = stateQueue.sync {
+        let (startGeneration, proxy): (UInt64, EngineDelegateProxy) = stateQueue.sync {
             self.activeGeneration &+= 1
+            let generation = self.activeGeneration
+            let delegateProxy = EngineDelegateProxy(owner: self, generation: generation)
             self.container = ckContainer
             self.syncEngine = nil
-            self.isStartingEngine = true
+            self.activeDelegateProxy = delegateProxy
             self.onRemoteBatch = onRemoteBatch
             self.onStatusEvent = onStatusEvent
-            return self.activeGeneration
+            return (generation, delegateProxy)
         }
 
         let engineConfig = CKSyncEngine.Configuration(
             database: ckContainer.privateCloudDatabase,
             stateSerialization: savedState,
-            delegate: self
+            delegate: proxy
         )
         let engine = CKSyncEngine(engineConfig)
 
@@ -128,20 +162,19 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                 return false
             }
             self.syncEngine = engine
-            self.isStartingEngine = false
             return true
         }
         guard isAdopted else { return }
 
         let zone = CKRecordZone(zoneName: configuration.zoneName)
         engine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
-        await enqueueDatabaseOutboxIntoEngine(engine)
+        await enqueueDatabaseOutboxIntoEngine(engine, generation: startGeneration)
     }
 
     func stop() async {
         let filesToClean: [URL] = stateQueue.sync {
             activeGeneration &+= 1
-            isStartingEngine = false
+            activeDelegateProxy = nil
             fetchCycleError = nil
             let files = Array(stagedUploadFiles.values)
             stagedUploadFiles.removeAll()
@@ -158,8 +191,12 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
     }
 
     func notifyPendingLocalChanges() async {
-        guard let engine = stateQueue.sync(execute: { syncEngine }) else { return }
-        await enqueueDatabaseOutboxIntoEngine(engine)
+        let active: (engine: CKSyncEngine, generation: UInt64)? = stateQueue.sync {
+            guard let engine = syncEngine else { return nil }
+            return (engine, activeGeneration)
+        }
+        guard let active else { return }
+        await enqueueDatabaseOutboxIntoEngine(active.engine, generation: active.generation)
     }
 
     func syncNow() async throws {
@@ -174,7 +211,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         let (engine, runGeneration) = active
         guard isGenerationActive(runGeneration) else { return }
 
-        await enqueueDatabaseOutboxIntoEngine(engine)
+        await enqueueDatabaseOutboxIntoEngine(engine, generation: runGeneration)
         guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
         try await engine.fetchChanges()
         guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
@@ -187,7 +224,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         while sendPass < 20 {
             guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
             sendPass += 1
-            await enqueueDatabaseOutboxIntoEngine(engine)
+            await enqueueDatabaseOutboxIntoEngine(engine, generation: runGeneration)
             guard isGenerationActive(runGeneration), !Task.isCancelled else { return }
             if engine.state.pendingRecordZoneChanges.isEmpty && engine.state.pendingDatabaseChanges.isEmpty { break }
             try await engine.sendChanges()
@@ -203,15 +240,27 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
     // MARK: - CKSyncEngineDelegate
 
-    func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
-        guard isActiveEngine(syncEngine) else { return }
-        let statusHandler = stateQueue.sync { onStatusEvent }
-        let batchHandler = stateQueue.sync { onRemoteBatch }
+    fileprivate func handleEvent(
+        _ event: CKSyncEngine.Event,
+        syncEngine: CKSyncEngine,
+        generation: UInt64
+    ) async {
+        guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
+        let handlers: (
+            statusHandler: (@Sendable (SyncPhase, Date?, String?) async -> Void)?,
+            batchHandler: (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)?
+        ) = stateQueue.sync {
+            guard activeGeneration == generation else { return (nil, nil) }
+            return (onStatusEvent, onRemoteBatch)
+        }
+        let statusHandler = handlers.statusHandler
+        let batchHandler = handlers.batchHandler
 
         switch event {
         case .stateUpdate(let stateUpdate):
             do {
                 let encoded = try JSONEncoder().encode(stateUpdate.stateSerialization)
+                guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
                 try database.saveSyncEngineStateData(encoded)
             } catch {
                 Self.logger.error("Failed to persist CKSyncEngine state: \(error.localizedDescription)")
@@ -231,7 +280,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                     await statusHandler?(.error(message: message, retryable: true), nil, message)
                     return
                 }
-                await enqueueDatabaseOutboxIntoEngine(syncEngine)
+                await enqueueDatabaseOutboxIntoEngine(syncEngine, generation: generation)
                 let lastSyncDate: Date?
                 do {
                     lastSyncDate = try database.loadLastSyncDate()
@@ -279,7 +328,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                     await statusHandler?(.error(message: message, retryable: true), nil, message)
                     return
                 }
-                await enqueueDatabaseOutboxIntoEngine(syncEngine)
+                await enqueueDatabaseOutboxIntoEngine(syncEngine, generation: generation)
                 await statusHandler?(.idle, nil, nil)
             @unknown default:
                 break
@@ -291,7 +340,10 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             if wasDeleted {
                 do {
                     _ = try await batchHandler?(SyncRemoteBatch(zoneWasReset: true))
+                } catch is CancellationError {
+                    return
                 } catch {
+                    guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
                     let message = "处理云端同步分区重置失败：\(error.localizedDescription)"
                     Self.logger.error("\(message, privacy: .public)")
                     stateQueue.sync { fetchCycleError = message }
@@ -299,16 +351,18 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                     await statusHandler?(.error(message: message, retryable: true), nil, message)
                     return
                 }
+                guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
                 let zone = CKRecordZone(zoneName: configuration.zoneName)
                 syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
-                await enqueueDatabaseOutboxIntoEngine(syncEngine)
+                await enqueueDatabaseOutboxIntoEngine(syncEngine, generation: generation)
             }
 
         case .fetchedRecordZoneChanges(let fetchedChanges):
+            let targetZoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
             var upserts: [SyncEnvelope] = []
             var deletes: [SyncTombstone] = []
             var surfacedError: String?
-            for modification in fetchedChanges.modifications where modification.record.recordID.zoneID.zoneName == configuration.zoneName {
+            for modification in fetchedChanges.modifications where modification.record.recordID.zoneID == targetZoneID {
                 do {
                     let envelope = try CloudKitRecordCodec.decode(record: modification.record)
                     upserts.append(envelope)
@@ -320,7 +374,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                     surfacedError = surfacedError ?? message
                 }
             }
-            for deletion in fetchedChanges.deletions where deletion.recordID.zoneID.zoneName == configuration.zoneName {
+            for deletion in fetchedChanges.deletions where deletion.recordID.zoneID == targetZoneID {
                 do {
                     let key = try CloudKitRecordCodec.key(from: deletion.recordID)
                     // Compatibility with legacy hard-deleted CloudKit records that carry no
@@ -340,14 +394,18 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             if !upserts.isEmpty || !deletes.isEmpty {
                 do {
                     let applyResult = try await batchHandler?(SyncRemoteBatch(upserts: upserts, deletes: deletes))
+                    guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
                     if let firstError = applyResult?.errors.first {
                         surfacedError = surfacedError ?? firstError
                     }
-                    await enqueueDatabaseOutboxIntoEngine(syncEngine)
+                    await enqueueDatabaseOutboxIntoEngine(syncEngine, generation: generation)
+                } catch is CancellationError {
+                    return
                 } catch {
                     surfacedError = surfacedError ?? error.localizedDescription
                 }
             }
+            guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
             if let surfacedError {
                 try? database.saveLastSyncError(surfacedError)
                 await statusHandler?(.error(message: surfacedError, retryable: true), nil, surfacedError)
@@ -536,21 +594,25 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             if !serverConflictEnvelopes.isEmpty {
                 do {
                     let applyResult = try await batchHandler?(SyncRemoteBatch(upserts: serverConflictEnvelopes))
+                    guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
                     if let firstError = applyResult?.errors.first {
                         latestError = latestError ?? firstError
                     }
+                } catch is CancellationError {
+                    return
                 } catch {
                     latestError = latestError ?? error.localizedDescription
                 }
                 needsOutboxRefill = true
             }
+            guard isEngineGenerationActive(syncEngine, generation: generation) else { return }
             if needsZoneRecreate {
                 let zone = CKRecordZone(zoneName: configuration.zoneName)
                 syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
                 needsOutboxRefill = true
             }
             if needsOutboxRefill || ((try? database.pendingSyncChangeCount()) ?? 0) > 0 {
-                await enqueueDatabaseOutboxIntoEngine(syncEngine)
+                await enqueueDatabaseOutboxIntoEngine(syncEngine, generation: generation)
             }
             if let latestError {
                 try? database.saveLastSyncError(latestError)
@@ -600,10 +662,14 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         }
     }
 
-    func nextFetchChangesOptions(
+    fileprivate func nextFetchChangesOptions(
         _ context: CKSyncEngine.FetchChangesContext,
-        syncEngine: CKSyncEngine
+        syncEngine: CKSyncEngine,
+        generation: UInt64
     ) async -> CKSyncEngine.FetchChangesOptions {
+        guard isEngineGenerationActive(syncEngine, generation: generation) else {
+            return context.options
+        }
         var options = context.options
         let targetZoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
         if !options.prioritizedZoneIDs.contains(targetZoneID) {
@@ -612,11 +678,12 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         return options
     }
 
-    func nextRecordZoneChangeBatch(
+    fileprivate func nextRecordZoneChangeBatch(
         _ context: CKSyncEngine.SendChangesContext,
-        syncEngine: CKSyncEngine
+        syncEngine: CKSyncEngine,
+        generation: UInt64
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        guard isActiveEngine(syncEngine),
+        guard isEngineGenerationActive(syncEngine, generation: generation),
               (try? database.isCloudSyncEnabled()) == true else {
             return nil
         }
@@ -658,7 +725,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
         let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: selected) { recordID in
-            guard self.isActiveEngine(syncEngine),
+            guard self.isEngineGenerationActive(syncEngine, generation: generation),
                   (try? self.database.isCloudSyncEnabled()) == true else {
                 return nil
             }
@@ -741,33 +808,20 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
 
     // MARK: - Helpers
 
-    private func isActiveEngine(_ engine: CKSyncEngine) -> Bool {
+    private func isEngineGenerationActive(_ engine: CKSyncEngine, generation: UInt64) -> Bool {
         stateQueue.sync {
-            if self.syncEngine === engine {
-                return true
-            }
-            if self.isStartingEngine && self.syncEngine == nil {
-                self.syncEngine = engine
-                self.isStartingEngine = false
-                return true
-            }
-            return false
+            guard activeGeneration == generation else { return false }
+            return syncEngine == nil || syncEngine === engine
         }
     }
 
-    private static func isZoneMissingError(_ error: any Error, zoneID: CKRecordZone.ID) -> Bool {
-        guard let ckError = error as? CKError else { return false }
-        switch ckError.code {
-        case .zoneNotFound, .userDeletedZone:
-            return true
-        case .partialFailure:
-            if let itemError = ckError.partialErrorsByItemID?[zoneID] as? CKError {
-                return itemError.code == .zoneNotFound || itemError.code == .userDeletedZone
-            }
-            return false
-        default:
-            return false
+    private static func zoneErrorCode(_ error: any Error, zoneID: CKRecordZone.ID) -> CKError.Code? {
+        guard let ckError = error as? CKError else { return nil }
+        if ckError.code == .partialFailure,
+           let itemError = ckError.partialErrorsByItemID?[zoneID] as? CKError {
+            return itemError.code
         }
+        return ckError.code
     }
 
     private func isGenerationActive(_ generation: UInt64) -> Bool {
@@ -780,12 +834,20 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
         engine: CKSyncEngine,
         generation: UInt64
     ) async throws {
-        guard isGenerationActive(generation),
-              let ckContainer = stateQueue.sync(execute: { container }) else {
-            return
+        let snapshot: (
+            container: CKContainer,
+            batchHandler: @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+            statusHandler: (@Sendable (SyncPhase, Date?, String?) async -> Void)?
+        )? = stateQueue.sync {
+            guard syncEngine != nil,
+                  activeGeneration == generation,
+                  let container,
+                  let onRemoteBatch else {
+                return nil
+            }
+            return (container, onRemoteBatch, onStatusEvent)
         }
-        let batchHandler = stateQueue.sync { onRemoteBatch }
-        let statusHandler = stateQueue.sync { onStatusEvent }
+        guard let snapshot else { return }
         let targetZoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
 
         var currentToken: CKServerChangeToken? = {
@@ -795,11 +857,13 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             return try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: data)
         }()
 
+        let maxPages = 200
         var pageCount = 0
         var moreComing = true
+        var didResetExpiredToken = false
         var surfacedError: String?
 
-        while moreComing && pageCount < 50 {
+        while moreComing && pageCount < maxPages {
             guard isGenerationActive(generation), !Task.isCancelled else { return }
             pageCount += 1
 
@@ -810,36 +874,50 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                 moreComing: Bool
             )
             do {
-                page = try await ckContainer.privateCloudDatabase.recordZoneChanges(
+                page = try await snapshot.container.privateCloudDatabase.recordZoneChanges(
                     inZoneWith: targetZoneID,
-                    since: currentToken
+                    since: currentToken,
+                    desiredKeys: CloudKitRecordCodec.metadataDesiredKeys
                 )
-            } catch let ckError as CKError where ckError.code == .changeTokenExpired {
-                currentToken = nil
-                try? database.saveSyncZoneChangeTokenData(nil, zoneName: configuration.zoneName)
-                moreComing = true
-                continue
             } catch {
-                if Self.isZoneMissingError(error, zoneID: targetZoneID) {
-                    let hadPreviousToken = currentToken != nil
-                    try? database.saveSyncZoneChangeTokenData(nil, zoneName: configuration.zoneName)
-                    if hadPreviousToken {
-                        _ = try await batchHandler?(SyncRemoteBatch(zoneWasReset: true))
+                guard isGenerationActive(generation), !Task.isCancelled else { return }
+                let errorCode = Self.zoneErrorCode(error, zoneID: targetZoneID)
+                switch errorCode {
+                case .changeTokenExpired where currentToken != nil && !didResetExpiredToken:
+                    didResetExpiredToken = true
+                    currentToken = nil
+                    try database.saveSyncZoneChangeTokenData(nil, zoneName: configuration.zoneName)
+                    moreComing = true
+                    continue
+                case .zoneNotFound, .userDeletedZone:
+                    let shouldResetLocalSync = (currentToken != nil) || (errorCode == .userDeletedZone)
+                    try database.saveSyncZoneChangeTokenData(nil, zoneName: configuration.zoneName)
+                    if shouldResetLocalSync {
+                        _ = try await snapshot.batchHandler(SyncRemoteBatch(zoneWasReset: true))
+                        guard isGenerationActive(generation), !Task.isCancelled else { return }
                     }
                     engine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: targetZoneID))])
-                    await enqueueDatabaseOutboxIntoEngine(engine)
+                    await enqueueDatabaseOutboxIntoEngine(engine, generation: generation)
                     return
+                default:
+                    throw error
                 }
-                throw error
             }
 
             guard isGenerationActive(generation), !Task.isCancelled else { return }
 
             var upserts: [SyncEnvelope] = []
             var deletes: [SyncTombstone] = []
-            for (recordID, modResult) in page.modificationResultsByID where recordID.zoneID.zoneName == configuration.zoneName {
+            for (recordID, modResult) in page.modificationResultsByID where recordID.zoneID == targetZoneID {
                 switch modResult {
                 case .success(let modification):
+                    if CloudKitRecordCodec.isLiveSnapshotBlobWithoutAsset(modification.record) {
+                        // `metadataDesiredKeys` intentionally omits `payloadAsset` to avoid
+                        // double-downloading or echoing large CKAssets; companion `ORSnapshot`
+                        // records mark missing digests `.missingLocal` for on-demand download
+                        // in `retryMissingBlobDownloadsIfNeeded`.
+                        continue
+                    }
                     do {
                         let envelope = try CloudKitRecordCodec.decode(record: modification.record)
                         upserts.append(envelope)
@@ -859,7 +937,7 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
                 }
             }
 
-            for deletion in page.deletions where deletion.recordID.zoneID.zoneName == configuration.zoneName {
+            for deletion in page.deletions where deletion.recordID.zoneID == targetZoneID {
                 do {
                     let key = try CloudKitRecordCodec.key(from: deletion.recordID)
                     deletes.append(
@@ -875,14 +953,17 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             }
 
             if !upserts.isEmpty || !deletes.isEmpty {
-                let applyResult = try await batchHandler?(SyncRemoteBatch(upserts: upserts, deletes: deletes))
-                if let firstError = applyResult?.errors.first {
+                let applyResult = try await snapshot.batchHandler(SyncRemoteBatch(upserts: upserts, deletes: deletes))
+                guard isGenerationActive(generation), !Task.isCancelled else { return }
+                if let firstError = applyResult.errors.first {
                     surfacedError = surfacedError ?? firstError
                 }
-                await enqueueDatabaseOutboxIntoEngine(engine)
+                await enqueueDatabaseOutboxIntoEngine(engine, generation: generation)
             }
 
-            // Persist the new token only AFTER batchHandler succeeds so interrupted runs replay safely.
+            guard isGenerationActive(generation), !Task.isCancelled else { return }
+            // Persist the new token only AFTER batchHandler succeeds and this generation is
+            // still active so stopped/reset runs never advance past unapplied records.
             if surfacedError == nil,
                let tokenData = try? NSKeyedArchiver.archivedData(
                    withRootObject: page.changeToken,
@@ -895,55 +976,81 @@ final class CloudKitSyncTransport: NSObject, CloudSyncTransport, CKSyncEngineDel
             moreComing = page.moreComing
         }
 
+        guard isGenerationActive(generation), !Task.isCancelled else { return }
         if let surfacedError {
             try? database.saveLastSyncError(surfacedError)
-            await statusHandler?(.error(message: surfacedError, retryable: true), nil, surfacedError)
-        } else {
+            let previousSyncDate = try? database.loadLastSyncDate()
+            await snapshot.statusHandler?(.error(message: surfacedError, retryable: true), previousSyncDate, surfacedError)
+        } else if let existingError = try? database.loadLastSyncError(), !existingError.isEmpty {
+            let previousSyncDate = try? database.loadLastSyncDate()
+            await snapshot.statusHandler?(.error(message: existingError, retryable: true), previousSyncDate, existingError)
+        } else if !moreComing {
             let now = Date.now
             try? database.saveLastSyncDate(now)
-            await statusHandler?(.idle, now, nil)
+            await snapshot.statusHandler?(.idle, now, nil)
         }
     }
 
     private func retryMissingBlobDownloadsIfNeeded(generation: UInt64) async {
-        guard isGenerationActive(generation),
-              let ckContainer = stateQueue.sync(execute: { container }),
-              let batchHandler = stateQueue.sync(execute: { onRemoteBatch }) else {
-            return
-        }
-        guard let digests = try? database.retryableMissingBlobDigests(), !digests.isEmpty else {
-            return
-        }
-        let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
-        let recordIDs = digests.map {
-            CloudKitRecordCodec.recordID(
-                for: SyncRecordKey(type: .snapshotBlob, recordID: $0),
-                zoneID: zoneID
-            )
-        }
-        do {
-            let results = try await ckContainer.privateCloudDatabase.records(for: recordIDs)
-            guard isGenerationActive(generation), !Task.isCancelled else { return }
-            var recovered: [SyncEnvelope] = []
-            for (_, outcome) in results {
-                if case .success(let record) = outcome,
-                   let envelope = try? CloudKitRecordCodec.decode(record: record) {
-                    recovered.append(envelope)
-                }
+        let snapshot: (
+            container: CKContainer,
+            batchHandler: @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult
+        )? = stateQueue.sync {
+            guard syncEngine != nil,
+                  activeGeneration == generation,
+                  let container,
+                  let onRemoteBatch else {
+                return nil
             }
-            if !recovered.isEmpty {
-                let applyResult = try await batchHandler(SyncRemoteBatch(upserts: recovered))
+            return (container, onRemoteBatch)
+        }
+        guard let snapshot else { return }
+
+        let zoneID = CloudKitRecordCodec.zoneID(zoneName: configuration.zoneName)
+        var pass = 0
+        while pass < 16 {
+            guard isGenerationActive(generation), !Task.isCancelled else { return }
+            pass += 1
+            guard let digests = try? database.retryableMissingBlobDigests(), !digests.isEmpty else {
+                return
+            }
+            let recordIDs = digests.map {
+                CloudKitRecordCodec.recordID(
+                    for: SyncRecordKey(type: .snapshotBlob, recordID: $0),
+                    zoneID: zoneID
+                )
+            }
+            do {
+                let results = try await snapshot.container.privateCloudDatabase.records(for: recordIDs)
+                guard isGenerationActive(generation), !Task.isCancelled else { return }
+                var recovered: [SyncEnvelope] = []
+                for (_, outcome) in results {
+                    if case .success(let record) = outcome,
+                       let envelope = try? CloudKitRecordCodec.decode(record: record) {
+                        recovered.append(envelope)
+                    }
+                }
+                guard !recovered.isEmpty else { return }
+                let applyResult = try await snapshot.batchHandler(SyncRemoteBatch(upserts: recovered))
+                guard isGenerationActive(generation), !Task.isCancelled else { return }
                 if let firstError = applyResult.errors.first {
                     try? database.saveLastSyncError(firstError)
+                    return
                 }
+                if applyResult.appliedCount == 0 {
+                    return
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Retry fetch for missing snapshot blobs failed: \(error.localizedDescription)")
+                return
             }
-        } catch {
-            Self.logger.error("Retry fetch for missing snapshot blobs failed: \(error.localizedDescription)")
         }
     }
 
-    private func enqueueDatabaseOutboxIntoEngine(_ engine: CKSyncEngine) async {
-        guard isActiveEngine(engine) else {
+    private func enqueueDatabaseOutboxIntoEngine(_ engine: CKSyncEngine, generation: UInt64) async {
+        guard isEngineGenerationActive(engine, generation: generation) else {
             return
         }
         guard let pending = try? database.pendingSyncChanges(limit: 500), !pending.isEmpty else {

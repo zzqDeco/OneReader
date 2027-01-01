@@ -2916,6 +2916,13 @@ final class CloudKitSyncTests: XCTestCase {
         XCTAssertNil(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLibraryZone"))
         try db.saveSyncZoneChangeTokenData(tokenA, zoneName: "OneReaderLibraryZone")
         try db.saveSyncZoneChangeTokenData(tokenB, zoneName: "OneReaderLiveAcceptance_123")
+        // Decoy metadata key that would have matched unescaped SQLite `LIKE 'zone_change_token_%'`.
+        try db.pool.write { database in
+            try database.execute(
+                sql: "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES (?, ?)",
+                arguments: ["zone_change_tokenXkeep", Data("keep".utf8)]
+            )
+        }
 
         XCTAssertEqual(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLibraryZone"), tokenA)
         XCTAssertEqual(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLiveAcceptance_123"), tokenB)
@@ -2923,6 +2930,99 @@ final class CloudKitSyncTests: XCTestCase {
         try db.resetCloudSyncMetadataPreservingLibrary()
         XCTAssertNil(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLibraryZone"))
         XCTAssertNil(try db.loadSyncZoneChangeTokenData(zoneName: "OneReaderLiveAcceptance_123"))
+        let preservedDecoy = try db.pool.read { database in
+            try Data.fetchOne(
+                database,
+                sql: "SELECT value FROM sync_metadata WHERE key = ?",
+                arguments: ["zone_change_tokenXkeep"]
+            )
+        }
+        XCTAssertEqual(preservedDecoy, Data("keep".utf8))
+    }
+
+    func testStoppedOrDisabledCoordinatorRejectsRemoteBatchWithCancellation() async throws {
+        let (db, _) = try makeTestLibrary(name: "reject-stale-batch")
+        let policy = LibraryStoragePolicy(
+            largeImportThreshold: 500 * 1024 * 1024,
+            minimumFreeCapacity: 1_024,
+            capacityProvider: { _ in 10 * 1024 * 1024 * 1024 }
+        )
+        let transport = CapturingBatchTestTransport()
+        let coordinator = SyncCoordinator(database: db, transport: transport, storagePolicy: policy)
+        await coordinator.start()
+        await coordinator.setEnabled(true)
+
+        let rawAfterEnable = await transport.capturedBatchHandler()
+        let capturedAfterEnable = try XCTUnwrap(rawAfterEnable)
+        await coordinator.stop()
+        do {
+            _ = try await capturedAfterEnable(SyncRemoteBatch())
+            XCTFail("Expected CancellationError when delivering remote batch after stop()")
+        } catch is CancellationError {
+            // Expected: prevents transport from advancing change tokens over dropped batches.
+        }
+
+        await coordinator.start()
+        let rawAfterRestart = await transport.capturedBatchHandler()
+        let capturedAfterRestart = try XCTUnwrap(rawAfterRestart)
+        await coordinator.setEnabled(false)
+        do {
+            _ = try await capturedAfterRestart(SyncRemoteBatch())
+            XCTFail("Expected CancellationError when delivering remote batch after setEnabled(false)")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await coordinator.setEnabled(true)
+        let rawBeforeReset = await transport.capturedBatchHandler()
+        let capturedBeforeReset = try XCTUnwrap(rawBeforeReset)
+        await coordinator.resetSyncState()
+        do {
+            _ = try await capturedBeforeReset(SyncRemoteBatch())
+            XCTFail("Expected CancellationError when delivering remote batch from pre-reset generation")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await coordinator.stop()
+    }
+
+    func testCloudKitRecordCodecMetadataDesiredKeysExcludeAssetAndDetectMetadataOnlyBlobRecords() throws {
+        XCTAssertFalse(CloudKitRecordCodec.metadataDesiredKeys.contains("payloadAsset"))
+        XCTAssertTrue(CloudKitRecordCodec.metadataDesiredKeys.contains("payloadJSON"))
+        XCTAssertTrue(CloudKitRecordCodec.metadataDesiredKeys.contains("isDeleted"))
+
+        let digest = String(repeating: "b", count: 64)
+        let zoneID = CloudKitRecordCodec.zoneID(zoneName: "OneReaderLibraryZone")
+        let blobRecordID = CloudKitRecordCodec.recordID(
+            for: SyncRecordKey(type: .snapshotBlob, recordID: digest),
+            zoneID: zoneID
+        )
+
+        let liveMetadataOnlyBlob = CKRecord(recordType: SyncRecordType.snapshotBlob.rawValue, recordID: blobRecordID)
+        liveMetadataOnlyBlob["isDeleted"] = Int64(0) as CKRecordValue
+        XCTAssertTrue(CloudKitRecordCodec.isLiveSnapshotBlobWithoutAsset(liveMetadataOnlyBlob))
+
+        let softDeletedBlob = CKRecord(recordType: SyncRecordType.snapshotBlob.rawValue, recordID: blobRecordID)
+        softDeletedBlob["isDeleted"] = Int64(1) as CKRecordValue
+        XCTAssertFalse(CloudKitRecordCodec.isLiveSnapshotBlobWithoutAsset(softDeletedBlob))
+
+        let tempDir = try makeTempDir(prefix: "desired-keys")
+        let fileURL = try makeFile(in: tempDir, name: "blob.bin", contents: "bytes")
+        let blobWithAsset = CKRecord(recordType: SyncRecordType.snapshotBlob.rawValue, recordID: blobRecordID)
+        blobWithAsset["isDeleted"] = Int64(0) as CKRecordValue
+        blobWithAsset["payloadAsset"] = CKAsset(fileURL: fileURL)
+        XCTAssertFalse(CloudKitRecordCodec.isLiveSnapshotBlobWithoutAsset(blobWithAsset))
+
+        let spaceRecord = CKRecord(
+            recordType: SyncRecordType.readingSpace.rawValue,
+            recordID: CloudKitRecordCodec.recordID(
+                for: SyncRecordKey(type: .readingSpace, recordID: "space-1"),
+                zoneID: zoneID
+            )
+        )
+        spaceRecord["isDeleted"] = Int64(0) as CKRecordValue
+        XCTAssertFalse(CloudKitRecordCodec.isLiveSnapshotBlobWithoutAsset(spaceRecord))
     }
 }
 
@@ -3063,6 +3163,30 @@ private actor ColdStartAutoFetchTestTransport: CloudSyncTransport {
     func resetState() async throws {
         lastFetchedSequence = 0
     }
+}
+
+private actor CapturingBatchTestTransport: CloudSyncTransport {
+    private var batchHandler: (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)?
+
+    func checkAvailability() async -> SyncAvailability {
+        .available(containerID: SyncConfiguration.defaultContainerID)
+    }
+
+    func start(
+        onRemoteBatch: @escaping @Sendable (SyncRemoteBatch) async throws -> SyncApplyResult,
+        onStatusEvent: @escaping @Sendable (SyncPhase, Date?, String?) async -> Void
+    ) async throws {
+        batchHandler = onRemoteBatch
+    }
+
+    func capturedBatchHandler() -> (@Sendable (SyncRemoteBatch) async throws -> SyncApplyResult)? {
+        batchHandler
+    }
+
+    func stop() async {}
+    func notifyPendingLocalChanges() async {}
+    func syncNow() async throws {}
+    func resetState() async throws {}
 }
 
 private final class LockBox<Value>: @unchecked Sendable {
