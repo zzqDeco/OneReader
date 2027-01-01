@@ -28,7 +28,15 @@ conflict-safe replication boundaries across:
   test doubles live in `Tests/OneReaderTests/Support/InMemoryCloudSyncTransport.swift`.
 - `Sources/OneReader/Sync/CloudKitSyncTransport.swift`: Apple `CKSyncEngine` +
   `CKSyncEngineDelegate` implementation bound to `OneReaderLibraryZone` in the
-  user's private iCloud database.
+  user's private iCloud database, paired with a persisted per-zone
+  `CKServerChangeToken` incremental `recordZoneChanges(inZoneWith:since:)` pull
+  during explicit `syncNow()` runs so cold starts, foreground activations, and
+  manual syncs recover missed best-effort APNs silent pushes.
+- `Sources/OneReader/Sync/LiveCloudKitAcceptanceHarness.swift`: `#if DEBUG`-only
+  isolated ephemeral-zone (`OneReaderLiveAcceptance_<runID>`) Mac ↔ physical
+  iPhone round-trip acceptance harness invoked by
+  `scripts/verify-live-cloudkit-sync.sh` and
+  `Tests/OneReaderiOSTests/LiveCloudKitCrossDeviceTests.swift`.
 - `Sources/OneReader/Sync/SyncCoordinator.swift` and
   `Sources/OneReader/App/AppModel+Sync.swift`: startup, foreground, silent-push,
   debounced local-edit, and manual sync orchestration plus automatic local

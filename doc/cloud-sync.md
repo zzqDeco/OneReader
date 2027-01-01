@@ -106,15 +106,39 @@ scripts/setup-local-signing.sh --team <PAID_TEAM_ID>
   This writes gitignored `Config/Local.xcconfig` (included optionally by
   `Config/Base.xcconfig`) with `CODE_SIGN_STYLE = Automatic`,
   `ONEREADER_CLOUDKIT_ENABLED = YES`, and the development CloudKit entitlements.
-  For direct `codesign` macOS Developer ID packaging (`scripts/package-app.sh`
-  with `ONEREADER_MACOS_PROVISIONING_PROFILE`) or manual-signing distribution
-  builds, use `Resources/OneReader-CloudKit-Production.entitlements` (macOS) and
+  Both `Resources/OneReader-CloudKit.entitlements` (macOS) and
+  `Resources/OneReader-iOS-CloudKit.entitlements` (iOS/iPadOS) explicitly
+  declare `com.apple.developer.icloud-container-environment = Development` so
+  macOS `cloudd` and iOS target the same CloudKit Development environment during
+  local runs. For direct `codesign` macOS Developer ID packaging
+  (`scripts/package-app.sh` with `ONEREADER_MACOS_PROVISIONING_PROFILE`) or
+  manual-signing distribution builds, use
+  `Resources/OneReader-CloudKit-Production.entitlements` (macOS) and
   `Resources/OneReader-iOS-CloudKit-Production.entitlements` (iOS/iPadOS); for
   Xcode Automatic Signing TestFlight / App Store archives (`scripts/export-appstore.sh`),
   the base CloudKit entitlements are used during `archive` and automatically
   promoted to `Production` / `production` during `-exportArchive`. Always deploy
   the CloudKit container schema to Production in CloudKit Console before shipping
   production builds.
+
+- During explicit lifecycle and manual syncs (`SyncCoordinator.syncNow()`),
+  `CloudKitSyncTransport` pairs `CKSyncEngine.fetchChanges()` with a direct
+  incremental `CKDatabase.recordZoneChanges(inZoneWith:since:)` delta pull
+  backed by a persisted per-zone `CKServerChangeToken` in `sync_metadata`. This
+  guarantees cold starts, foreground activations, and manual 「立即同步」 pulls
+  always observe remote changes even if best-effort APNs silent pushes were
+  missed while the app was closed or offline.
+
+- To run a repeatable, opt-in live `Mac → iCloud → physical iPhone → iCloud → Mac`
+  round-trip acceptance verification against `iCloud.io.github.zzqDeco.OneReader`
+  (covering all 10 `OR*` record types and `CKAsset` SHA-256 verification inside
+  an ephemeral `OneReaderLiveAcceptance_<RUN_ID>` zone deleted automatically on
+  teardown, leaving `OneReaderLibraryZone` and `~/Library/Application Support/OneReader`
+  untouched):
+
+```bash
+scripts/verify-live-cloudkit-sync.sh
+```
 
 - Explicit command-line overrides remain supported:
 

@@ -21,6 +21,47 @@ including the shared dependency-lock digest before and after both native builds.
 Provider tests use fake models and injected URL protocols; CI receives no real
 model secret.
 
+## Live paid-team CloudKit Mac ↔ physical iPhone cross-device sync acceptance
+
+On 2027-01-01, real Apple iCloud container `iCloud.io.github.zzqDeco.OneReader`
+(`Development` environment) completed live two-way cross-device sync acceptance
+between macOS and a connected physical `iPhone 18 Pro Max` via
+`scripts/verify-live-cloudkit-sync.sh` (Run `20270101T132741Z`, local paid Team
+signing configured exclusively in gitignored `Config/Local.xcconfig`; zero Team
+ID, device UDID, or Apple ID committed):
+
+- **Isolated ephemeral zone (`OneReaderLiveAcceptance_20270101T132741Z`)**:
+  All live traffic ran inside temporary Libraries and an ephemeral record zone
+  deleted automatically at teardown, leaving `OneReaderLibraryZone` and
+  `~/Library/Application Support/OneReader` untouched.
+- **Stage 1 (Mac → iCloud)**: Sandboxed CloudKit-signed `OneReader.app` passed
+  entitlement and iCloud account checks, seeded all 10 synced `OR*` record types
+  (`ORReadingSpace`, `ORSource`, `ORSnapshot`, `ORSnapshotBlob` + `CKAsset`,
+  `ORSpaceSource`, `ORReadingProgress` at `42%`, `ORReadingHistory`, amber
+  highlight `ORAnnotation`, `ORAnnotationTag` `cloudkit-mac`, and
+  `ORAnnotationTagLink`), and drained the sync outbox (`pending=0, syncedBlobs=1`).
+- **Stage 2 (Physical iPhone ← iCloud → iCloud, `3.513s`)**:
+  `OneReader-iOSLayoutTests/LiveCloudKitCrossDeviceTests` pulled Mac's records
+  and `CKAsset` from real iCloud, verified byte-exact SHA-256 Markdown snapshot
+  bytes, favorite flag, `42%` progress, history, amber highlight, and
+  `cloudkit-mac` tag, then mutated progress to `88%`, added a sage highlight
+  with `cloudkit-iphone` tag, and drained its outbox (`pending=0`).
+- **Stage 3 (Mac cold-start reopen ← iCloud)**: Reopened Stage 1's isolated Mac
+  Library, pulled iPhone's mutations on the first poll (`progress=0.88`,
+  `annotations=2`, `tags=["cloudkit-iphone", "cloudkit-mac"]`), and confirmed
+  deletion of `OneReaderLiveAcceptance_20270101T132741Z`.
+- **Live-hardware production fixes verified**: Explicit `Development` CloudKit
+  container environment entitlements on macOS/iOS, `pendingDatabaseChanges`
+  flushing in `CloudKitSyncTransport.syncNow()`, cold-start remote-batch race
+  remediation in `SyncCoordinator` + `CloudKitSyncTransport`, and persisted
+  per-zone `CKServerChangeToken` direct delta fetching so cold starts and manual
+  syncs remain reliable without relying solely on best-effort APNs silent pushes.
+- **Automated native gate**: `scripts/validate-native.sh` passes cleanly with
+  `Config/Local.xcconfig` present on disk (including 40/40 `CloudKitSyncTests`
+  and automatic skip of `LiveCloudKitCrossDeviceTests` when
+  `ONEREADER_LIVE_CLOUDKIT_RUN_ID` is unset). Physical iPad hardware acceptance
+  ([Issue #3](https://github.com/zzqDeco/OneReader/issues/3)) remains deferred.
+
 ## v0.6.1 integrated macOS & physical iPhone acceptance
 
 On 2026-12-21, trunk `main` (carrying Waves 1–6 PRs `#43`–`#48`, Schema v17
